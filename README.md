@@ -99,7 +99,7 @@ CASCADE 8.0.2 (about 21 MB).
 1. ~~Core, kernel, agent path, STL~~
 2. ~~Window and viewport~~
 3. ~~Sketch solver: relations, dimensions, drag~~
-4. Sketch splines and offset; feature patterns; stable face and edge references
+4. Sketch splines and ellipses; stable face and edge references
 5. More features: revolve, fillet, chamfer, up-to-surface, draft, thin
 6. Stable face and edge references across edits
 7. Assemblies and mates

@@ -49,6 +49,12 @@ pub enum Action {
     Chamfer,
     Revolve,
     Shell,
+    Sweep,
+    Loft,
+    FeatureLinear,
+    FeatureCircular,
+    FeatureMirror,
+    Offset,
     NormalTo,
     ToggleTheme,
     Tool(Tool),
@@ -65,6 +71,12 @@ pub enum Action {
 const ALL_ACTIONS: &[Action] = &[
     Action::Sketch,
     Action::Revolve,
+    Action::Sweep,
+    Action::Loft,
+    Action::FeatureLinear,
+    Action::FeatureCircular,
+    Action::FeatureMirror,
+    Action::Offset,
     Action::Fillet,
     Action::Chamfer,
     Action::Shell,
@@ -191,6 +203,12 @@ impl Action {
             Action::Fillet => (icon::ARROW_ELBOW_DOWN_RIGHT, "Fillet edges"),
             Action::Revolve => (icon::ARROWS_CLOCKWISE, "Revolve"),
             Action::Shell => (icon::BOUNDING_BOX, "Shell"),
+            Action::Sweep => (icon::WAVE_SINE, "Sweep"),
+            Action::Loft => (icon::STACK, "Loft"),
+            Action::FeatureLinear => (icon::DOTS_THREE, "Linear pattern of a feature"),
+            Action::FeatureCircular => (icon::CIRCLES_THREE, "Circular pattern of a feature"),
+            Action::FeatureMirror => (icon::FLIP_HORIZONTAL, "Mirror a feature"),
+            Action::Offset => (icon::SQUARES_FOUR, "Offset"),
             Action::Chamfer => (icon::POLYGON, "Chamfer edges"),
             Action::Mirror => (icon::FLIP_HORIZONTAL, "Mirror"),
             Action::PatternLinear => (icon::DOTS_THREE, "Linear pattern"),
@@ -453,6 +471,9 @@ impl App {
             Action::Sketch | Action::SketchFront | Action::SketchTop | Action::SketchRight => !busy,
             Action::Fillet | Action::Chamfer | Action::Shell => !busy && self.has_body(),
             Action::Revolve => !busy && !self.sketch_ids().is_empty(),
+            Action::Sweep | Action::Loft => !busy && self.sketch_ids().len() >= 2,
+            Action::FeatureLinear | Action::FeatureCircular | Action::FeatureMirror => !busy && self.seed().is_some(),
+            Action::Offset => self.sketch.as_ref().is_some_and(|s| s.can_pattern()),
             Action::Extrude => !busy && !self.sketch_ids().is_empty(),
             Action::Cut => !busy && !self.sketch_ids().is_empty() && self.has_body(),
             Action::EditSelected | Action::DeleteSelected | Action::ToggleSuppress => !busy && self.selected.is_some(),
@@ -543,6 +564,14 @@ impl App {
             Action::Chamfer => self.add_blend(false),
             Action::Revolve => self.add_revolve(),
             Action::Shell => self.add_shell(),
+            Action::Sweep => self.add_sweep(),
+            Action::Loft => self.add_loft(),
+            Action::FeatureLinear | Action::FeatureCircular | Action::FeatureMirror => self.add_repeat(action),
+            Action::Offset => {
+                if let Some(s) = &mut self.sketch {
+                    s.start_pattern(PatternKind::Offset);
+                }
+            }
             Action::ToggleTheme => {
                 theme::set_dark(&self.ctx, !theme::is_dark());
                 self.refresh_mesh();
@@ -751,6 +780,70 @@ impl App {
         }
     }
 
+    /// The selected feature, if it is one that can be patterned or mirrored.
+    fn seed(&self) -> Option<&Feature> {
+        let id = self.selected.as_ref()?;
+        self.engine.features().iter().find(|f| &f.id == id && matches!(f.kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. }))
+    }
+
+    /// Repeat the selected extrude or revolve: in a row, around an axis, or mirrored.
+    fn add_repeat(&mut self, action: Action) {
+        let Some(seed) = self.seed().cloned() else { return };
+        // Start from the seed's own sketch plane: along it, around its normal, or mirrored across its side.
+        let (FeatureKind::Extrude { sketch, .. } | FeatureKind::Revolve { sketch, .. }) = &seed.kind else { return };
+        let frame = self.engine.features().iter().find(|f| &f.id == sketch).and_then(|f| match &f.kind {
+            FeatureKind::Sketch { plane, .. } => plane.frame().ok(),
+            _ => None,
+        });
+        let (x, normal) = frame.map_or(([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), |f| (f.x, f.normal));
+        let (base, kind) = match action {
+            Action::FeatureLinear => ("Pattern", FeatureKind::LinearPattern { feature: seed.id, direction: x, spacing: 20.0, count: 3 }),
+            Action::FeatureCircular => ("Pattern", FeatureKind::CircularPattern { feature: seed.id, origin: [0.0; 3], axis: normal, count: 4, angle: 360.0 }),
+            _ => ("Mirror", FeatureKind::Mirror { feature: seed.id, point: [0.0; 3], normal: x }),
+        };
+        self.add_and_edit(base, kind);
+    }
+
+    /// Sweep one sketch along another. The newest two sketches are tried both ways round.
+    fn add_sweep(&mut self) {
+        let sketches = self.sketch_ids();
+        let [.., a, b] = &sketches[..] else { return };
+        let checkpoint = self.engine.checkpoint();
+        let id = self.fresh_name("Sweep");
+        let mut last_error = None;
+        for (profile, path) in [(a, b), (b, a)] {
+            let kind = FeatureKind::Sweep { profile: profile.clone(), path: path.clone(), op: Op::Add };
+            match self.engine.apply(Command::Add { feature: Feature { id: id.clone(), suppressed: false, kind } }).error {
+                None => return self.open_new_feature(checkpoint),
+                Some(e) => last_error = Some(e),
+            }
+        }
+        if let Some(e) = last_error {
+            self.toast(ToastKind::Bad, e.message, Some("A sweep needs two sketches: a closed outline, and a path that starts where the outline is.".into()));
+        }
+    }
+
+    /// Loft through the sketches that no feature uses yet, in the order they were made.
+    fn add_loft(&mut self) {
+        let used: Vec<String> = self.engine.features().iter().flat_map(|f| Self::sketches_of(f)).collect();
+        let free: Vec<String> = self.sketch_ids().into_iter().filter(|s| !used.contains(s)).collect();
+        if free.len() < 2 {
+            self.toast(ToastKind::Info, "A loft joins two or more sketches.", Some("Draw the outlines on planes at different heights: set \"Offset from plane\" while sketching.".into()));
+            return;
+        }
+        self.add_and_edit("Loft", FeatureKind::Loft { sketches: free, ruled: false, op: Op::Add });
+    }
+
+    /// The sketches a feature is built from, shown under it in the tree.
+    fn sketches_of(f: &Feature) -> Vec<String> {
+        match &f.kind {
+            FeatureKind::Extrude { sketch, .. } | FeatureKind::Revolve { sketch, .. } => vec![sketch.clone()],
+            FeatureKind::Sweep { profile, path, .. } => vec![profile.clone(), path.clone()],
+            FeatureKind::Loft { sketches, .. } => sketches.clone(),
+            _ => vec![],
+        }
+    }
+
     /// Turn the selected (or newest) sketch about its centerline.
     fn add_revolve(&mut self) {
         let sketches = self.sketch_ids();
@@ -815,12 +908,12 @@ impl App {
     fn edit_selected(&mut self) {
         let Some(feature) = self.selected.as_ref().and_then(|id| self.engine.features().iter().find(|f| &f.id == id)).cloned() else { return };
         match &feature.kind {
-            FeatureKind::Extrude { .. } | FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Revolve { .. } | FeatureKind::Shell { .. } => {
+            FeatureKind::Sketch { plane, geometry: Some(geometry), .. } => self.start_sketch(Some(feature.id.clone()), plane.clone(), geometry.clone()),
+            FeatureKind::Sketch { .. } => self.toast(ToastKind::Info, "This sketch was written as fixed outlines.", Some("Only sketches drawn in the app, or given as geometry, can be edited here.".into())),
+            _ => {
                 self.editing = Some(FeatureEdit { draft: feature, pick_face: false, focus: true, checkpoint: self.engine.checkpoint(), error: None });
                 self.refresh_mesh();
             }
-            FeatureKind::Sketch { plane, geometry: Some(geometry), .. } => self.start_sketch(Some(feature.id.clone()), plane.clone(), geometry.clone()),
-            FeatureKind::Sketch { .. } => self.toast(ToastKind::Info, "This sketch was written as fixed outlines.", Some("Only sketches drawn in the app, or given as geometry, can be edited here.".into())),
         }
     }
 
@@ -968,7 +1061,7 @@ impl App {
 
             if let Some(tool) = self.sketch.as_ref().map(|s| s.tool) {
                 // Names fit on a normal window; on a narrow one the icons carry it.
-                let labels = ui.available_width() > 1080.0;
+                let labels = ui.available_width() > 1140.0;
                 self.bar_action(ui, Action::FinishSketch, "Finish", labels, false, Some(theme::good()));
                 self.bar_action(ui, Action::CancelSketch, "Cancel", labels, false, Some(theme::bad()));
                 bar_rule(ui);
@@ -994,6 +1087,7 @@ impl App {
                 self.bar_action(ui, Action::Tool(corner), if corner == Tool::Fillet { "Fillet" } else { "Chamfer" }, labels, tool == corner, None);
                 self.bar_more(ui, "corner", &[Action::Tool(Tool::Fillet), Action::Tool(Tool::Chamfer)]);
                 self.bar_action(ui, Action::Tool(Tool::Trim), "Trim", labels, tool == Tool::Trim, None);
+                self.bar_action(ui, Action::Offset, "Offset", labels, false, None);
                 self.bar_action(ui, Action::Mirror, "Mirror", labels, false, None);
                 let circular = self.sketch.as_ref().and_then(|s| s.pattern.as_ref()).is_some_and(|p| p.kind == PatternKind::Circular);
                 let patterning = self.sketch.as_ref().is_some_and(|s| s.pattern.is_some());
@@ -1007,10 +1101,16 @@ impl App {
                 self.bar_action(ui, Action::Extrude, "Extrude", true, false, None);
                 self.bar_action(ui, Action::Cut, "Cut", true, false, None);
                 self.bar_action(ui, Action::Revolve, "Revolve", true, false, None);
+                self.bar_action(ui, Action::Sweep, "Sweep", true, false, None);
+                self.bar_action(ui, Action::Loft, "Loft", true, false, None);
                 bar_rule(ui);
                 self.bar_action(ui, Action::Fillet, "Fillet", true, false, None);
                 self.bar_action(ui, Action::Chamfer, "Chamfer", true, false, None);
                 self.bar_action(ui, Action::Shell, "Shell", true, false, None);
+                bar_rule(ui);
+                self.bar_action(ui, Action::FeatureLinear, "Pattern", true, false, None);
+                self.bar_more(ui, "pattern", &[Action::FeatureLinear, Action::FeatureCircular]);
+                self.bar_action(ui, Action::FeatureMirror, "Mirror", true, false, None);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1086,11 +1186,7 @@ impl App {
         ui.add_space(2.0);
 
         let features: Vec<Feature> = self.engine.features().to_vec();
-        let sketch_of = |f: &Feature| match &f.kind {
-            FeatureKind::Extrude { sketch, .. } | FeatureKind::Revolve { sketch, .. } => Some(sketch.clone()),
-            _ => None,
-        };
-        let absorbed: Vec<String> = features.iter().filter_map(sketch_of).collect();
+        let absorbed: Vec<String> = features.iter().flat_map(Self::sketches_of).collect();
         let editing_id = self.editing.as_ref().map(|e| e.draft.id.clone()).or_else(|| self.sketch.as_ref().and_then(|s| s.feature_id.clone()));
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if features.is_empty() {
@@ -1102,12 +1198,12 @@ impl App {
             // (feature, depth, whether it has a child, shown open)
             let mut rows: Vec<(&Feature, usize, Option<bool>)> = Vec::new();
             for feature in features.iter().filter(|f| !absorbed.contains(&f.id)) {
-                let child = sketch_of(feature).and_then(|id| features.iter().find(|f| f.id == id));
+                let children: Vec<&Feature> = Self::sketches_of(feature).iter().filter_map(|id| features.iter().find(|f| &f.id == id)).collect();
                 // A feature opens by itself while its sketch is being edited or is selected.
-                let open = child.map(|c| self.expanded.contains(&feature.id) || editing_id.as_deref() == Some(c.id.as_str()) || self.selected.as_deref() == Some(c.id.as_str()));
+                let open = (!children.is_empty()).then(|| self.expanded.contains(&feature.id) || children.iter().any(|c| editing_id.as_deref() == Some(c.id.as_str()) || self.selected.as_deref() == Some(c.id.as_str())));
                 rows.push((feature, 0, open));
-                if let (Some(child), Some(true)) = (child, open) {
-                    rows.push((child, 1, None));
+if open == Some(true) {
+                    rows.extend(children.into_iter().map(|c| (c, 1, None)));
                 }
             }
             for (feature, depth, open) in rows {
@@ -1120,6 +1216,11 @@ impl App {
                     FeatureKind::Chamfer { .. } => icon::POLYGON,
                     FeatureKind::Revolve { .. } => icon::ARROWS_CLOCKWISE,
                     FeatureKind::Shell { .. } => icon::BOUNDING_BOX,
+                    FeatureKind::LinearPattern { .. } => icon::DOTS_THREE,
+                    FeatureKind::CircularPattern { .. } => icon::CIRCLES_THREE,
+                    FeatureKind::Mirror { .. } => icon::FLIP_HORIZONTAL,
+                    FeatureKind::Sweep { .. } => icon::WAVE_SINE,
+                    FeatureKind::Loft { .. } => icon::STACK,
                 };
                 let fill = if editing_id.as_deref() == Some(feature.id.as_str()) {
                     Some(theme::accent_wash())
@@ -1135,7 +1236,7 @@ impl App {
                 if on_arrow {
                     if !self.expanded.remove(&feature.id) {
                         self.expanded.insert(feature.id.clone());
-                    } else if self.selected.as_ref().is_some_and(|s| Some(s) == sketch_of(feature).as_ref()) {
+                    } else if self.selected.as_ref().is_some_and(|s| Self::sketches_of(feature).contains(s)) {
                         self.selected = Some(feature.id.clone()); // closing it puts the selection back on the feature
                     }
                 } else if response.double_clicked() {
@@ -1216,6 +1317,19 @@ impl App {
         })
         .response
         .on_hover_text("Blue geometry can still move. Black is pinned down by relations and dimensions.");
+        if let Some(session) = &mut self.sketch {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Offset from plane").color(theme::muted())).on_hover_text("Moves the whole sketch off the plane or face it was started on, along its normal.");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut offset = session.offset;
+                    let field = egui::DragValue::new(&mut offset).speed(0.25).custom_formatter(|v, _| crate::sketch_ui::format_value(v)).custom_parser(crate::sketch_ui::parse_value).suffix(" mm").update_while_editing(false);
+                    if ui.add(field.min_size(egui::vec2(96.0, theme::HIT))).changed() {
+                        session.set_offset(offset);
+                        self.scene_dirty = true;
+                    }
+                });
+            });
+        }
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if let Some(session) = self.sketch.as_mut().filter(|s| s.pattern.is_some() || matches!(s.tool, Tool::Polygon | Tool::Fillet | Tool::Chamfer)) {
@@ -1401,8 +1515,135 @@ impl App {
         }
     }
 
+    /// The panel for patterns, mirrors, sweeps and lofts.
+    fn repeat_inspector(&mut self, ui: &mut egui::Ui) {
+        let sketches = self.sketch_ids();
+        let Some(edit) = &mut self.editing else { return };
+        let before = edit.draft.clone();
+        let (glyph, what) = match &edit.draft.kind {
+            FeatureKind::LinearPattern { feature, .. } => (icon::DOTS_THREE, format!("Linear pattern of {feature}")),
+            FeatureKind::CircularPattern { feature, .. } => (icon::CIRCLES_THREE, format!("Circular pattern of {feature}")),
+            FeatureKind::Mirror { feature, .. } => (icon::FLIP_HORIZONTAL, format!("Mirror of {feature}")),
+            FeatureKind::Sweep { .. } => (icon::WAVE_SINE, "Sweep: moves an outline along a path".to_string()),
+            _ => (icon::STACK, "Loft: joins outlines with a smooth skin".to_string()),
+        };
+        let mut decision = Self::inspector_header(ui, glyph, &edit.draft.id, &what, edit.error.is_none(), "Keep the changes  (Enter)", "Discard the changes  (Esc)");
+        let mut focus = edit.focus;
+        let mut number = |ui: &mut egui::Ui, label: &str, value: &mut f64, suffix: &str, range: std::ops::RangeInclusive<f64>, first: bool| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).color(theme::muted()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let field = ui.add(egui::DragValue::new(value).speed(0.25).range(range).custom_formatter(|v, _| crate::sketch_ui::format_value(v)).custom_parser(crate::sketch_ui::parse_value).suffix(suffix).update_while_editing(false).min_size(egui::vec2(120.0, theme::HIT)));
+                    if first && focus {
+                        field.request_focus();
+                        ui.ctx().request_repaint();
+                        focus = !field.has_focus();
+                    }
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        decision = Some(true);
+                    }
+                });
+            });
+        };
+        let count_row = |ui: &mut egui::Ui, count: &mut usize| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Count, with the original").color(theme::muted()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(egui::DragValue::new(count).speed(0.08).range(2..=500).min_size(egui::vec2(120.0, theme::HIT)));
+                });
+            });
+        };
+        // Pick a model axis for a direction, an axis of rotation or the normal of a mirror plane.
+        let axis_row = |ui: &mut egui::Ui, names: [&str; 3], vector: &mut [f64; 3]| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let width = (ui.available_width() - 8.0) / 3.0;
+                for (k, name) in names.iter().enumerate() {
+                    let on = vector[k].abs() > 0.99;
+                    if ui.add(egui::Button::new(*name).selected(on).min_size(egui::vec2(width, theme::HIT))).clicked() {
+                        *vector = [0.0; 3];
+                        vector[k] = 1.0;
+                    }
+                }
+            });
+        };
+        let op_row = |ui: &mut egui::Ui, op: &mut Op| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let width = (ui.available_width() - 4.0) / 2.0;
+                for (value, name) in [(Op::Add, "Add"), (Op::Cut, "Cut")] {
+                    if ui.add(egui::Button::new(name).selected(*op == value).min_size(egui::vec2(width, theme::HIT))).clicked() {
+                        *op = value;
+                    }
+                }
+            });
+        };
+        match &mut edit.draft.kind {
+            FeatureKind::LinearPattern { direction, spacing, count, .. } => {
+                Self::section(ui, "Copies");
+                number(ui, "Spacing", spacing, " mm", -1.0e5..=1.0e5, true);
+                count_row(ui, count);
+                Self::section(ui, "Direction");
+                axis_row(ui, ["Along X", "Along Y", "Along Z"], direction);
+                ui.label(RichText::new("A negative spacing goes the other way.").size(12.0).color(theme::muted()));
+            }
+            FeatureKind::CircularPattern { axis, count, angle, .. } => {
+                Self::section(ui, "Copies");
+                count_row(ui, count);
+                number(ui, "Spread over", angle, "°", 1.0..=360.0, true);
+                Self::section(ui, "Around");
+                axis_row(ui, ["X axis", "Y axis", "Z axis"], axis);
+                ui.label(RichText::new("The axis passes through the origin.").size(12.0).color(theme::muted()));
+            }
+            FeatureKind::Mirror { normal, .. } => {
+                Self::section(ui, "Across");
+                axis_row(ui, ["Right plane", "Top plane", "Front plane"], normal);
+            }
+            FeatureKind::Sweep { profile, path, op } => {
+                Self::section(ui, "Outline");
+                egui::ComboBox::from_id_salt("sweep profile").width(ui.available_width()).selected_text(profile.clone()).show_ui(ui, |ui| {
+                    for s in &sketches {
+                        ui.selectable_value(profile, s.clone(), s);
+                    }
+                });
+                Self::section(ui, "Path");
+                egui::ComboBox::from_id_salt("sweep path").width(ui.available_width()).selected_text(path.clone()).show_ui(ui, |ui| {
+                    for s in &sketches {
+                        ui.selectable_value(path, s.clone(), s);
+                    }
+                });
+                Self::section(ui, "Result");
+                op_row(ui, op);
+            }
+            FeatureKind::Loft { sketches: chosen, ruled, op } => {
+                Self::section(ui, "Outlines, in order");
+                for s in &sketches {
+                    let mut on = chosen.contains(s);
+                    if ui.checkbox(&mut on, s).changed() {
+                        if on {
+                            chosen.push(s.clone());
+                            chosen.sort_by_key(|c| sketches.iter().position(|s| s == c));
+                        } else {
+                            chosen.retain(|c| c != s);
+                        }
+                    }
+                }
+                ui.checkbox(ruled, "Flat sides between outlines");
+                Self::section(ui, "Result");
+                op_row(ui, op);
+            }
+            _ => {}
+        }
+        edit.focus = focus && matches!(edit.draft.kind, FeatureKind::LinearPattern { .. } | FeatureKind::CircularPattern { .. });
+        let changed = edit.draft != before;
+        self.finish_inspector(ui, changed, decision);
+    }
+
     /// The panel for features set by one number: fillet, chamfer, shell, revolve.
     fn blend_inspector(&mut self, ui: &mut egui::Ui) {
+        if self.editing.as_ref().is_some_and(|e| matches!(e.draft.kind, FeatureKind::LinearPattern { .. } | FeatureKind::CircularPattern { .. } | FeatureKind::Mirror { .. } | FeatureKind::Sweep { .. } | FeatureKind::Loft { .. })) {
+            return self.repeat_inspector(ui);
+        }
         let Some(edit) = &mut self.editing else { return };
         let before = edit.draft.clone();
         let error_free = edit.error.is_none();
@@ -2068,6 +2309,14 @@ impl App {
         self.fit(Some(iso_rotation()));
         match name {
             "empty" => self.tree_hover_plane = None,
+            "repeat" => {
+                self.selected = Some("Cut1".into());
+                self.add_repeat(Action::FeatureLinear);
+                if let Some(FeatureKind::LinearPattern { spacing, count, .. }) = self.editing.as_mut().map(|e| &mut e.draft.kind) {
+                    (*spacing, *count) = (9.0, 4);
+                }
+                self.apply_draft();
+            }
             "revolve" => {
                 self.exec(Command::Clear);
                 // A stepped outline beside a centerline along Y.

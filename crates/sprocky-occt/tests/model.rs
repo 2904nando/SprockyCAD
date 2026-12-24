@@ -295,3 +295,48 @@ fn revolve_and_shell() {
     let missing = send(&mut engine, r#"{"cmd":"add","feature":{"type":"shell","thickness":1,"open":[[20,15,10]]}}"#);
     assert_eq!(missing.error.unwrap().code, "face_not_found");
 }
+
+#[test]
+fn patterns_mirror_sweep_and_loft() {
+    let mut engine = Engine::new(OcctKernel);
+    // A 100 x 60 x 10 plate with one 6 mm hole near a corner and one boss.
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[-50,-30],"max":[50,30]}}]}}"#);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"plate","type":"extrude","sketch":"s","extent":{"type":"blind","distance":10}}}"#);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"sh","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"circle","center":[-40,-20],"radius":3}}]}}"#);
+    let one = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"hole","type":"extrude","sketch":"sh","op":"cut","extent":{"type":"through_all"}}}"#).state.body.unwrap().volume;
+    let hole = PI * 9.0 * 10.0;
+    assert!((one - (60000.0 - hole)).abs() < 1e-6);
+    // Five holes in a row, then that row is not repeated but the seed is mirrored to the far side.
+    let row = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"row","type":"linear_pattern","feature":"hole","direction":[1,0,0],"spacing":20,"count":5}}"#).state.body.unwrap();
+    assert!((row.volume - (60000.0 - 5.0 * hole)).abs() < 1e-6, "{}", row.volume);
+    let mirrored = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"far","type":"mirror","feature":"hole","point":[0,0,0],"normal":[0,1,0]}}"#).state.body.unwrap();
+    assert!((mirrored.volume - (60000.0 - 6.0 * hole)).abs() < 1e-6);
+    // A boss repeated four times around the Z axis.
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"sb","type":"sketch","plane":{"offset":{"plane":"xy","distance":10}},"profiles":[{"outer":{"type":"circle","center":[15,0],"radius":4}}]}}"#);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"boss","type":"extrude","sketch":"sb","extent":{"type":"blind","distance":5}}}"#);
+    let ring = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"ring","type":"circular_pattern","feature":"boss","origin":[0,0,0],"axis":[0,0,1],"count":4}}"#).state.body.unwrap();
+    assert!((ring.volume - (60000.0 - 6.0 * hole + 4.0 * PI * 16.0 * 5.0)).abs() < 1e-6, "{}", ring.volume);
+    assert!((ring.bbox_max[1] - 30.0).abs() < 1e-6 && (ring.bbox_max[2] - 15.0).abs() < 1e-6);
+    // Changing the seed changes every copy.
+    let wider = ok(&mut engine, r#"{"cmd":"update","feature":{"id":"sh","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"circle","center":[-40,-20],"radius":4}}]}}"#).state.body.unwrap();
+    assert!((ring.volume - wider.volume - 6.0 * PI * 7.0 * 10.0).abs() < 1e-6);
+    let bad = send(&mut engine, r#"{"cmd":"add","feature":{"type":"linear_pattern","feature":"s","direction":[1,0,0],"spacing":5,"count":3}}"#);
+    assert_eq!(bad.error.unwrap().code, "bad_reference");
+
+    // Sweep: a 4 x 4 square on the Right plane along an L-shaped path with a rounded corner on the Front plane.
+    let mut engine = Engine::new(OcctKernel);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"path","type":"sketch","plane":"xy","geometry":{
+        "points":[{"id":1,"at":[30,0]},{"id":2,"at":[40,10]},{"id":3,"at":[40,40]},{"id":4,"at":[30,10]}],
+        "curves":[{"id":1,"type":"line","a":0,"b":1},{"id":2,"type":"arc","center":4,"start":1,"end":2},{"id":3,"type":"line","a":2,"b":3}]}}}"#);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"shape","type":"sketch","plane":"yz","profiles":[{"outer":{"type":"rect","min":[-2,-2],"max":[2,2]}}]}}"#);
+    let swept = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"rail","type":"sweep","profile":"shape","path":"path"}}"#).state.body.unwrap();
+    let length = 30.0 + PI * 10.0 / 2.0 + 30.0;
+    assert!((swept.volume - 16.0 * length).abs() < 0.05, "{} vs {}", swept.volume, 16.0 * length);
+
+    // Loft: a 20 x 20 square up to a 10 x 10 square 30 above it, with flat sides: a frustum.
+    let mut engine = Engine::new(OcctKernel);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"a","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[-10,-10],"max":[10,10]}}]}}"#);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"b","type":"sketch","plane":{"offset":{"plane":"xy","distance":30}},"profiles":[{"outer":{"type":"rect","min":[-5,-5],"max":[5,5]}}]}}"#);
+    let loft = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"horn","type":"loft","sketches":["a","b"],"ruled":true}}"#).state.body.unwrap();
+    assert!((loft.volume - 30.0 / 3.0 * (400.0 + 100.0 + 200.0)).abs() < 1e-6, "{}", loft.volume);
+}

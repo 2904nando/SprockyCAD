@@ -745,6 +745,55 @@ pub fn solve(g: &mut SketchGeometry, drag: Option<(Id, Vec2)>) -> SolveReport {
 
 /// The closed regions of a sketch. Loops inside other loops become holes.
 /// Construction curves are ignored. Open or branching chains are an error.
+/// The one chain of curves in a sketch, for a sweep to follow: where it starts,
+/// the pieces in order, and whether it closes on itself.
+pub fn path(g: &SketchGeometry) -> Result<(Vec2, Vec<Segment>, bool), String> {
+    let curves: Vec<&Curve> = g.curves.iter().filter(|c| !c.construction).collect();
+    let ends = |c: &Curve| match c.kind {
+        CurveKind::Line { a, b } | CurveKind::Arc { start: a, end: b, .. } => Some((a, b)),
+        CurveKind::Circle { .. } => None,
+    };
+    if curves.is_empty() || curves.iter().any(|c| ends(c).is_none()) {
+        return Err("a path is a chain of lines and arcs (no full circles)".into());
+    }
+    let degree = |p: Id| curves.iter().filter(|c| ends(c).is_some_and(|(a, b)| a == p || b == p)).count();
+    let all_ends: Vec<Id> = curves.iter().flat_map(|c| ends(c).map(|(a, b)| [a, b]).unwrap_or_default()).collect();
+    if all_ends.iter().any(|p| degree(*p) > 2) {
+        return Err("the path branches; it must be one chain".into());
+    }
+    let loose: Vec<Id> = all_ends.iter().copied().filter(|p| degree(*p) == 1).collect();
+    let closed = loose.is_empty();
+    if !closed && loose.len() != 2 {
+        return Err("the path is in several pieces; it must be one chain".into());
+    }
+    let first = if closed { all_ends[0] } else { loose[0] };
+    let (mut at, mut used, mut segments) = (first, vec![false; curves.len()], Vec::new());
+    while let Some(i) = (0..curves.len()).find(|i| !used[*i] && ends(curves[*i]).is_some_and(|(a, b)| a == at || b == at)) {
+        used[i] = true;
+        let (a, b) = ends(curves[i]).expect("checked");
+        let next = if a == at { b } else { a };
+        let to = g.point(next).ok_or("missing point")?;
+        segments.push(match curves[i].kind {
+            CurveKind::Arc { center, start, end } => {
+                let (c, s, e) = (g.point(center).ok_or("missing point")?, g.point(start).ok_or("missing point")?, g.point(end).ok_or("missing point")?);
+                let a0 = (s[1] - c[1]).atan2(s[0] - c[0]);
+                let mut a1 = (e[1] - c[1]).atan2(e[0] - c[0]);
+                if a1 <= a0 {
+                    a1 += std::f64::consts::TAU;
+                }
+                let (r, mid) = (dist(c, s), (a0 + a1) / 2.0);
+                Segment::Arc { via: [c[0] + r * mid.cos(), c[1] + r * mid.sin()], to }
+            }
+            _ => Segment::Line { to },
+        });
+        at = next;
+    }
+    if used.iter().any(|u| !u) {
+        return Err("the path is in several pieces; it must be one chain".into());
+    }
+    Ok((g.point(first).ok_or("missing point")?, segments, closed))
+}
+
 pub fn profiles(g: &SketchGeometry) -> Result<Vec<Profile>, String> {
     // Points joined by a coincident constraint count as one vertex.
     let mut parent: HashMap<Id, Id> = HashMap::new();

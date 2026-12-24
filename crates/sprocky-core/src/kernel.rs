@@ -1,7 +1,7 @@
 //! The boundary between the application and the geometry kernel.
 //! The engine only ever talks to this trait, so the kernel can be swapped.
 
-use crate::model::{Profile, Vec2, Vec3};
+use crate::model::{Segment, Profile, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 
@@ -68,6 +68,13 @@ pub trait Kernel {
     fn revolve(&self, frame: &Frame, profile: &Profile, origin: Vec3, direction: Vec3, angle: f64) -> Result<Self::Solid, String>;
     /// Hollow the solid, leaving walls of `thickness` and removing the faces that pass through the points in `open`.
     fn shell(&self, solid: &Self::Solid, thickness: f64, open: &[Vec3]) -> Result<Self::Solid, String>;
+    fn rotate(&self, solid: &Self::Solid, origin: Vec3, axis: Vec3, angle: f64) -> Self::Solid;
+    fn mirror(&self, solid: &Self::Solid, point: Vec3, normal: Vec3) -> Self::Solid;
+    fn copy(&self, solid: &Self::Solid) -> Self::Solid;
+    /// Move a profile on `frame` along the curve on `path_frame` that starts at `start` and runs through `segments`.
+    fn sweep(&self, frame: &Frame, profile: &Profile, path_frame: &Frame, start: Vec2, segments: &[Segment], closed: bool) -> Result<Self::Solid, String>;
+    /// Skin through the outer outlines of the profiles, in order.
+    fn loft(&self, sections: &[(Frame, Profile)], ruled: bool) -> Result<Self::Solid, String>;
     fn boolean(&self, a: &Self::Solid, b: &Self::Solid, op: BoolOp) -> Result<Self::Solid, String>;
     fn translate(&self, solid: Self::Solid, by: Vec3) -> Self::Solid;
     /// Keep the part of `solid` on the side of the plane through `point` that `keep` points to.

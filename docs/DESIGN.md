@@ -77,7 +77,8 @@ rules new features have to follow. Read it before adding a button.
 
 ## Sketching
 
-A sketch goes on a plane or on a flat face of the body. Double-click one, or
+A sketch goes on a plane or on a flat face of the body, or a set distance
+off either ("Offset from plane" in the sketch panel). Double-click one, or
 select it and press `S`. `N` looks straight at the sketch (or at a selected
 face or plane); pressing it again looks from behind.
 
@@ -108,6 +109,7 @@ Modify tools work on what is already drawn:
 | Chamfer | The same, with a straight cut. The two distances from the sharp corner become dimensions. |
 | Trim (`T`) | Click the piece of a line, arc or circle to cut away. It is removed back to where it crosses other geometry, and the cut ends stay on what they were cut against. A piece that crosses nothing is deleted. |
 | Mirror | Select what to mirror and a line to mirror across (a centerline in the selection is used; otherwise the last line selected). The copies stay mirrored. |
+| Offset | Select curves, press Offset, type the distance; "Other side" flips it. Corners between lines stay sharp, and the copy stays that distance from the original. |
 | Linear / circular pattern | Select curves, set count and spacing (or the angle to spread over) in the side panel, accept. Copies keep the size of the original. A point in the selection is the centre of a circular pattern; otherwise the origin is. |
 
 ## Features on the part
@@ -117,6 +119,9 @@ Modify tools work on what is already drawn:
 | Extrude, Cut | From a sketch: blind, mid plane, through all, or **up to face** (pick the flat face to stop at; the direction is found for you, and a tilted face gives a tilted end). |
 | Revolve | Turns a sketch about its centerline: draw the outline and one centerline in the same sketch. Angle up to a full turn; adds or cuts. |
 | Fillet, Chamfer | Click edges of the part (Shift-click adds), then the button. Type the size; click more edges to add or remove them while the panel is open. |
+| Sweep | Moves the closed outline of one sketch along the chain of lines and arcs drawn in another. The outline should sit at the start of the path, square to it. The two newest sketches are used; the panel lets you swap them. |
+| Loft | Joins the outlines of two or more sketches with a smooth skin, or flat sides. Draw them on planes at different heights with "Offset from plane" in the sketch panel. |
+| Pattern, Mirror | Select an extrude, cut or revolve in the tree, then Pattern (linear, or circular under the arrow) or Mirror. Copies follow the original when it changes. |
 | Shell | Click the face to open, then Shell. The part is hollowed, leaving walls of the thickness you type; the outside keeps its size. |
 
 Edges light up under the pointer and take priority over the face behind
@@ -175,5 +180,5 @@ the code names a colour.
 - Fillets, chamfers and up-to-face extents remember where their edges and
   faces were, in the same way.
 - Not designed yet: sketching on curved faces or offset
-  planes from the interface, splines, ellipses, offset, feature patterns,
-  and the assembly workspace.
+  planes other than parallel ones, splines, ellipses, and the assembly
+  workspace.

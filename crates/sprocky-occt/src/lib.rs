@@ -34,7 +34,14 @@ fn loop_edges(frame: &Frame, l: &Loop) -> Result<Vec<Edge>, cadrum::Error> {
             let pts: Vec<DVec3> = points.iter().map(|p| at(frame, *p)).collect();
             Ok(vec![Edge::bspline(&pts, Boundary::Periodic)?])
         }
-        Loop::Path { start, segments } => {
+        Loop::Path { start, segments } => path_edges(frame, start, segments, true),
+    }
+}
+
+/// Edges along a chain of lines, arcs and splines; `close` adds a line back to the start if needed.
+fn path_edges(frame: &Frame, start: &Vec2, segments: &[Segment], close: bool) -> Result<Vec<Edge>, cadrum::Error> {
+    {
+        {
             let mut edges = Vec::with_capacity(segments.len() + 1);
             let mut cursor = *start;
             for segment in segments {
@@ -57,7 +64,7 @@ fn loop_edges(frame: &Frame, l: &Loop) -> Result<Vec<Edge>, cadrum::Error> {
                 }
             }
             let gap = ((cursor[0] - start[0]).powi(2) + (cursor[1] - start[1]).powi(2)).sqrt();
-            if gap > 1e-9 {
+            if close && gap > 1e-9 {
                 edges.push(Edge::line(at(frame, cursor), at(frame, *start))?);
             }
             Ok(edges)
@@ -100,6 +107,31 @@ impl Kernel for OcctKernel {
         }
         // Negative: the walls grow inward, so the outside keeps its size.
         solid.shell(-thickness, faces).map_err(|e| format!("{e:?}"))
+    }
+
+    fn rotate(&self, solid: &Solid, origin: Vec3, axis: Vec3, angle: f64) -> Solid {
+        solid.clone().rotate(v(origin), v(axis), angle)
+    }
+    fn mirror(&self, solid: &Solid, point: Vec3, normal: Vec3) -> Solid {
+        solid.mirror(v(point), v(normal))
+    }
+    fn copy(&self, solid: &Solid) -> Solid {
+        solid.clone()
+    }
+
+    fn sweep(&self, frame: &Frame, profile: &Profile, path_frame: &Frame, start: Vec2, segments: &[Segment], closed: bool) -> Result<Solid, String> {
+        let outline = loop_edges(frame, &profile.outer).map_err(|e| format!("profile: {e:?}"))?;
+        let spine = path_edges(path_frame, &start, segments, closed).map_err(|e| format!("path: {e:?}"))?;
+        // The profile keeps its angle to the path as it goes round bends.
+        Solid::sweep(&outline, &spine, cadrum::Frame::Torsion).map_err(|e| format!("{e:?}"))
+    }
+
+    fn loft(&self, sections: &[(Frame, Profile)], ruled: bool) -> Result<Solid, String> {
+        let mut wires = Vec::new();
+        for (i, (frame, profile)) in sections.iter().enumerate() {
+            wires.push(loop_edges(frame, &profile.outer).map_err(|e| format!("section {}: {e:?}", i + 1))?);
+        }
+        Solid::loft(wires.iter().map(|w| w.iter()), ruled).map_err(|e| format!("{e:?}"))
     }
 
     fn boolean(&self, a: &Solid, b: &Solid, op: BoolOp) -> Result<Solid, String> {

@@ -72,6 +72,34 @@ pub enum FeatureKind {
         #[serde(default)]
         reverse: bool,
     },
+    /// Repeats what an earlier extrude or revolve did, `count` times in all, `spacing` apart along `direction`.
+    LinearPattern { feature: String, direction: Vec3, spacing: f64, count: usize },
+    /// Repeats an earlier extrude or revolve `count` times in all around an axis, spread over `angle` degrees.
+    CircularPattern {
+        feature: String,
+        origin: Vec3,
+        axis: Vec3,
+        count: usize,
+        #[serde(default = "full_turn")]
+        angle: f64,
+    },
+    /// Repeats an earlier extrude or revolve mirrored across the plane through `point` with normal `normal`.
+    Mirror { feature: String, point: Vec3, normal: Vec3 },
+    /// Moves the closed outline of sketch `profile` along the open or closed curve drawn in sketch `path`.
+    Sweep {
+        profile: String,
+        path: String,
+        #[serde(default)]
+        op: Op,
+    },
+    /// Joins the outlines of two or more sketches, in order, with a smooth skin (or flat panels if `ruled`).
+    Loft {
+        sketches: Vec<String>,
+        #[serde(default)]
+        ruled: bool,
+        #[serde(default)]
+        op: Op,
+    },
     /// Hollows the body, leaving walls of `thickness`. Each entry of `open`
     /// is a point on a face to remove, which becomes an opening.
     Shell { thickness: f64, open: Vec<Vec3> },
@@ -92,6 +120,11 @@ impl FeatureKind {
             FeatureKind::Extrude { .. } => "extrude",
             FeatureKind::Revolve { .. } => "revolve",
             FeatureKind::Shell { .. } => "shell",
+            FeatureKind::LinearPattern { .. } => "linear_pattern",
+            FeatureKind::CircularPattern { .. } => "circular_pattern",
+            FeatureKind::Mirror { .. } => "mirror",
+            FeatureKind::Sweep { .. } => "sweep",
+            FeatureKind::Loft { .. } => "loft",
             FeatureKind::Fillet { .. } => "fillet",
             FeatureKind::Chamfer { .. } => "chamfer",
         }
@@ -329,6 +362,37 @@ pub fn validate(features: &mut [Feature]) -> Result<(), SprockyError> {
                 if let Some([a, b]) = axis {
                     if !finite2(a) || !finite2(b) || (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9 {
                         return Err(SprockyError::new("invalid_axis", "the axis needs two different finite points").feature(&id));
+                    }
+                }
+            }
+            FeatureKind::LinearPattern { feature, .. } | FeatureKind::CircularPattern { feature, .. } | FeatureKind::Mirror { feature, .. } => {
+                if !features[..i].iter().any(|f| &f.id == feature && matches!(f.kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. })) {
+                    return Err(SprockyError::new("bad_reference", format!("no extrude or revolve named '{feature}' before this feature")).feature(&id).hint("patterns and mirrors repeat an extrude or a revolve"));
+                }
+                let (vector, ok) = match &features[i].kind {
+                    FeatureKind::LinearPattern { direction, spacing, count, .. } => (*direction, spacing.is_finite() && spacing.abs() > 1e-9 && (2..=500).contains(count)),
+                    FeatureKind::CircularPattern { origin, axis, count, angle, .. } => (*axis, origin.iter().all(|v| v.is_finite()) && (2..=500).contains(count) && angle.is_finite() && *angle > 0.0 && *angle <= 360.0),
+                    FeatureKind::Mirror { point, normal, .. } => (*normal, point.iter().all(|v| v.is_finite())),
+                    _ => unreachable!(),
+                };
+                if !ok || !vector.iter().all(|v| v.is_finite()) || dot(vector, vector) < 1e-12 {
+                    return Err(SprockyError::new("invalid_pattern", "a pattern needs a count from 2 to 500, a spacing or angle that is not zero, and a direction that is not zero").feature(&id));
+                }
+            }
+            FeatureKind::Sweep { profile, path, .. } => {
+                for sketch in [profile, path] {
+                    if !features[..i].iter().any(|f| &f.id == sketch && matches!(f.kind, FeatureKind::Sketch { .. })) {
+                        return Err(SprockyError::new("bad_reference", format!("no sketch named '{sketch}' before this feature")).feature(&id));
+                    }
+                }
+            }
+            FeatureKind::Loft { sketches, .. } => {
+                if sketches.len() < 2 {
+                    return Err(SprockyError::new("invalid_loft", "a loft joins at least two sketches").feature(&id));
+                }
+                for sketch in sketches {
+                    if !features[..i].iter().any(|f| &f.id == sketch && matches!(f.kind, FeatureKind::Sketch { .. })) {
+                        return Err(SprockyError::new("bad_reference", format!("no sketch named '{sketch}' before this feature")).feature(&id));
                     }
                 }
             }

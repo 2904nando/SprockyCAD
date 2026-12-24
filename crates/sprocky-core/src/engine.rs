@@ -278,8 +278,68 @@ impl<K: Kernel> Engine<K> {
     }
 
     fn evaluate(&self, feature: &Feature, earlier: &[Feature], body: Option<Rc<K::Solid>>) -> Result<Option<Rc<K::Solid>>, SprockyError> {
+        // Patterns and mirrors repeat the solids an earlier feature made, moved to new places.
+        if let FeatureKind::LinearPattern { feature: seed, .. } | FeatureKind::CircularPattern { feature: seed, .. } | FeatureKind::Mirror { feature: seed, .. } = &feature.kind {
+            let index = earlier.iter().position(|f| &f.id == seed).expect("validated reference");
+            if earlier[index].suppressed {
+                return Err(SprockyError::new("suppressed_reference", format!("'{seed}' is suppressed")).hint("unsuppress it, or suppress this feature too"));
+            }
+            let Tools::Pieces(pieces, op) = self.tools(&earlier[index], &earlier[..index], &body)? else { unreachable!("validated as extrude or revolve") };
+            let mut copies = Vec::new();
+            let unit = |v: Vec3| scale(v, 1.0 / dot(v, v).sqrt());
+            match &feature.kind {
+                FeatureKind::LinearPattern { direction, spacing, count, .. } => {
+                    for k in 1..*count {
+                        copies.extend(pieces.iter().map(|p| self.kernel.translate(self.kernel.copy(p), scale(unit(*direction), spacing * k as f64))));
+                    }
+                }
+                FeatureKind::CircularPattern { origin, axis, count, angle, .. } => {
+                    // A full turn is shared out evenly; a part turn has a copy at each end.
+                    let step = if *angle >= 360.0 - 1e-9 { 360.0 / *count as f64 } else { angle / (*count as f64 - 1.0) };
+                    for k in 1..*count {
+                        copies.extend(pieces.iter().map(|p| self.kernel.rotate(p, *origin, unit(*axis), (step * k as f64).to_radians())));
+                    }
+                }
+                FeatureKind::Mirror { point, normal, .. } => copies.extend(pieces.iter().map(|p| self.kernel.mirror(p, *point, unit(*normal)))),
+                _ => unreachable!(),
+            }
+            return self.combine(body, copies, op);
+        }
+        match self.tools(feature, earlier, &body)? {
+            Tools::Unchanged => Ok(body),
+            Tools::Body(solid) => Ok(Some(Rc::new(solid))),
+            Tools::Pieces(pieces, op) => self.combine(body, pieces, op),
+        }
+    }
+
+    /// What a feature contributes: nothing, a whole new body, or solids to add to or cut from the body.
+    fn tools(&self, feature: &Feature, earlier: &[Feature], body: &Option<Rc<K::Solid>>) -> Result<Tools<K::Solid>, SprockyError> {
         let (sketch, extent, op, reverse) = match &feature.kind {
-            FeatureKind::Sketch { .. } => return Ok(body), // sketches add no material
+            FeatureKind::Sketch { .. } => return Ok(Tools::Unchanged), // sketches add no material
+            FeatureKind::LinearPattern { .. } | FeatureKind::CircularPattern { .. } | FeatureKind::Mirror { .. } => unreachable!("handled by evaluate"),
+            FeatureKind::Sweep { profile, path, op } => {
+                let (frame, profiles, _) = self.sketch_profiles(profile, earlier)?;
+                let source = earlier.iter().find(|f| &f.id == path).expect("validated reference");
+                let FeatureKind::Sketch { plane, geometry, .. } = &source.kind else { unreachable!("validated as sketch") };
+                let geometry = geometry.as_ref().ok_or_else(|| SprockyError::new("no_path", format!("sketch '{path}' has no drawn curves to follow")))?;
+                let (start, segments, closed) = sketch::path(geometry).map_err(|m| SprockyError::new("no_path", format!("sketch '{path}': {m}")))?;
+                let path_frame = plane.frame()?;
+                let mut pieces = Vec::new();
+                for p in &profiles {
+                    pieces.push(self.kernel.sweep(&frame, p, &path_frame, start, &segments, closed).map_err(|m| SprockyError::new("sweep_failed", m).hint("the profile should sit at the start of the path, square to it, and be small enough for its bends"))?);
+                }
+                return Ok(Tools::Pieces(pieces, *op));
+            }
+            FeatureKind::Loft { sketches, ruled, op } => {
+                let mut sections = Vec::new();
+                for sketch in sketches {
+                    let (frame, profiles, _) = self.sketch_profiles(sketch, earlier)?;
+                    let [profile] = <[Profile; 1]>::try_from(profiles).map_err(|_| SprockyError::new("invalid_loft", format!("sketch '{sketch}' must hold exactly one outline")))?;
+                    sections.push((frame, profile));
+                }
+                let solid = self.kernel.loft(&sections, *ruled).map_err(|m| SprockyError::new("loft_failed", m).hint("the sketches should be on different planes, in order along the shape"))?;
+                return Ok(Tools::Pieces(vec![solid], *op));
+            }
             FeatureKind::Extrude { sketch, extent, op, reverse } => (sketch, extent, op, reverse),
             FeatureKind::Revolve { sketch, axis, angle, op, reverse } => {
                 let (frame, profiles, geometry) = self.sketch_profiles(sketch, earlier)?;
@@ -310,7 +370,7 @@ impl<K: Kernel> Engine<K> {
                 for profile in &profiles {
                     pieces.push(self.kernel.revolve(&frame, profile, origin, direction, turn).map_err(|m| SprockyError::new("revolve_failed", m).hint("the outline must be closed and must not cross the axis"))?);
                 }
-                return self.combine(body, pieces, *op);
+                return Ok(Tools::Pieces(pieces, *op));
             }
             FeatureKind::Shell { thickness, open } => {
                 let current = body.as_deref().ok_or_else(no_body)?;
@@ -321,7 +381,7 @@ impl<K: Kernel> Engine<K> {
                         SprockyError::new("shell_failed", format!("the kernel could not hollow the body ({m})")).hint("try thinner walls; they must be thinner than the smallest feature")
                     }
                 })?;
-                return Ok(Some(Rc::new(result)));
+                return Ok(Tools::Body(result));
             }
             FeatureKind::Fillet { edges, radius: size } | FeatureKind::Chamfer { edges, distance: size } => {
                 let round = matches!(feature.kind, FeatureKind::Fillet { .. });
@@ -333,7 +393,7 @@ impl<K: Kernel> Engine<K> {
                         SprockyError::new(if round { "fillet_failed" } else { "chamfer_failed" }, format!("the kernel could not build it ({m})")).hint("try a smaller size, or fewer edges at once")
                     }
                 })?;
-                return Ok(Some(Rc::new(result)));
+                return Ok(Tools::Body(result));
             }
         };
         let (frame, profiles, _) = self.sketch_profiles(sketch, earlier)?;
@@ -400,7 +460,7 @@ impl<K: Kernel> Engine<K> {
                 None => piece,
             });
         }
-        self.combine(body, pieces, *op)
+        Ok(Tools::Pieces(pieces, *op))
     }
 
     /// The plane and closed outlines of sketch `id`, and its geometry if it was drawn with constraints.
@@ -463,4 +523,11 @@ fn no_body() -> SprockyError {
 
 fn io_error(path: &str, e: std::io::Error) -> SprockyError {
     SprockyError::new("io_error", format!("{path}: {e}"))
+}
+
+/// What one feature contributes to the body.
+enum Tools<S> {
+    Unchanged,
+    Body(S),
+    Pieces(Vec<S>, Op),
 }

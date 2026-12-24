@@ -77,6 +77,8 @@ pub enum Relation {
 pub enum PatternKind {
     Linear,
     Circular,
+    /// Not a pattern but set up the same way: a copy of the selection a set distance to one side.
+    Offset,
 }
 
 /// A pattern being set up: copies of the selected curves, shown before they are added.
@@ -153,6 +155,9 @@ pub struct SketchSession {
     pub feature_id: Option<String>,
     pub plane: Plane,
     pub frame: Frame,
+    /// The plane the sketch was started on, and how far the sketch has been moved off it.
+    base: Plane,
+    pub offset: f64,
     pub geo: SketchGeometry,
     pub report: SolveReport,
     pub tool: Tool,
@@ -544,11 +549,108 @@ fn build_shape(g: &mut SketchGeometry, tool: Tool, clicks: &[Anchor], last: Anch
     }
 }
 
+/// Copies of `source` moved `distance` to their left (negative: to their right),
+/// with corners between lines kept sharp. Lines stay parallel to their
+/// originals at that distance; circles and arcs keep the same centre.
+fn build_offset(g: &mut SketchGeometry, source: &[Id], distance: f64) -> Vec<Id> {
+    let ends = |g: &SketchGeometry, id: Id| match g.curve(id).map(|c| c.kind.clone()) {
+        Some(CurveKind::Line { a, b }) | Some(CurveKind::Arc { start: a, end: b, .. }) => Some((a, b)),
+        _ => None,
+    };
+    // Give every curve in a chain the same direction of travel, so "left" means the same side all along.
+    let mut forward: std::collections::HashMap<Id, bool> = std::collections::HashMap::new();
+    for seed in source {
+        if forward.contains_key(seed) || ends(g, *seed).is_none() {
+            continue;
+        }
+        forward.insert(*seed, true);
+        let mut queue = vec![*seed];
+        while let Some(c) = queue.pop() {
+            let (Some((a, b)), f) = (ends(g, c), forward[&c]) else { continue };
+            let (tail, head) = if f { (a, b) } else { (b, a) };
+            for n in source.iter().filter(|n| **n != c) {
+                let Some((na, nb)) = ends(g, *n) else { continue };
+                let dir = if na == head { Some(true) } else if nb == head { Some(false) } else if nb == tail { Some(true) } else if na == tail { Some(false) } else { None };
+                if let (Some(dir), false) = (dir, forward.contains_key(n)) {
+                    forward.insert(*n, dir);
+                    queue.push(*n);
+                }
+            }
+        }
+    }
+    // Where an end of a curve lands, and (for lines) the direction of the moved line.
+    let moved = |g: &SketchGeometry, id: Id, end: Id| -> Option<(V2, Option<V2>)> {
+        let p = g.point(end)?;
+        let f = *forward.get(&id)?;
+        match g.curve(id)?.kind {
+            CurveKind::Line { a, b } => {
+                let t = mul(unit(sub(g.point(b)?, g.point(a)?)), if f { 1.0 } else { -1.0 });
+                Some((add(p, mul(perp(t), distance)), Some(t)))
+            }
+            CurveKind::Arc { center, .. } => {
+                let c = g.point(center)?;
+                let r = length(sub(p, c)) + if f { -distance } else { distance };
+                (r > 1e-9).then(|| (add(c, mul(unit(sub(p, c)), r)), None))
+            }
+            CurveKind::Circle { .. } => None,
+        }
+    };
+    let mut placed: std::collections::HashMap<(Id, Id), Id> = std::collections::HashMap::new();
+    let mut added = vec![];
+    for id in source {
+        let Some(curve) = g.curve(*id).cloned() else { continue };
+        if let CurveKind::Circle { center, radius } = curve.kind {
+            if radius + distance > 1e-9 {
+                added.push(new_curve(g, CurveKind::Circle { center, radius: radius + distance }, curve.construction));
+            }
+            continue;
+        }
+        let Some((a, b)) = ends(g, *id) else { continue };
+        let mut new_ends = vec![];
+        for end in [a, b] {
+            let Some((at, dir)) = moved(g, *id, end) else { break };
+            // A neighbour sharing this end: two lines meet where their moved lines cross.
+            let neighbour = source.iter().copied().find(|n| n != id && ends(g, *n).is_some_and(|(na, nb)| na == end || nb == end));
+            let shared = neighbour.and_then(|n| placed.get(&(n, end)).copied());
+            let point = match (shared, neighbour.and_then(|n| moved(g, n, end))) {
+                (Some(existing), Some((other, other_dir))) => match (dir, other_dir) {
+                    (Some(_), Some(_)) => Some(existing),
+                    _ if length(sub(other, at)) < 1e-6 => Some(existing),
+                    _ => None,
+                },
+                (None, Some((other, Some(t2)))) if dir.is_some_and(|t1| cross(t1, t2).abs() > 1e-9) => {
+                    let t1 = dir.expect("checked");
+                    Some(new_point(g, add(at, mul(t1, cross(sub(other, at), t2) / cross(t1, t2)))))
+                }
+                _ => None,
+            };
+            let point = point.unwrap_or_else(|| new_point(g, at));
+            placed.insert((*id, end), point);
+            new_ends.push(point);
+        }
+        let [na, nb] = new_ends[..] else { continue };
+        match curve.kind {
+            CurveKind::Line { .. } => {
+                let copy = new_curve(g, CurveKind::Line { a: na, b: nb }, curve.construction);
+                new_constraint(g, K::Parallel { a: *id, b: copy });
+                new_constraint(g, K::PointLineDistance { point: na, line: *id, value: distance.abs() });
+                added.push(copy);
+            }
+            CurveKind::Arc { center, .. } => added.push(new_curve(g, CurveKind::Arc { center, start: na, end: nb }, curve.construction)),
+            CurveKind::Circle { .. } => {}
+        }
+    }
+    added
+}
+
 /// Add the copies a pattern asks for and return the new curves. Each copy is
 /// tied to its original: same sizes, and for a linear pattern the same
 /// directions, so editing the original reshapes them all. Where the copies
 /// sit is left free, to be dimensioned like any other geometry.
 fn build_pattern(g: &mut SketchGeometry, pattern: &Pattern) -> Vec<Id> {
+    if pattern.kind == PatternKind::Offset {
+        return build_offset(g, &pattern.source, pattern.spacing);
+    }
     let existing = g.constraints.clone();
     let mut added = vec![];
     let source_points: Vec<Id> = pattern.source.iter().filter_map(|id| g.curve(*id)).flat_map(|c| curve_points(&c.kind)).collect();
@@ -559,6 +661,7 @@ fn build_pattern(g: &mut SketchGeometry, pattern: &Pattern) -> Vec<Id> {
                     let a = pattern.angle.to_radians();
                     add(p, mul([a.cos(), a.sin()], pattern.spacing * k as f64))
                 }
+                PatternKind::Offset => p,
                 PatternKind::Circular => {
                     // A full turn is shared out evenly; a part turn has a copy at each end.
                     let step = if pattern.total >= 360.0 - 1e-9 { 360.0 / pattern.count as f64 } else { pattern.total / (pattern.count as f64 - 1.0).max(1.0) };
@@ -631,10 +734,16 @@ impl SketchSession {
     pub fn new(feature_id: Option<String>, plane: Plane, geo: SketchGeometry) -> Result<Self, String> {
         let frame = plane.frame().map_err(|e| e.message)?;
         geo.validate()?;
+        let (base, offset) = match &plane {
+            Plane::Offset { plane, distance } => ((**plane).clone(), *distance),
+            other => (other.clone(), 0.0),
+        };
         let mut session = Self {
             feature_id,
             plane,
             frame,
+            base,
+            offset,
             geo,
             report: SolveReport { status: Status::UnderDefined, dof: 0, redundant: 0, free_points: vec![], free_circles: vec![] },
             tool: Tool::Line,
@@ -662,6 +771,16 @@ impl SketchSession {
             session.tool = Tool::Select;
         }
         Ok(session)
+    }
+
+    /// Move the sketch plane `distance` off the plane or face it was started on, along its normal.
+    pub fn set_offset(&mut self, distance: f64) {
+        let plane = if distance.abs() < 1e-9 { self.base.clone() } else { Plane::Offset { plane: Box::new(self.base.clone()), distance } };
+        if let Ok(frame) = plane.frame() {
+            self.plane = plane;
+            self.frame = frame;
+            self.offset = distance;
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2501,6 +2620,7 @@ impl SketchSession {
         self.tool = Tool::Select;
         self.clicks.clear();
         self.dim_target = None;
+        let spacing = if kind == PatternKind::Offset { 5.0 } else { spacing };
         self.pattern = Some(Pattern { kind, count: if kind == PatternKind::Linear { 3 } else { 6 }, spacing, angle: 0.0, total: 360.0, source, center });
     }
     pub fn apply_pattern(&mut self) {
@@ -2532,10 +2652,24 @@ impl SketchSession {
         };
         let mut decision = None;
         if let Some(pattern) = &mut self.pattern {
-            ui.label(RichText::new(if pattern.kind == PatternKind::Linear { "Linear pattern" } else { "Circular pattern" }).strong());
+            ui.label(RichText::new(match pattern.kind {
+                PatternKind::Linear => "Linear pattern",
+                PatternKind::Circular => "Circular pattern",
+                PatternKind::Offset => "Offset",
+            }).strong());
             ui.add_space(2.0);
-            whole(ui, "Count, with the original", &mut pattern.count, 2..=200);
+            if pattern.kind != PatternKind::Offset {
+                whole(ui, "Count, with the original", &mut pattern.count, 2..=200);
+            }
             match pattern.kind {
+                PatternKind::Offset => {
+                    let mut distance = pattern.spacing.abs();
+                    number(ui, "Distance", &mut distance, " mm", 0.001..=1.0e6);
+                    pattern.spacing = distance * pattern.spacing.signum();
+                    if ui.button(format!("{}  Other side", icon::ARROWS_DOWN_UP)).clicked() {
+                        pattern.spacing = -pattern.spacing;
+                    }
+                }
                 PatternKind::Linear => {
                     number(ui, "Spacing", &mut pattern.spacing, " mm", 0.001..=1.0e6);
                     number(ui, "Direction", &mut pattern.angle, "°", -360.0..=360.0);
@@ -2547,7 +2681,7 @@ impl SketchSession {
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new(format!("{}  Add copies", icon::CHECK)).color(theme::on_accent())).fill(theme::accent())).on_hover_text("Add the copies  (Enter)").clicked() {
+                if ui.add(egui::Button::new(RichText::new(format!("{}  Add", icon::CHECK)).color(theme::on_accent())).fill(theme::accent())).on_hover_text("Add them to the sketch  (Enter)").clicked() {
                     decision = Some(true);
                 }
                 if ui.button("Cancel").on_hover_text("Esc").clicked() {
@@ -3349,6 +3483,43 @@ mod tests {
         assert!(s.selection.is_empty());
         s.select_in_box(corner(&s, [5.0, -10.0]), corner(&s, [-10.0, -30.0]), false, &camera, rect);
         assert_eq!(s.selection, vec![Pick::Curve(s.geo.curves[1].id)]);
+    }
+
+    #[test]
+    fn offset_copies_stay_a_set_distance_away() {
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Rectangle, &[ORIGIN_CLICK, at(40.0, 20.0)]);
+        draw(&mut s, Tool::Circle, &[at(60.0, 10.0), at(65.0, 10.0)]);
+        s.set_tool(Tool::Select);
+        s.selection = s.geo.curves.iter().map(|c| Pick::Curve(c.id)).collect();
+        s.start_pattern(PatternKind::Offset);
+        s.pattern.as_mut().unwrap().spacing = -3.0; // to the right of a counter-clockwise outline: outward
+        s.apply_pattern();
+        assert!(s.message.is_none(), "{:?}", s.message);
+        assert_eq!(s.geo.curves.len(), 10);
+        assert_eq!(s.geo.points.len(), 3 + 1 + 4, "the moved rectangle has four corners, not eight");
+        let xs: Vec<f64> = s.geo.points.iter().map(|p| p.at[0]).collect();
+        assert!(xs.iter().any(|x| (x + 3.0).abs() < 1e-6) && xs.iter().any(|x| (x - 43.0).abs() < 1e-6), "{xs:?}");
+        assert!((s.geo.radius(s.geo.curves[9].id).unwrap() - 2.0).abs() < 1e-9, "inward for the circle on that side");
+        assert_eq!(profile_count(&s), 2, "the frame between the rectangles, and the ring");
+        // Stretch the original: the copy keeps its distance.
+        let corner = s.geo.points.iter().find(|p| p.at == [40.0, 20.0]).unwrap().id;
+        s.report = sketch::solve(&mut s.geo, Some((corner, [50.0, 26.0])));
+        let far = s.geo.points.iter().map(|p| p.at[0]).filter(|x| *x < 59.0).fold(f64::MIN, f64::max); // leaving out the circle's centre
+        let edge = s.geo.point(corner).unwrap()[0];
+        assert!((far - edge - 3.0).abs() < 1e-6, "{far} {edge}");
+    }
+
+    #[test]
+    fn a_sketch_can_be_moved_off_its_plane() {
+        let (mut s, _, _) = session();
+        s.set_offset(25.0);
+        assert_eq!(s.plane, Plane::Offset { plane: Box::new(Plane::Xy), distance: 25.0 });
+        assert_eq!(s.frame.origin, [0.0, 0.0, 25.0]);
+        s.set_offset(0.0);
+        assert_eq!(s.plane, Plane::Xy);
+        let again = SketchSession::new(None, Plane::Offset { plane: Box::new(Plane::Xz), distance: 4.0 }, SketchGeometry::default()).unwrap();
+        assert_eq!(again.offset, 4.0);
     }
 
     #[test]

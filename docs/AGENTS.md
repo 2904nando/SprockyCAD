@@ -151,6 +151,22 @@ or about `"axis":[[x1,y1],[x2,y2]]` in sketch coordinates. `angle` is in
 degrees; `op` and `reverse` work as for `extrude`. `shell` hollows the body;
 each entry of `open` is a point on a face to remove.
 
+### Patterns, mirror, sweep and loft
+
+```json
+{"id":"row","type":"linear_pattern","feature":"hole","direction":[1,0,0],"spacing":20,"count":5}
+{"id":"ring","type":"circular_pattern","feature":"boss","origin":[0,0,0],"axis":[0,0,1],"count":4,"angle":360}
+{"id":"far","type":"mirror","feature":"hole","point":[0,0,0],"normal":[0,1,0]}
+{"id":"rail","type":"sweep","profile":"shape","path":"path"}
+{"id":"horn","type":"loft","sketches":["a","b"],"ruled":false}
+```
+
+Patterns and mirrors repeat what an earlier `extrude` or `revolve` did
+(`count` includes the original) and follow it when it changes. A sweep's
+`path` sketch must be given as `geometry`: one chain of lines and arcs. Each
+loft sketch holds exactly one outline; put them on different planes, for
+example `"plane":{"offset":{"plane":"xy","distance":30}}`.
+
 ### `fillet` and `chamfer`
 
 ```json
