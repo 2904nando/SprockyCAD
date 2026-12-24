@@ -98,7 +98,8 @@ impl Kernel for OcctKernel {
             let best = solid.iter_face().map(|f| (f, (f.project(p).0 - p).length())).min_by(|a, b| a.1.total_cmp(&b.1));
             match best {
                 Some((face, gap)) if gap < 0.05 => {
-                    if !faces.iter().any(|f: &&cadrum::Face| f.id() == face.id()) {
+                    // Not by id: the two ends of an extrusion give their faces the same one.
+                    if !faces.iter().any(|f: &&cadrum::Face| std::ptr::eq(*f, face)) {
                         faces.push(face);
                     }
                 }
@@ -169,7 +170,8 @@ impl Kernel for OcctKernel {
             let best = solid.iter_edge().map(|e| (e, (e.project(p).0 - p).length())).min_by(|a, b| a.1.total_cmp(&b.1));
             match best {
                 Some((edge, gap)) if gap < 0.05 => {
-                    if !chosen.iter().any(|e| e.id() == edge.id()) {
+                    // Not by id: the two ends of an extrusion give their edges the same one.
+                    if !chosen.iter().any(|e| std::ptr::eq(*e, edge)) {
                         chosen.push(edge);
                     }
                 }

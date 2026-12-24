@@ -11,7 +11,7 @@ use crate::faces::{EdgeMap, FaceMap, CURVED};
 use crate::sketch_ui::{curve_outline, PatternKind, Relation, SketchSession, Tool};
 use std::f32::consts::FRAC_PI_2;
 use crate::theme;
-use crate::viewport::{iso_rotation, Camera, SceneRenderer};
+use crate::viewport::{Display, iso_rotation, Camera, SceneRenderer};
 use eframe::egui::{self, Align, Align2, Color32, FontId, Key, KeyboardShortcut, Layout, Modifiers, Pos2, Rect, RichText, Sense, Stroke};
 use egui_phosphor::regular as icon;
 use glam::{Mat3, Quat, Vec3};
@@ -57,6 +57,9 @@ pub enum Action {
     Offset,
     NormalTo,
     ToggleTheme,
+    /// Step to the next way of drawing the part.
+    CycleDisplay,
+    Show(Display),
     Tool(Tool),
     Relate(Relation),
     Mirror,
@@ -131,6 +134,10 @@ const ALL_ACTIONS: &[Action] = &[
     Action::ViewIso,
     Action::NormalTo,
     Action::ToggleProjection,
+    Action::Show(Display::ShadedEdges),
+    Action::Show(Display::Shaded),
+    Action::Show(Display::HiddenRemoved),
+    Action::Show(Display::Wireframe),
     Action::ToggleTheme,
     Action::New,
     Action::Open,
@@ -219,6 +226,11 @@ impl Action {
             Action::PatternLinear => (icon::DOTS_THREE, "Linear pattern"),
             Action::PatternCircular => (icon::CIRCLES_THREE, "Circular pattern"),
             Action::NormalTo => (icon::CUBE_FOCUS, "Normal to"),
+            Action::CycleDisplay => (icon::CUBE, "Display style"),
+            Action::Show(Display::ShadedEdges) => (icon::CUBE, "Shaded with edges"),
+            Action::Show(Display::Shaded) => (icon::SQUARE, "Shaded"),
+            Action::Show(Display::HiddenRemoved) => (icon::BOUNDING_BOX, "Hidden lines removed"),
+            Action::Show(Display::Wireframe) => (icon::CUBE_TRANSPARENT, "Wireframe"),
             Action::ToggleTheme => (icon::MOON, "Dark / light theme"),
             Action::Relate(Relation::Symmetric) => (icon::FLIP_HORIZONTAL, "Symmetric"),
             Action::Tool(Tool::Dimension) => (icon::RULER, "Dimension"),
@@ -261,6 +273,7 @@ impl Action {
             Action::ViewIso => key(Key::Num0),
             Action::ToggleProjection => key(Key::P),
             Action::NormalTo => key(Key::N),
+            Action::Show(Display::Wireframe) => key(Key::W),
             Action::Mirror => key(Key::M),
             Action::DeleteSelected | Action::DeleteInSketch => key(Key::Delete),
             Action::Tool(Tool::Line) => key(Key::L),
@@ -335,6 +348,7 @@ pub struct App {
     selected_edges: Vec<u32>,
     /// The corner tool last used in a sketch (fillet or chamfer).
     corner_choice: Tool,
+    display: Display,
     /// Features whose children are showing in the tree.
     expanded: std::collections::HashSet<String>,
     ctx: egui::Context,
@@ -377,6 +391,7 @@ impl App {
             hover_edge: None,
             selected_edges: vec![],
             corner_choice: Tool::Fillet,
+            display: Display::ShadedEdges,
             expanded: Default::default(),
             ctx: cc.egui_ctx.clone(),
             group_choice: TOOL_GROUPS.iter().map(|g| g.1[0]).collect(),
@@ -486,7 +501,7 @@ impl App {
             Action::Mirror => self.sketch.as_ref().is_some_and(|s| s.can_mirror()),
             Action::PatternLinear | Action::PatternCircular => self.sketch.as_ref().is_some_and(|s| s.can_pattern()),
             Action::NormalTo => sketching || self.selected_face.is_some() || self.selected_plane.is_some(),
-            Action::ToggleTheme => true,
+            Action::ToggleTheme | Action::CycleDisplay | Action::Show(_) => true,
             Action::Relate(r) => self.sketch.as_ref().is_some_and(|s| s.can_relate(r)),
             Action::Construction => self.sketch.as_ref().is_some_and(|s| s.has_curve_selected()),
             Action::DeleteInSketch => self.sketch.as_ref().is_some_and(|s| !s.selection.is_empty()),
@@ -565,6 +580,20 @@ impl App {
                 (None, None) => self.plane_pick = !self.plane_pick,
             },
             Action::NormalTo => self.normal_to(),
+            Action::CycleDisplay => {
+                self.display = match self.display {
+                    Display::ShadedEdges => Display::Shaded,
+                    Display::Shaded => Display::HiddenRemoved,
+                    Display::HiddenRemoved => Display::Wireframe,
+                    Display::Wireframe => Display::ShadedEdges,
+                };
+                self.scene_dirty = true;
+            }
+            // Asking for the style already showing goes back to the usual one, so W switches wireframe on and off.
+            Action::Show(style) => {
+                self.display = if self.display == style { Display::ShadedEdges } else { style };
+                self.scene_dirty = true;
+            }
             Action::Fillet => self.add_blend(true),
             Action::Chamfer => self.add_blend(false),
             Action::Revolve => self.add_revolve(),
@@ -1051,6 +1080,10 @@ impl App {
                     }
                     ui.separator();
                     for a in [Action::Fit, Action::ViewFront, Action::ViewTop, Action::ViewRight, Action::ViewIso, Action::NormalTo, Action::ToggleProjection] {
+                        self.menu_item(ui, a);
+                    }
+                    ui.separator();
+                    for a in [Action::Show(Display::ShadedEdges), Action::Show(Display::Shaded), Action::Show(Display::HiddenRemoved), Action::Show(Display::Wireframe)] {
                         self.menu_item(ui, a);
                     }
                     ui.separator();
@@ -1811,7 +1844,7 @@ if open == Some(true) {
         let ppp = ui.ctx().pixels_per_point();
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
         if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
-            let texture = if self.scene_dirty || size != self.last_size { Some(scene.render(render, &self.camera, size, ppp, if sketching { 0.22 } else { 1.0 }, [self.hover_face.filter(|_| !sketching), self.selected_face.filter(|_| !sketching)])) } else { scene.texture() };
+            let texture = if self.scene_dirty || size != self.last_size { Some(scene.render(render, &self.camera, size, ppp, if sketching { 0.22 } else { 1.0 }, [self.hover_face.filter(|_| !sketching), self.selected_face.filter(|_| !sketching)], self.display)) } else { scene.texture() };
             self.scene_dirty = false;
             self.last_size = size;
             if let Some(texture) = texture {
@@ -1856,7 +1889,7 @@ if open == Some(true) {
                 Some(s) => {
                     let (origin, dir) = self.camera.ray(s, rect);
                     let d = (w - origin).dot(dir);
-                    if self.faces.pick(origin, dir).is_some_and(|(_, t)| t < d - 0.05) {
+                    if self.display != Display::Wireframe && self.faces.pick(origin, dir).is_some_and(|(_, t)| t < d - 0.05) {
                         f32::INFINITY
                     } else {
                         d
@@ -2061,14 +2094,20 @@ if open == Some(true) {
         response.on_hover_text("Click an axis to look along it");
 
         let mut y = area.bottom() + 8.0;
-        for action in [Action::Fit, Action::ViewIso, Action::NormalTo, Action::ToggleProjection] {
+        for action in [Action::Fit, Action::ViewIso, Action::NormalTo, Action::ToggleProjection, Action::CycleDisplay] {
             let slot = Rect::from_min_size(Pos2::new(rect.right() - 58.0 - theme::HIT / 2.0, y), egui::vec2(theme::HIT, theme::HIT));
-            let (glyph, name) = action.info();
+            let (mut glyph, name) = action.info();
             let active = action == Action::ToggleProjection && !self.camera.orthographic;
-            let tip = match action.shortcut() {
+            let mut tip = match action.shortcut() {
                 Some(s) => format!("{name}  ({})", ui.ctx().format_shortcut(&s)),
                 None => name.to_string(),
             };
+            if action == Action::CycleDisplay {
+                // The button shows the style in use; a click steps to the next.
+                let (now_glyph, now) = Action::Show(self.display).info();
+                glyph = now_glyph;
+                tip = format!("Display: {now}. Click for the next style  (W for wireframe)");
+            }
             let button = egui::Button::new(RichText::new(glyph).size(16.0)).selected(active).fill(theme::veil(true));
             if !self.enabled(action) {
                 y += 0.0;
@@ -2316,6 +2355,8 @@ if open == Some(true) {
         self.fit(Some(iso_rotation()));
         match name {
             "empty" => self.tree_hover_plane = None,
+            "wireframe" => self.display = Display::Wireframe,
+            "hidden" => self.display = Display::HiddenRemoved,
             "curves" => {
                 self.exec(Command::Clear);
                 self.start_sketch(None, Plane::Xy, SketchGeometry::default());

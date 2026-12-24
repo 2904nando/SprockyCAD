@@ -2556,15 +2556,17 @@ impl SketchSession {
             .geo
             .curves
             .iter()
+            // Construction lines are guides, not part of the outline: they do not count.
+            .filter(|c| !c.construction)
             .filter_map(|c| match c.kind {
                 CurveKind::Line { a, b } if a == corner => Some((c.id, b)),
                 CurveKind::Line { a, b } if b == corner => Some((c.id, a)),
                 _ => None,
             })
             .collect();
-        let meeting = self.geo.curves.iter().filter(|c| curve_points(&c.kind).contains(&corner)).count();
+        let meeting = self.geo.curves.iter().filter(|c| !c.construction && curve_points(&c.kind).contains(&corner)).count();
         if lines.len() != 2 || meeting != 2 {
-            self.message = Some("A fillet needs a corner where exactly two lines meet.".into());
+            self.message = Some("A fillet needs a corner where exactly two lines meet (construction lines are not counted).".into());
             return;
         }
         let r = self.fillet_radius;
@@ -2601,7 +2603,8 @@ impl SketchSession {
         new_constraint(g, K::Tangent { line: lines[1].0, circle: arc });
         new_constraint(g, K::Radius { circle: arc, value: r });
         // Anything that was tied to the sharp corner stays tied to where the lines would meet.
-        if corner == ORIGIN || g.constraints.iter().any(|k| refs(&k.kind).0.contains(&corner)) {
+        // (A construction line ending at the corner keeps it too.)
+        if corner == ORIGIN || g.constraints.iter().any(|k| refs(&k.kind).0.contains(&corner)) || g.curves.iter().any(|c| curve_points(&c.kind).contains(&corner)) {
             new_constraint(g, K::PointOnLine { point: corner, line: lines[0].0 });
             new_constraint(g, K::PointOnLine { point: corner, line: lines[1].0 });
         }
@@ -2615,15 +2618,17 @@ impl SketchSession {
             .geo
             .curves
             .iter()
+            // Construction lines are guides, not part of the outline: they do not count.
+            .filter(|c| !c.construction)
             .filter_map(|c| match c.kind {
                 CurveKind::Line { a, b } if a == corner => Some((c.id, b)),
                 CurveKind::Line { a, b } if b == corner => Some((c.id, a)),
                 _ => None,
             })
             .collect();
-        let meeting = self.geo.curves.iter().filter(|c| curve_points(&c.kind).contains(&corner)).count();
+        let meeting = self.geo.curves.iter().filter(|c| !c.construction && curve_points(&c.kind).contains(&corner)).count();
         if lines.len() != 2 || meeting != 2 {
-            self.message = Some("A chamfer needs a corner where exactly two lines meet.".into());
+            self.message = Some("A chamfer needs a corner where exactly two lines meet (construction lines are not counted).".into());
             return;
         }
         let d = self.chamfer_distance;
@@ -3691,6 +3696,34 @@ mod tests {
         assert!(dot(sub(a, c), sub(b, c)).abs() < 1e-4, "{c:?} {a:?} {b:?}");
         s.trim_at(s.geo.curves[1].id, [20.0, 12.0]);
         assert!(s.message.take().unwrap().contains("cannot be trimmed"));
+    }
+
+    #[test]
+    fn construction_lines_do_not_block_a_fillet() {
+        // A centre rectangle has construction diagonals ending at every corner.
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::CenterRectangle, &[ORIGIN_CLICK, at(30.0, 20.0)]);
+        let corner = s.geo.points.iter().find(|p| p.at == [30.0, 20.0]).unwrap().id;
+        let dof = s.report.dof;
+        s.fillet_radius = 5.0;
+        s.fillet_corner(corner);
+        assert!(s.message.is_none(), "{:?}", s.message);
+        assert_eq!(s.geo.curves.iter().filter(|c| matches!(c.kind, CurveKind::Arc { .. })).count(), 1);
+        assert_eq!(profile_count(&s), 1);
+        assert_eq!((s.report.dof, s.report.redundant), (dof, 0), "the rectangle is as defined as before");
+        // The diagonal still runs to the sharp corner, which stays where the two sides would meet.
+        assert!(s.geo.point(corner).is_some());
+        let far = s.geo.points.iter().find(|p| p.at == [-30.0, -20.0]).unwrap().id;
+        s.chamfer_distance = 4.0;
+        s.chamfer_corner(far);
+        assert!(s.message.is_none(), "{:?}", s.message);
+        assert_eq!(profile_count(&s), 1);
+        // Three real lines at one point is still refused.
+        let busy = s.geo.points[1].clone();
+        draw(&mut s, Tool::Line, &[Anchor { id: Some(busy.id), at: busy.at, on: Attach::None }, at(80.0, 80.0)]);
+        s.escape();
+        s.fillet_corner(busy.id);
+        assert!(s.message.take().unwrap().contains("exactly two lines"));
     }
 
     #[test]

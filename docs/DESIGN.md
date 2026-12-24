@@ -110,7 +110,7 @@ Modify tools work on what is already drawn:
 
 | Tool | How |
 |---|---|
-| Fillet | Click a corner where two lines meet. The radius is in the side panel. The arc stays tangent and gets a radius dimension. |
+| Fillet | Click a corner where two lines meet (construction lines there do not count). The radius is in the side panel. The arc stays tangent and gets a radius dimension. |
 | Chamfer | The same, with a straight cut. The two distances from the sharp corner become dimensions. |
 | Trim (`T`) | Click the piece of a line, arc or circle to cut away. It is removed back to where it crosses other geometry, and the cut ends stay on what they were cut against. A piece that crosses nothing is deleted. |
 | Mirror | Select what to mirror and a line to mirror across (a centerline in the selection is used; otherwise the last line selected). The copies stay mirrored. |
@@ -162,12 +162,24 @@ explanation rather than added.
 | `L` `R` `C` `A` `D` | Line, Rectangle, Circle, Arc, Dimension |
 | `H` `V` `M` `T` | Horizontal, Vertical, Mirror, Trim |
 | `1` `2` `3` `0` `N` | Front, Top, Right, Isometric, Normal to |
-| `F` `P` | Fit, switch perspective/orthographic |
+| `F` `P` `W` | Fit, switch perspective/orthographic, wireframe |
 | `Esc` | Leave the tool, then clear the selection |
 | `Delete` | Delete the selection |
 | Ctrl/Cmd+`Enter` | Finish the sketch |
 | Ctrl/Cmd+`Z`, +Shift+`Z` | Undo, redo |
 | Ctrl/Cmd+`K` | Command search |
+
+## Display styles
+
+The bottom button of the view controls steps through four ways of drawing
+the part; the menu lists them by name, and `W` switches wireframe on and off.
+
+| Style | Shows |
+|---|---|
+| Shaded with edges | The default |
+| Shaded | Faces only |
+| Hidden lines removed | Edges only, with those behind the part hidden |
+| Wireframe | Every edge, including those behind the part, all of which can then be picked |
 
 ## Themes
 

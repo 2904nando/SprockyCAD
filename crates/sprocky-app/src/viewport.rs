@@ -242,6 +242,10 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     } else if (abs(in.face - u.highlight.x) < 0.5) {
         color = mix(color, u.hover_color.rgb, u.hover_color.a);
     }
+    if (u.highlight.z > 0.5) {
+        // Hidden-line view: a face is paper, tinted only where it is pointed at or selected.
+        return vec4<f32>(color, 1.0);
+    }
     return vec4<f32>(color * shade, 1.0);
 }
 
@@ -281,6 +285,19 @@ fn tint(c: egui::Color32, strength: f32) -> [f32; 4] {
     // Lifted toward white so a tinted face stays light enough to read edges and sketches on.
     let lift = |v: u8| (v as f32 / 255.0) * 0.6 + 0.5;
     [lift(c.r()), lift(c.g()), lift(c.b()), strength]
+}
+
+/// How the body is drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Display {
+    /// Shaded faces with their edges drawn over them.
+    ShadedEdges,
+    /// Shaded faces only.
+    Shaded,
+    /// Edges only, with the ones behind the part hidden.
+    HiddenRemoved,
+    /// Every edge, including those behind the part.
+    Wireframe,
 }
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -458,7 +475,7 @@ impl SceneRenderer {
     /// `presence` fades the body toward the background (1 = normal); sketch mode
     /// uses it so the sketch reads clearly on top.
     /// `faces` are the face under the pointer and the selected face, to tint.
-    pub fn render(&mut self, render: &egui_wgpu::RenderState, camera: &Camera, size: [u32; 2], pixels_per_point: f32, presence: f32, faces: [Option<u32>; 2]) -> egui::TextureId {
+    pub fn render(&mut self, render: &egui_wgpu::RenderState, camera: &Camera, size: [u32; 2], pixels_per_point: f32, presence: f32, faces: [Option<u32>; 2], display: Display) -> egui::TextureId {
         let size = [size[0].max(1), size[1].max(1)];
         self.ensure_targets(render, size);
         let targets = self.targets.as_ref().expect("targets were just created");
@@ -470,7 +487,8 @@ impl SceneRenderer {
             // Body edges fade with the body, so they are not mistaken for sketch lines.
             viewport: [size[0] as f32, size[1] as f32, 1.4 * pixels_per_point, if presence < 1.0 { 0.28 } else { 1.0 }],
             base_color: [0.0; 4],
-            highlight: [faces[0].map_or(-1.0, |f| f as f32), faces[1].map_or(-1.0, |f| f as f32), 0.0, 0.0],
+            // z: draw faces flat in the background colour, so they only hide what is behind them.
+            highlight: [faces[0].map_or(-1.0, |f| f as f32), faces[1].map_or(-1.0, |f| f as f32), if display == Display::HiddenRemoved { 1.0 } else { 0.0 }, 0.0],
             hover_color: tint(crate::theme::accent(), 0.22),
             select_color: tint(crate::theme::accent(), 0.50),
         };
@@ -479,7 +497,7 @@ impl SceneRenderer {
         for k in 0..3 {
             // Faded, the body sits just off the background: a little lighter on the dark theme, a little darker on the light one.
             let floor = [bg.r(), bg.g(), bg.b()][k] as f32 / 255.0 * if crate::theme::is_dark() { 1.18 } else { 1.0 };
-            uniforms.base_color[k] = floor + (crate::theme::body()[k] - floor) * presence;
+            uniforms.base_color[k] = if display == Display::HiddenRemoved { [bg.r(), bg.g(), bg.b()][k] as f32 / 255.0 } else { floor + (crate::theme::body()[k] - floor) * presence };
         }
         render.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
 
@@ -501,13 +519,13 @@ impl SceneRenderer {
                 }),
                 ..Default::default()
             });
-            if let Some((vertices, count)) = &self.mesh {
+            if let (Some((vertices, count)), true) = (&self.mesh, display != Display::Wireframe) {
                 pass.set_pipeline(&self.mesh_pipeline);
                 pass.set_bind_group(0, &self.mesh_bind, &[]);
                 pass.set_vertex_buffer(0, vertices.slice(..));
                 pass.draw(0..*count, 0..1);
             }
-            if let Some((buffer, count)) = &self.edges {
+            if let (Some((buffer, count)), true) = (&self.edges, display != Display::Shaded) {
                 pass.set_pipeline(&self.line_pipeline);
                 pass.set_bind_group(0, &self.line_bind, &[]);
                 pass.set_vertex_buffer(0, buffer.slice(..));

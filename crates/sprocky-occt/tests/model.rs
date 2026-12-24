@@ -362,3 +362,21 @@ fn drawn_splines_and_ellipses_extrude() {
     assert!((alone.volume - ellipse).abs() / ellipse < 1.5e-3, "{} vs {ellipse}", alone.volume);
     assert!(alone.center_of_mass[0].abs() < 0.01 && (alone.bbox_max[0] - 15.0).abs() < 0.01 && (alone.bbox_max[1] - 6.0).abs() < 0.01);
 }
+
+#[test]
+fn fillet_takes_edges_on_opposite_faces_together() {
+    // A 20 mm cube; round all four top edges and all four bottom edges in one feature.
+    let mut engine = Engine::new(OcctKernel);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[0,0],"max":[20,20]}}]}}"#);
+    let cube = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"cube","type":"extrude","sketch":"s","extent":{"type":"blind","distance":20}}}"#).state.body.unwrap();
+    let top = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"round","type":"fillet","radius":2,"edges":[[10,0,20],[20,10,20],[10,20,20],[0,10,20]]}}"#).state.body.unwrap();
+    let both = ok(&mut engine, r#"{"cmd":"update","feature":{"id":"round","type":"fillet","radius":2,"edges":[[10,0,20],[20,10,20],[10,20,20],[0,10,20],[10,0,0],[20,10,0],[10,20,0],[0,10,0]]}}"#).state.body.unwrap();
+    let removed_top = cube.volume - top.volume;
+    assert!(removed_top > 1.0);
+    assert!((cube.volume - both.volume - 2.0 * removed_top).abs() < 1e-6, "top only removes {removed_top}, both remove {}", cube.volume - both.volume);
+    assert_eq!(both.faces, top.faces + (top.faces - cube.faces));
+    // The same for a shell opened at the top and the bottom: a tube.
+    ok(&mut engine, r#"{"cmd":"delete","id":"round"}"#);
+    let tube = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"tube","type":"shell","thickness":2,"open":[[10,10,20],[10,10,0]]}}"#).state.body.unwrap();
+    assert!((tube.volume - (8000.0 - 16.0 * 16.0 * 20.0)).abs() < 1e-6, "{}", tube.volume);
+}
