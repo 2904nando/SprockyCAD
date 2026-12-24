@@ -1,0 +1,32 @@
+[
+  {"cmd": "add", "feature": {"id": "base_sketch", "type": "sketch", "plane": "xy",
+    "profiles": [{"outer": {"type": "rect", "min": [0, 0], "max": [60, 40]}}]}},
+  {"cmd": "add", "feature": {"id": "base", "type": "extrude", "sketch": "base_sketch",
+    "extent": {"type": "blind", "distance": 8}}},
+
+  {"cmd": "add", "feature": {"id": "wall_sketch", "type": "sketch", "plane": "xy",
+    "profiles": [{"outer": {"type": "rect", "min": [0, 0], "max": [8, 40]}}]}},
+  {"cmd": "add", "feature": {"id": "wall", "type": "extrude", "sketch": "wall_sketch",
+    "extent": {"type": "blind", "distance": 35}}},
+
+  {"cmd": "add", "feature": {"id": "holes_sketch", "type": "sketch", "plane": "xy",
+    "profiles": [
+      {"outer": {"type": "circle", "center": [25, 20], "radius": 4}},
+      {"outer": {"type": "circle", "center": [45, 20], "radius": 4}}]}},
+  {"cmd": "add", "feature": {"id": "holes", "type": "extrude", "sketch": "holes_sketch",
+    "op": "cut", "extent": {"type": "through_all"}}},
+
+  {"cmd": "add", "feature": {"id": "slot_sketch", "type": "sketch", "plane": "yz",
+    "profiles": [{"outer": {"type": "path", "start": [14, 18], "segments": [
+      {"type": "line", "to": [26, 18]},
+      {"type": "arc", "via": [30, 22], "to": [26, 26]},
+      {"type": "line", "to": [14, 26]},
+      {"type": "arc", "via": [10, 22], "to": [14, 18]}]}}]}},
+  {"cmd": "add", "feature": {"id": "slot", "type": "extrude", "sketch": "slot_sketch",
+    "op": "cut", "extent": {"type": "through_all"}}},
+
+  {"cmd": "save", "path": "bracket.sprocky.json"},
+  {"cmd": "export", "format": "stl", "path": "bracket.stl"},
+  {"cmd": "export", "format": "step", "path": "bracket.step"},
+  {"cmd": "snapshot", "path": "bracket.png"}
+]

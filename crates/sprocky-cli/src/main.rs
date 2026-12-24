@@ -1,0 +1,80 @@
+//! Headless SprockyCAD.
+//!
+//!   sprocky run <script.json>   run a JSON array of commands, print one response per line
+//!   sprocky serve               read one JSON command per line on stdin, answer on stdout
+//!
+//! Both print exactly one JSON response per command, so an agent can drive a
+//! model and check volume, bounding box and face count after every step.
+
+use sprocky_core::{SprockyError, Command, Engine, Response};
+use sprocky_occt::OcctKernel;
+use std::io::{BufRead, Write};
+use std::process::ExitCode;
+
+fn print(response: &Response) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", serde_json::to_string(response).expect("response serializes"));
+    let _ = out.flush();
+}
+
+fn bad_command(engine: &Engine<OcctKernel>, e: serde_json::Error) -> Response {
+    Response {
+        ok: false,
+        error: Some(SprockyError::new("bad_command", e.to_string()).hint("see docs/AGENTS.md for the command format")),
+        state: engine.state(),
+        features: None,
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut engine = Engine::new(OcctKernel);
+
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["run", path] => {
+            let text = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("sprocky: {path}: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let commands: Vec<serde_json::Value> = match serde_json::from_str(&text) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("sprocky: {path} is not a JSON array of commands: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            for value in commands {
+                let response = match serde_json::from_value::<Command>(value) {
+                    Ok(command) => engine.apply(command),
+                    Err(e) => bad_command(&engine, e),
+                };
+                print(&response);
+                if !response.ok {
+                    return ExitCode::FAILURE; // stop at the first failure
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        ["serve"] => {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let response = match serde_json::from_str::<Command>(&line) {
+                    Ok(command) => engine.apply(command),
+                    Err(e) => bad_command(&engine, e),
+                };
+                print(&response);
+            }
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("usage:\n  sprocky run <script.json>\n  sprocky serve");
+            ExitCode::from(2)
+        }
+    }
+}

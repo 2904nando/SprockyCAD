@@ -1,0 +1,127 @@
+//! The Open CASCADE backend. All OCCT-specific code lives in this one crate.
+
+use sprocky_core::{BodyProps, BoolOp, Frame, Kernel, Loop, Profile, Segment, Vec2, Vec3};
+use cadrum::{Boundary, DVec3, Edge, SceneOption, Solid, Tessellation};
+use std::io::Write;
+
+#[derive(Default, Clone, Copy)]
+pub struct OcctKernel;
+
+fn v(a: Vec3) -> DVec3 {
+    DVec3::new(a[0], a[1], a[2])
+}
+
+fn tidy(x: f64) -> f64 {
+    (x * 1e6).round() / 1e6 + 0.0
+}
+
+fn at(frame: &Frame, p: Vec2) -> DVec3 {
+    v(frame.to_3d(p))
+}
+
+fn loop_edges(frame: &Frame, l: &Loop) -> Result<Vec<Edge>, cadrum::Error> {
+    match l {
+        Loop::Rect { min, max } => {
+            let corners = [at(frame, *min), at(frame, [max[0], min[1]]), at(frame, *max), at(frame, [min[0], max[1]])];
+            Edge::polygon(&corners)
+        }
+        Loop::Circle { center, radius } => Ok(vec![Edge::circle(*radius, v(frame.normal))?.translate(at(frame, *center))]),
+        Loop::Polygon { points } => {
+            let pts: Vec<DVec3> = points.iter().map(|p| at(frame, *p)).collect();
+            Edge::polygon(&pts)
+        }
+        Loop::Spline { points } => {
+            let pts: Vec<DVec3> = points.iter().map(|p| at(frame, *p)).collect();
+            Ok(vec![Edge::bspline(&pts, Boundary::Periodic)?])
+        }
+        Loop::Path { start, segments } => {
+            let mut edges = Vec::with_capacity(segments.len() + 1);
+            let mut cursor = *start;
+            for segment in segments {
+                match segment {
+                    Segment::Line { to } => {
+                        edges.push(Edge::line(at(frame, cursor), at(frame, *to))?);
+                        cursor = *to;
+                    }
+                    Segment::Arc { via, to } => {
+                        edges.push(Edge::arc_3pts(at(frame, cursor), at(frame, *via), at(frame, *to))?);
+                        cursor = *to;
+                    }
+                    Segment::Spline { through, to } => {
+                        let mut pts = vec![at(frame, cursor)];
+                        pts.extend(through.iter().map(|p| at(frame, *p)));
+                        pts.push(at(frame, *to));
+                        edges.push(Edge::bspline(&pts, Boundary::NotAKnot)?);
+                        cursor = *to;
+                    }
+                }
+            }
+            let gap = ((cursor[0] - start[0]).powi(2) + (cursor[1] - start[1]).powi(2)).sqrt();
+            if gap > 1e-9 {
+                edges.push(Edge::line(at(frame, cursor), at(frame, *start))?);
+            }
+            Ok(edges)
+        }
+    }
+}
+
+impl Kernel for OcctKernel {
+    type Solid = Solid;
+
+    fn extrude(&self, frame: &Frame, profile: &Profile, vector: Vec3) -> Result<Solid, String> {
+        let mut edges = loop_edges(frame, &profile.outer).map_err(|e| format!("outer loop: {e:?}"))?;
+        for (i, hole) in profile.holes.iter().enumerate() {
+            edges.extend(loop_edges(frame, hole).map_err(|e| format!("hole {}: {e:?}", i + 1))?);
+        }
+        Solid::extrude(&edges, v(vector)).map_err(|e| format!("{e:?}"))
+    }
+
+    fn boolean(&self, a: &Solid, b: &Solid, op: BoolOp) -> Result<Solid, String> {
+        let result: Result<Solid, cadrum::Error> = match op {
+            BoolOp::Union => (a + b).build(),
+            BoolOp::Subtract => (a - b).build(),
+            BoolOp::Intersect => (a * b).build(),
+        };
+        let solid = result.map_err(|e| match e {
+            cadrum::Error::NotOne(n) => format!("the result is {n} solids, expected exactly 1"),
+            other => format!("{other:?}"),
+        })?;
+        // Merge faces that the boolean left split (coplanar neighbours); keep the raw result if healing fails.
+        Ok(solid.clean().unwrap_or(solid))
+    }
+
+    fn translate(&self, solid: Solid, by: Vec3) -> Solid {
+        solid.translate(v(by))
+    }
+
+    fn props(&self, solid: &Solid) -> BodyProps {
+        let [min, max] = solid.bounding_box();
+        let c = solid.center();
+        BodyProps {
+            volume: solid.volume(),
+            area: solid.area(),
+            center_of_mass: [c.x, c.y, c.z],
+            // OCCT pads the box by its tolerance; round that noise away.
+            bbox_min: [tidy(min.x), tidy(min.y), tidy(min.z)],
+            bbox_max: [tidy(max.x), tidy(max.y), tidy(max.z)],
+            faces: solid.iter_face().count(),
+            edges: solid.iter_edge().count(),
+        }
+    }
+
+    fn write_stl(&self, solid: &Solid, tolerance: f64, mut out: &mut dyn Write) -> Result<(), String> {
+        let options = Tessellation { deflection_linear: tolerance, deflection_angular: 0.35, relative_linear: false };
+        let mesh = Solid::mesh([solid], options).map_err(|e| format!("{e:?}"))?;
+        mesh.write_stl(&mut out).map_err(|e| format!("{e:?}"))
+    }
+
+    fn write_step(&self, solid: &Solid, mut out: &mut dyn Write) -> Result<(), String> {
+        Solid::write_step([solid], &mut out, Default::default()).map_err(|e| format!("{e:?}"))
+    }
+
+    fn write_png(&self, solid: &Solid, view: Vec3, size: [usize; 2], mut out: &mut dyn Write) -> Result<(), String> {
+        let mesh = Solid::mesh([solid], Tessellation::default()).map_err(|e| format!("{e:?}"))?;
+        let scene = mesh.scene(SceneOption { view: v(view), up: DVec3::Z, hidden_edges: false, shading: true });
+        scene.write_png(size, &mut out).map_err(|e| format!("{e:?}"))
+    }
+}

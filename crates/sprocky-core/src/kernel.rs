@@ -1,0 +1,61 @@
+//! The boundary between the application and the geometry kernel.
+//! The engine only ever talks to this trait, so the kernel can be swapped.
+
+use crate::model::{Profile, Vec2, Vec3};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+
+/// A sketch plane in 3D: `point = origin + u * x + v * y`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub origin: Vec3,
+    pub x: Vec3,
+    pub y: Vec3,
+    pub normal: Vec3,
+}
+
+impl Frame {
+    pub fn to_3d(&self, p: Vec2) -> Vec3 {
+        [
+            self.origin[0] + self.x[0] * p[0] + self.y[0] * p[1],
+            self.origin[1] + self.x[1] * p[0] + self.y[1] * p[1],
+            self.origin[2] + self.x[2] * p[0] + self.y[2] * p[1],
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BoolOp {
+    Union,
+    Subtract,
+    Intersect,
+}
+
+/// Measured facts about the body. Returned after every command so an agent
+/// can check its work without rendering anything.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct BodyProps {
+    pub volume: f64,
+    pub area: f64,
+    pub center_of_mass: Vec3,
+    pub bbox_min: Vec3,
+    pub bbox_max: Vec3,
+    pub faces: usize,
+    pub edges: usize,
+}
+
+pub trait Kernel {
+    type Solid: Clone;
+
+    /// Extrude one profile (outer loop minus holes) lying on `frame` by `vector`.
+    fn extrude(&self, frame: &Frame, profile: &Profile, vector: Vec3) -> Result<Self::Solid, String>;
+    fn boolean(&self, a: &Self::Solid, b: &Self::Solid, op: BoolOp) -> Result<Self::Solid, String>;
+    fn translate(&self, solid: Self::Solid, by: Vec3) -> Self::Solid;
+    fn props(&self, solid: &Self::Solid) -> BodyProps;
+
+    /// `tolerance` is the largest allowed gap between the mesh and the true surface, in mm.
+    fn write_stl(&self, solid: &Self::Solid, tolerance: f64, out: &mut dyn Write) -> Result<(), String>;
+    fn write_step(&self, solid: &Self::Solid, out: &mut dyn Write) -> Result<(), String>;
+    /// A quick shaded picture from direction `view`, for visual checks without a GPU.
+    fn write_png(&self, solid: &Self::Solid, view: Vec3, size: [usize; 2], out: &mut dyn Write) -> Result<(), String>;
+}

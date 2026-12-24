@@ -1,0 +1,13 @@
+[package]
+name = "sprocky-occt"
+description = "Open CASCADE (OCCT) implementation of the SprockyCAD kernel trait."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sprocky-core = { path = "../sprocky-core" }
+cadrum = "0.9.3"
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,6 @@
+target/
+out/
+*.stl
+*.step
+*.png
+*.sprocky.json

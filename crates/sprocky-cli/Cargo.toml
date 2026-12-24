@@ -1,0 +1,15 @@
+[package]
+name = "sprocky-cli"
+description = "Headless SprockyCAD: run command scripts, or serve commands over stdin/stdout for agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sprocky"
+path = "src/main.rs"
+
+[dependencies]
+sprocky-core = { path = "../sprocky-core" }
+sprocky-occt = { path = "../sprocky-occt" }
+serde_json.workspace = true

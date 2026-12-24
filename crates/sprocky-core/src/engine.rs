@@ -1,0 +1,300 @@
+//! The rebuild engine: applies commands atomically and recomputes only what changed.
+
+use crate::command::{Command, ExportFormat, RebuildStats, Response, State};
+use crate::error::SprockyError;
+use crate::kernel::{BodyProps, BoolOp, Kernel};
+use crate::model::{dot, scale, validate, Document, Extent, Feature, FeatureKind, Op, Vec3, FORMAT_VERSION};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::time::Instant;
+
+/// The body as it stands after one feature, plus a key covering that feature
+/// and everything before it. Same key means same geometry, so it can be reused.
+struct Cached<S> {
+    key: u64,
+    body: Option<Rc<S>>,
+}
+
+pub struct Engine<K: Kernel> {
+    kernel: K,
+    features: Vec<Feature>,
+    cache: Vec<Cached<K::Solid>>,
+    props: Option<BodyProps>,
+    stats: RebuildStats,
+    undo: Vec<Vec<Feature>>,
+    redo: Vec<Vec<Feature>>,
+}
+
+const UNDO_LIMIT: usize = 256;
+
+impl<K: Kernel> Engine<K> {
+    pub fn new(kernel: K) -> Self {
+        Self { kernel, features: Vec::new(), cache: Vec::new(), props: None, stats: RebuildStats::default(), undo: Vec::new(), redo: Vec::new() }
+    }
+
+    pub fn features(&self) -> &[Feature] {
+        &self.features
+    }
+
+    pub fn document(&self) -> Document {
+        Document { version: FORMAT_VERSION, units: "mm".into(), features: self.features.clone() }
+    }
+
+    pub fn body(&self) -> Option<&K::Solid> {
+        self.cache.last().and_then(|c| c.body.as_deref())
+    }
+
+    pub fn state(&self) -> State {
+        State {
+            feature_count: self.features.len(),
+            body: self.props.clone(),
+            rebuild: self.stats.clone(),
+            can_undo: !self.undo.is_empty(),
+            can_redo: !self.redo.is_empty(),
+        }
+    }
+
+    /// Apply one command. A command that fails leaves the model exactly as it was.
+    pub fn apply(&mut self, command: Command) -> Response {
+        let wants_features = matches!(command, Command::State | Command::Open { .. });
+        match self.run(command) {
+            Ok(()) => Response { ok: true, error: None, state: self.state(), features: wants_features.then(|| self.features.clone()) },
+            Err(e) => Response { ok: false, error: Some(e), state: self.state(), features: None },
+        }
+    }
+
+    fn run(&mut self, command: Command) -> Result<(), SprockyError> {
+        match command {
+            Command::Add { feature } => {
+                let mut next = self.features.clone();
+                next.push(feature);
+                self.commit(next)
+            }
+            Command::Update { feature } => {
+                let mut next = self.features.clone();
+                let slot = next.iter_mut().find(|f| f.id == feature.id).ok_or_else(|| not_found(&feature.id))?;
+                *slot = feature;
+                self.commit(next)
+            }
+            Command::Delete { id } => {
+                let mut next = self.features.clone();
+                let index = next.iter().position(|f| f.id == id).ok_or_else(|| not_found(&id))?;
+                next.remove(index);
+                self.commit(next).map_err(|e| match e.code.as_str() {
+                    "bad_reference" => e.hint(format!("'{id}' is still used; delete the feature that uses it first")),
+                    _ => e,
+                })
+            }
+            Command::Suppress { id, suppressed } => {
+                let mut next = self.features.clone();
+                next.iter_mut().find(|f| f.id == id).ok_or_else(|| not_found(&id))?.suppressed = suppressed;
+                self.commit(next)
+            }
+            Command::Clear => self.commit(Vec::new()),
+            Command::Undo => {
+                let previous = self.undo.pop().ok_or_else(|| SprockyError::new("nothing_to_undo", "nothing to undo"))?;
+                let current = std::mem::take(&mut self.features);
+                match self.rebuild(previous) {
+                    Ok(()) => {
+                        self.redo.push(current);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.features = current;
+                        Err(e)
+                    }
+                }
+            }
+            Command::Redo => {
+                let next = self.redo.pop().ok_or_else(|| SprockyError::new("nothing_to_redo", "nothing to redo"))?;
+                let current = std::mem::take(&mut self.features);
+                match self.rebuild(next) {
+                    Ok(()) => {
+                        self.undo.push(current);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.features = current;
+                        Err(e)
+                    }
+                }
+            }
+            Command::State => Ok(()),
+            Command::Open { path } => {
+                let text = std::fs::read_to_string(&path).map_err(|e| io_error(&path, e))?;
+                let doc: Document = serde_json::from_str(&text).map_err(|e| SprockyError::new("bad_file", format!("{path}: {e}")))?;
+                if doc.version > FORMAT_VERSION {
+                    return Err(SprockyError::new("bad_file", format!("{path} is format version {}, newer than this build understands", doc.version)));
+                }
+                self.commit(doc.features)
+            }
+            Command::Save { path } => {
+                let text = serde_json::to_string_pretty(&self.document()).expect("document serializes");
+                std::fs::write(&path, text).map_err(|e| io_error(&path, e))
+            }
+            Command::Export { format, path, tolerance } => {
+                let body = self.body().ok_or_else(no_body)?;
+                let tolerance = tolerance.unwrap_or(0.01);
+                if !tolerance.is_finite() || tolerance <= 0.0 {
+                    return Err(SprockyError::new("invalid_tolerance", "tolerance must be above zero"));
+                }
+                let file = std::fs::File::create(&path).map_err(|e| io_error(&path, e))?;
+                let mut out = std::io::BufWriter::new(file);
+                match format {
+                    ExportFormat::Stl => self.kernel.write_stl(body, tolerance, &mut out),
+                    ExportFormat::Step => self.kernel.write_step(body, &mut out),
+                }
+                .map_err(|m| SprockyError::new("export_failed", m))
+            }
+            Command::Snapshot { path, view, size } => {
+                let body = self.body().ok_or_else(no_body)?;
+                let file = std::fs::File::create(&path).map_err(|e| io_error(&path, e))?;
+                let mut out = std::io::BufWriter::new(file);
+                self.kernel
+                    .write_png(body, view.unwrap_or([1.0, -1.0, 0.8]), size.unwrap_or([800, 600]), &mut out)
+                    .map_err(|m| SprockyError::new("snapshot_failed", m))
+            }
+        }
+    }
+
+    /// Validate and rebuild `next`; on success it becomes the model and the old one goes on the undo stack.
+    fn commit(&mut self, mut next: Vec<Feature>) -> Result<(), SprockyError> {
+        validate(&mut next)?;
+        let previous = self.features.clone();
+        self.rebuild(next)?;
+        self.undo.push(previous);
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        Ok(())
+    }
+
+    /// Recompute `next`, reusing every leading feature whose inputs are unchanged.
+    /// Nothing in `self` is touched unless the whole rebuild succeeds.
+    fn rebuild(&mut self, next: Vec<Feature>) -> Result<(), SprockyError> {
+        let started = Instant::now();
+        let mut cache: Vec<Cached<K::Solid>> = Vec::with_capacity(next.len());
+        let mut stats = RebuildStats::default();
+        let mut key = 0u64;
+        let mut body: Option<Rc<K::Solid>> = None;
+
+        for (index, feature) in next.iter().enumerate() {
+            let mut hasher = DefaultHasher::new();
+            key.hash(&mut hasher);
+            serde_json::to_string(feature).expect("feature serializes").hash(&mut hasher);
+            key = hasher.finish();
+
+            match self.cache.get(index) {
+                Some(old) if old.key == key => {
+                    body = old.body.clone();
+                    stats.reused += 1;
+                }
+                _ => {
+                    if !feature.suppressed {
+                        body = self.evaluate(feature, &next[..index], body).map_err(|e| e.feature(&feature.id))?;
+                    }
+                    stats.recomputed += 1;
+                }
+            }
+            cache.push(Cached { key, body: body.clone() });
+        }
+
+        self.props = body.as_deref().map(|b| self.kernel.props(b));
+        stats.micros = started.elapsed().as_micros() as u64;
+        self.features = next;
+        self.cache = cache;
+        self.stats = stats;
+        Ok(())
+    }
+
+    fn evaluate(&self, feature: &Feature, earlier: &[Feature], body: Option<Rc<K::Solid>>) -> Result<Option<Rc<K::Solid>>, SprockyError> {
+        let FeatureKind::Extrude { sketch, extent, op, reverse } = &feature.kind else {
+            return Ok(body); // sketches add no material
+        };
+        let source = earlier.iter().find(|f| &f.id == sketch).expect("validated reference");
+        if source.suppressed {
+            return Err(SprockyError::new("suppressed_reference", format!("sketch '{sketch}' is suppressed")).hint("unsuppress the sketch, or suppress this feature too"));
+        }
+        let FeatureKind::Sketch { plane, profiles } = &source.kind else { unreachable!("validated as sketch") };
+        let frame = plane.frame()?;
+        let direction = if *reverse { scale(frame.normal, -1.0) } else { frame.normal };
+
+        // Where the tool starts (along `direction`, from the plane) and how long it is.
+        let (start, length) = match extent {
+            Extent::Blind { distance } => (0.0, *distance),
+            Extent::Symmetric { distance } => (-distance / 2.0, *distance),
+            Extent::ThroughAll | Extent::ThroughAllBoth => {
+                let current = body.as_deref().ok_or_else(no_body)?;
+                let p = self.kernel.props(current);
+                let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+                for corner in 0..8 {
+                    let c: Vec3 = std::array::from_fn(|axis| if corner >> axis & 1 == 0 { p.bbox_min[axis] } else { p.bbox_max[axis] });
+                    let along = dot([c[0] - frame.origin[0], c[1] - frame.origin[1], c[2] - frame.origin[2]], direction);
+                    low = low.min(along);
+                    high = high.max(along);
+                }
+                let margin = 1.0;
+                if matches!(extent, Extent::ThroughAllBoth) {
+                    (low - margin, high - low + 2.0 * margin)
+                } else if high <= 1e-9 {
+                    return Err(SprockyError::new("no_effect", "the body is entirely behind the sketch plane in this direction")
+                        .hint("flip 'reverse', or use extent 'through_all_both'"));
+                } else {
+                    (0.0, high + margin)
+                }
+            }
+        };
+
+        // One solid per profile. Each is applied to the body in turn, so separate
+        // profiles (two holes, say) never have to form a single tool solid.
+        let mut pieces = Vec::with_capacity(profiles.len());
+        for profile in profiles {
+            let piece = self.kernel.extrude(&frame, profile, scale(direction, length)).map_err(|m| SprockyError::new("extrude_failed", m).hint("check that every loop is closed and does not cross itself"))?;
+            pieces.push(if start != 0.0 { self.kernel.translate(piece, scale(direction, start)) } else { piece });
+        }
+        if *op == Op::Intersect && pieces.len() > 1 {
+            return Err(SprockyError::new("unsupported", "intersect takes a sketch with exactly one profile"));
+        }
+
+        let before = body.as_deref().map(|b| self.kernel.props(b).volume);
+        let mut current: Option<Rc<K::Solid>> = body;
+        for piece in pieces {
+            let next = match (op, current.as_deref()) {
+                (Op::Add, None) => piece,
+                (Op::Add, Some(solid)) => self.kernel.boolean(solid, &piece, BoolOp::Union).map_err(|m| {
+                    SprockyError::new("boolean_failed", m).hint("new material must touch or overlap the existing body (one body per part for now)")
+                })?,
+                (Op::Cut | Op::Intersect, None) => return Err(no_body().hint("add material first with op 'add'")),
+                (Op::Cut | Op::Intersect, Some(solid)) => {
+                    let bool_op = if *op == Op::Cut { BoolOp::Subtract } else { BoolOp::Intersect };
+                    self.kernel
+                        .boolean(solid, &piece, bool_op)
+                        .map_err(|m| SprockyError::new("boolean_failed", m).hint("the result must be exactly one solid: a cut may not remove everything or split the body"))?
+                }
+            };
+            current = Some(Rc::new(next));
+        }
+        let result = current.expect("validated: at least one profile");
+        if let (Op::Cut | Op::Intersect, Some(before)) = (op, before) {
+            let after = self.kernel.props(&result).volume;
+            if (before - after).abs() <= before.abs() * 1e-9 {
+                return Err(SprockyError::new("no_effect", "this feature removes no material").hint("check the sketch position, the extent, and 'reverse'"));
+            }
+        }
+        Ok(Some(result))
+    }
+}
+
+fn not_found(id: &str) -> SprockyError {
+    SprockyError::new("not_found", format!("no feature named '{id}'")).hint("send {\"cmd\":\"state\"} to list the features")
+}
+
+fn no_body() -> SprockyError {
+    SprockyError::new("no_body", "there is no solid body yet")
+}
+
+fn io_error(path: &str, e: std::io::Error) -> SprockyError {
+    SprockyError::new("io_error", format!("{path}: {e}"))
+}
