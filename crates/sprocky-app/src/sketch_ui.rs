@@ -29,6 +29,8 @@ pub enum Tool {
     Arc3,
     Polygon,
     Slot,
+    Spline,
+    Ellipse,
     Fillet,
     Chamfer,
     Trim,
@@ -41,7 +43,9 @@ impl Tool {
         match self {
             Tool::Select | Tool::Dimension | Tool::Fillet | Tool::Chamfer | Tool::Trim => 0,
             Tool::Line | Tool::Centerline | Tool::Rectangle | Tool::CenterRectangle | Tool::Circle | Tool::TangentArc | Tool::Polygon => 1,
-            Tool::Circle3 | Tool::Arc | Tool::Arc3 | Tool::Slot => 2,
+            Tool::Circle3 | Tool::Arc | Tool::Arc3 | Tool::Slot | Tool::Ellipse => 2,
+            // A spline takes as many clicks as you give it; it is finished by hand.
+            Tool::Spline => usize::MAX,
         }
     }
     fn draws(self) -> bool {
@@ -328,7 +332,40 @@ fn curve_points(kind: &CurveKind) -> Vec<Id> {
         CurveKind::Line { a, b } => vec![*a, *b],
         CurveKind::Circle { center, .. } => vec![*center],
         CurveKind::Arc { center, start, end } => vec![*center, *start, *end],
+        CurveKind::Spline { points } => points.clone(),
+        CurveKind::Ellipse { center, major, minor } => vec![*center, *major, *minor],
     }
+}
+
+/// A smooth curve through the points, as a polyline for drawing and picking.
+/// The kernel fits its own curve through the same points; the two agree at
+/// the points and differ by a hair between them.
+fn spline_outline(points: &[V2], closed: bool) -> Vec<V2> {
+    let n = points.len();
+    if n < 3 {
+        return points.to_vec();
+    }
+    let get = |i: isize| -> V2 {
+        if closed {
+            points[i.rem_euclid(n as isize) as usize]
+        } else {
+            points[i.clamp(0, n as isize - 1) as usize]
+        }
+    };
+    let spans = if closed { n } else { n - 1 };
+    let mut out = Vec::with_capacity(spans * 12 + 1);
+    for k in 0..spans as isize {
+        let (p0, p1, p2, p3) = (get(k - 1), get(k), get(k + 1), get(k + 2));
+        for s in 0..12 {
+            let t = s as f64 / 12.0;
+            let (t2, t3) = (t * t, t * t * t);
+            // Catmull-Rom: passes through p1 and p2, leaving each along the line between its neighbours.
+            let f = |a: f64, b: f64, c: f64, d: f64| 0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (3.0 * b - a - 3.0 * c + d) * t3);
+            out.push([f(p0[0], p1[0], p2[0], p3[0]), f(p0[1], p1[1], p2[1], p3[1])]);
+        }
+    }
+    out.push(get(spans as isize));
+    out
 }
 
 /// Drop constraints that lost what they referred to, and points nothing uses.
@@ -386,7 +423,19 @@ fn build_shape(g: &mut SketchGeometry, tool: Tool, clicks: &[Anchor], last: Anch
     const EMPTY: Result<Option<Id>, &'static str> = Err("");
     let first = *clicks.first().ok_or("")?;
     match tool {
-        Tool::Select | Tool::Dimension | Tool::Fillet | Tool::Chamfer | Tool::Trim => EMPTY,
+        Tool::Select | Tool::Dimension | Tool::Fillet | Tool::Chamfer | Tool::Trim | Tool::Spline => EMPTY,
+        Tool::Ellipse => {
+            let (c, m) = (first.at, clicks[1].at);
+            let axis = unit(sub(m, c));
+            let half = cross(axis, sub(last.at, c));
+            if length(sub(m, c)) < 1e-9 || half.abs() < 1e-9 {
+                return EMPTY;
+            }
+            let (center, major) = (pid(g, first), pid(g, clicks[1]));
+            let minor = new_point(g, add(c, mul(perp(axis), half)));
+            new_curve(g, CurveKind::Ellipse { center, major, minor }, false);
+            Ok(None)
+        }
         Tool::Line | Tool::Centerline => {
             if length(sub(last.at, first.at)) < 1e-9 || (last.id.is_some() && last.id == first.id) {
                 return EMPTY;
@@ -592,7 +641,7 @@ fn build_offset(g: &mut SketchGeometry, source: &[Id], distance: f64) -> Vec<Id>
                 let r = length(sub(p, c)) + if f { -distance } else { distance };
                 (r > 1e-9).then(|| (add(c, mul(unit(sub(p, c)), r)), None))
             }
-            CurveKind::Circle { .. } => None,
+            _ => None,
         }
     };
     let mut placed: std::collections::HashMap<(Id, Id), Id> = std::collections::HashMap::new();
@@ -637,7 +686,7 @@ fn build_offset(g: &mut SketchGeometry, source: &[Id], distance: f64) -> Vec<Id>
                 added.push(copy);
             }
             CurveKind::Arc { center, .. } => added.push(new_curve(g, CurveKind::Arc { center, start: na, end: nb }, curve.construction)),
-            CurveKind::Circle { .. } => {}
+            _ => {}
         }
     }
     added
@@ -690,6 +739,8 @@ fn build_pattern(g: &mut SketchGeometry, pattern: &Pattern) -> Vec<Id> {
                 CurveKind::Line { a, b } => CurveKind::Line { a: image(g, a), b: image(g, b) },
                 CurveKind::Circle { center, radius } => CurveKind::Circle { center: image(g, center), radius },
                 CurveKind::Arc { center, start, end } => CurveKind::Arc { center: image(g, center), start: image(g, start), end: image(g, end) },
+                CurveKind::Spline { ref points } => CurveKind::Spline { points: points.iter().map(|p| image(g, *p)).collect() },
+                CurveKind::Ellipse { center, major, minor } => CurveKind::Ellipse { center: image(g, center), major: image(g, major), minor: image(g, minor) },
             };
             let is_line = matches!(kind, CurveKind::Line { .. });
             let copy = new_curve(g, kind, curve.construction);
@@ -830,7 +881,7 @@ impl SketchSession {
             return "Type a value or a sum such as 60/2, then press Enter. Esc cancels.";
         }
         if self.pattern.is_some() {
-            return "Set the pattern in the panel on the right. Enter adds the copies, Esc cancels.";
+            return "Set it up in the panel on the right. Enter adds it to the sketch, Esc cancels.";
         }
         match (self.tool, self.clicks.len()) {
             (Tool::Select, _) => "Click to select, drag a point or a dimension to move it, drag across empty space to select a group. Shift adds.",
@@ -859,6 +910,11 @@ impl SketchSession {
             (Tool::Slot, 0) => "Click the centre of one end.",
             (Tool::Slot, 1) => "Click the centre of the other end.",
             (Tool::Slot, _) => "Click to set the width.",
+            (Tool::Spline, 0) => "Click the points the curve should pass through.",
+            (Tool::Spline, _) => "Click the next point. Double-click or right-click to finish; click the first point to close the curve.",
+            (Tool::Ellipse, 0) => "Click the centre of the ellipse.",
+            (Tool::Ellipse, 1) => "Click the end of one axis.",
+            (Tool::Ellipse, _) => "Click to set the other axis.",
             (Tool::Fillet, _) => "Click a corner where two lines meet. The radius is in the panel on the right.",
             (Tool::Chamfer, _) => "Click a corner where two lines meet. The distance is in the panel on the right.",
             (Tool::Trim, _) => "Click the piece of a line, arc or circle to cut away, up to where it crosses other geometry.",
@@ -1011,7 +1067,8 @@ impl SketchSession {
                 Pick::Point(id) => points.push(*id),
                 Pick::Curve(id) => match self.geo.curve(*id).map(|c| &c.kind) {
                     Some(CurveKind::Line { .. }) => lines.push(*id),
-                    Some(_) => rounds.push(*id),
+                    Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }) => rounds.push(*id),
+                    Some(_) => {}
                     None => {}
                 },
                 Pick::Constraint(_) => {}
@@ -1106,6 +1163,8 @@ impl SketchSession {
                 Some(CurveKind::Line { .. }) => format!("Line {id}"),
                 Some(CurveKind::Circle { .. }) => format!("Circle {id}"),
                 Some(CurveKind::Arc { .. }) => format!("Arc {id}"),
+                Some(CurveKind::Spline { .. }) => format!("Spline {id}"),
+                Some(CurveKind::Ellipse { .. }) => format!("Ellipse {id}"),
                 None => format!("Curve {id}"),
             },
             Pick::Constraint(id) => format!("Relation {id}"),
@@ -1116,6 +1175,19 @@ impl SketchSession {
 /// A curve as a polyline in sketch coordinates.
 pub fn curve_outline(g: &SketchGeometry, kind: &CurveKind) -> Vec<V2> {
     match kind {
+        CurveKind::Spline { points } => {
+            let closed = points.len() > 2 && points.first() == points.last();
+            let through: Vec<V2> = points[..points.len() - closed as usize].iter().filter_map(|p| g.point(*p)).collect();
+            spline_outline(&through, closed)
+        }
+        CurveKind::Ellipse { center, major, minor } => match (g.point(*center), g.point(*major), g.point(*minor)) {
+            (Some(c), Some(a), Some(b)) => {
+                let mut outline = sketch::ellipse_outline(c, a, b, 72);
+                outline.push(outline[0]);
+                outline
+            }
+            _ => vec![],
+        },
         CurveKind::Line { a, b } => g.point(*a).zip(g.point(*b)).map(|(a, b)| vec![a, b]).unwrap_or_default(),
         CurveKind::Circle { center, radius } => g.point(*center).map(|c| (0..=72).map(|k| (k as f64 / 72.0 * TAU).sin_cos()).map(|(s, co)| [c[0] + radius * co, c[1] + radius * s]).collect()).unwrap_or_default(),
         CurveKind::Arc { center, start, end } => {
@@ -1214,6 +1286,7 @@ impl SketchSession {
                     }
                     (at, Attach::Circle(curve.id))
                 }
+                _ => continue,
             };
             let Some(s) = self.to_screen(at, camera, rect) else { continue };
             let gap = s.distance(pos);
@@ -1284,6 +1357,8 @@ impl SketchSession {
                         CurveKind::Line { a, b } => [a, b].into_iter().for_each(swap),
                         CurveKind::Circle { center, .. } => swap(center),
                         CurveKind::Arc { center, start, end } => [center, start, end].into_iter().for_each(swap),
+                        CurveKind::Spline { points } => points.iter_mut().for_each(swap),
+                        CurveKind::Ellipse { center, major, minor } => [center, major, minor].into_iter().for_each(swap),
                     }
                 }
                 self.geo.curves.retain(|c| !matches!(c.kind, CurveKind::Line { a, b } if a == b));
@@ -1345,6 +1420,16 @@ impl SketchSession {
         if !self.tool.draws() {
             return;
         }
+        if self.tool == Tool::Spline {
+            // Clicking the first point again closes the curve.
+            let back_at_start = self.clicks.first().is_some_and(|f| (here.id.is_some() && here.id == f.id) || length(sub(here.at, f.at)) < 1e-9);
+            if back_at_start && self.clicks.len() >= 3 {
+                self.finish_spline(true);
+            } else if !back_at_start {
+                self.clicks.push(here);
+            }
+            return;
+        }
         if self.clicks.len() < self.tool.clicks_before_last() {
             if self.tool == Tool::TangentArc {
                 let ends_line = here.id.is_some_and(|id| self.geo.curves.iter().any(|c| matches!(c.kind, CurveKind::Line { a, b } if a == id || b == id)));
@@ -1385,6 +1470,21 @@ impl SketchSession {
         }
     }
 
+    /// Turn the clicks so far into a spline. Open ones need two points, closed ones three.
+    pub fn finish_spline(&mut self, closed: bool) {
+        let clicks = std::mem::take(&mut self.clicks);
+        if clicks.len() < if closed { 3 } else { 2 } {
+            return;
+        }
+        let before = self.geo.clone();
+        let mut points: Vec<Id> = clicks.into_iter().map(|c| pid(&mut self.geo, c)).collect();
+        if closed {
+            points.push(points[0]);
+        }
+        new_curve(&mut self.geo, CurveKind::Spline { points }, false);
+        self.commit(before, "That spline conflicts with the relations already in the sketch.");
+    }
+
     // --- dimensions ----------------------------------------------------------
 
     /// The middle of what a dimension measures. Its label is stored relative to this.
@@ -1401,7 +1501,7 @@ impl SketchSession {
             }
             K::Radius { circle, .. } | K::Diameter { circle, .. } => match g.curve(*circle)?.kind {
                 CurveKind::Circle { center, .. } | CurveKind::Arc { center, .. } => g.point(center)?,
-                CurveKind::Line { .. } => return None,
+                _ => return None,
             },
             K::Angle { a, b, .. } => {
                 let ((a1, a2), (b1, b2)) = (self.line_ends(*a)?, self.line_ends(*b)?);
@@ -1458,7 +1558,7 @@ impl SketchSession {
             DimTarget::Round(circle) => match g.curve(circle)?.kind {
                 CurveKind::Circle { radius, .. } => Some(K::Diameter { circle, value: radius * 2.0 }),
                 CurveKind::Arc { .. } => Some(K::Radius { circle, value: g.radius(circle)? }),
-                CurveKind::Line { .. } => None,
+                _ => None,
             },
         }
     }
@@ -1698,7 +1798,9 @@ impl SketchSession {
                     }
                 }
                 _ => {
-                    if response.double_clicked() && self.tool.chains() {
+                    if self.tool == Tool::Spline && (response.double_clicked() || response.secondary_clicked()) {
+                        self.finish_spline(false);
+                    } else if response.double_clicked() && self.tool.chains() {
                         self.clicks.clear();
                         self.chain_start = None;
                     } else if response.clicked() {
@@ -2003,7 +2105,11 @@ impl SketchSession {
                     }
                 }
                 let mut note = String::new();
-                if self.clicks.len() >= self.tool.clicks_before_last() && !self.clicks.is_empty() {
+                if self.tool == Tool::Spline && !self.clicks.is_empty() {
+                    let through: Vec<V2> = self.clicks.iter().map(|c| c.at).chain([here.at]).collect();
+                    let points: Vec<Pos2> = spline_outline(&through, false).iter().filter_map(|p| screen(*p)).collect();
+                    painter.line(points, preview);
+                } else if self.clicks.len() >= self.tool.clicks_before_last() && !self.clicks.is_empty() {
                     let mut trial = self.geo.clone();
                     let first_new = trial.next_curve_id();
                     if build_shape(&mut trial, self.tool, &self.clicks, here, inferred, self.polygon_sides).is_ok() {
@@ -2174,14 +2280,14 @@ impl SketchSession {
             K::EqualLength { b, .. } => (mid(*b)?, "="),
             K::EqualRadius { a, .. } => match g.curve(*a)?.kind {
                 CurveKind::Circle { center, .. } | CurveKind::Arc { center, .. } => (g.point(center)?, "="),
-                CurveKind::Line { .. } => return None,
+                _ => return None,
             },
             K::Tangent { line, circle } => {
                 // Where the line touches: the foot of the centre on the line.
                 let (a, b) = self.line_ends(*line)?;
                 let c = match g.curve(*circle)?.kind {
                     CurveKind::Circle { center, .. } | CurveKind::Arc { center, .. } => g.point(center)?,
-                    CurveKind::Line { .. } => return None,
+                    _ => return None,
                 };
                 let d = unit(sub(b, a));
                 (add(a, mul(d, dot(sub(c, a), d))), "T")
@@ -2261,6 +2367,7 @@ impl SketchSession {
                     let a0 = angle_of(sub(s, c));
                     Shape::Round(c, length(sub(s, c)), Some((a0, (angle_of(sub(e, c)) - a0).rem_euclid(TAU))))
                 }
+                _ => return None,
             })
         };
         let on = |s: &Shape, p: V2| match s {
@@ -2315,6 +2422,10 @@ impl SketchSession {
     /// Cut away the piece of `curve` under `click`, back to where it crosses its neighbours.
     /// A piece with nothing crossing it is removed whole.
     pub fn trim_at(&mut self, curve: Id, click: V2) {
+        if matches!(self.geo.curve(curve).map(|c| &c.kind), Some(CurveKind::Spline { .. } | CurveKind::Ellipse { .. })) {
+            self.message = Some("Splines and ellipses cannot be trimmed yet.".into());
+            return;
+        }
         let before = self.geo.clone();
         // Keep the cut ends on what they were cut against, unless that fights the other relations.
         for attach in [true, false] {
@@ -2333,7 +2444,7 @@ impl SketchSession {
         // Where along the target a point is: 0 to 1 along a line, the angle turned from the start on an arc or circle.
         let center = match target.kind {
             CurveKind::Circle { center, .. } | CurveKind::Arc { center, .. } => self.geo.point(center),
-            CurveKind::Line { .. } => None,
+            _ => None,
         };
         let (start_angle, sweep) = match target.kind {
             CurveKind::Arc { center, start, end } => {
@@ -2433,6 +2544,7 @@ impl SketchSession {
                     new_constraint(g, K::EqualRadius { a: id, b: rest });
                 }
             },
+            _ => {}
         }
     }
 
@@ -2589,6 +2701,8 @@ impl SketchSession {
                 CurveKind::Circle { center, radius } => CurveKind::Circle { center: image(g, center), radius },
                 // A mirror image turns the other way, so the ends swap.
                 CurveKind::Arc { center, start, end } => CurveKind::Arc { center: image(g, center), start: image(g, end), end: image(g, start) },
+                CurveKind::Spline { ref points } => CurveKind::Spline { points: points.iter().map(|p| image(g, *p)).collect() },
+                CurveKind::Ellipse { center, major, minor } => CurveKind::Ellipse { center: image(g, center), major: image(g, major), minor: image(g, minor) },
             };
             let round = matches!(kind, CurveKind::Circle { .. });
             let copy = new_curve(g, kind, curve.construction);
@@ -2858,6 +2972,29 @@ impl SketchSession {
         if let Some(id) = remove {
             self.delete_constraint(id);
         }
+    }
+
+    /// A spline-backed outline with an ellipse in it and an offset copy around it, for screenshots.
+    pub fn demo_curves(&mut self) {
+        let at = |x: f64, y: f64| Anchor { id: None, at: [x, y], on: Attach::None };
+        let origin = Anchor { id: Some(ORIGIN), at: [0.0, 0.0], on: Attach::None };
+        self.set_tool(Tool::Line);
+        self.click_at(origin, None);
+        self.click_at(at(60.0, 0.0), Some(Relation::Horizontal));
+        self.escape();
+        let tip = self.geo.points[0].id;
+        self.set_tool(Tool::Spline);
+        for click in [Anchor { id: Some(tip), at: [60.0, 0.0], on: Attach::None }, at(52.0, 22.0), at(30.0, 30.0), at(8.0, 22.0), origin] {
+            self.click_at(click, None);
+        }
+        self.finish_spline(false);
+        self.set_tool(Tool::Ellipse);
+        for click in [at(30.0, 12.0), at(44.0, 12.0), at(30.0, 18.0)] {
+            self.click_at(click, None);
+        }
+        self.set_tool(Tool::Select);
+        self.selection = vec![Pick::Curve(self.geo.curves[0].id)];
+        self.start_pattern(PatternKind::Offset);
     }
 
     pub fn demo_edit_dimension(&mut self) {
@@ -3520,6 +3657,40 @@ mod tests {
         assert_eq!(s.plane, Plane::Xy);
         let again = SketchSession::new(None, Plane::Offset { plane: Box::new(Plane::Xz), distance: 4.0 }, SketchGeometry::default()).unwrap();
         assert_eq!(again.offset, 4.0);
+    }
+
+    #[test]
+    fn splines_and_ellipses_can_be_drawn() {
+        let (mut s, _, _) = session();
+        // A leaf: a line closed by a spline through two points. Its end clicks reuse the line's ends.
+        draw(&mut s, Tool::Line, &[ORIGIN_CLICK, at(40.0, 0.0)]);
+        s.escape();
+        let tip = s.geo.points[0].id;
+        s.set_tool(Tool::Spline);
+        for click in [Anchor { id: Some(tip), at: [40.0, 0.0], on: Attach::None }, at(28.0, 12.0), at(12.0, 12.0), ORIGIN_CLICK] {
+            s.click_at(click, None);
+        }
+        assert_eq!(s.geo.curves.len(), 1, "nothing is added until the spline is finished");
+        s.finish_spline(false);
+        assert!(matches!(&s.geo.curves[1].kind, CurveKind::Spline { points } if points.len() == 4));
+        assert_eq!(profile_count(&s), 1);
+        let outline = s.outline(&s.geo.curves[1].kind);
+        assert!(outline.iter().any(|p| length(sub(*p, [28.0, 12.0])) < 1e-9), "the drawn curve passes through its points");
+        // Clicking the first point again closes a spline.
+        draw(&mut s, Tool::Spline, &[at(60.0, 0.0), at(70.0, 8.0), at(80.0, 0.0), at(70.0, -8.0), at(60.0, 0.0)]);
+        assert!(matches!(&s.geo.curves[2].kind, CurveKind::Spline { points } if points.len() == 5 && points[0] == points[4]));
+        // An ellipse: centre, one axis end, then the width.
+        draw(&mut s, Tool::Ellipse, &[at(0.0, 40.0), at(15.0, 40.0), at(3.0, 46.0)]);
+        let CurveKind::Ellipse { minor, .. } = s.geo.curves[3].kind else { panic!() };
+        assert_eq!(s.geo.point(minor).unwrap(), [0.0, 46.0]);
+        assert_eq!(profile_count(&s), 3);
+        // Dragging the end of the long axis turns the ellipse; the short axis stays square to it.
+        let CurveKind::Ellipse { center, major, .. } = s.geo.curves[3].kind else { panic!() };
+        s.report = sketch::solve(&mut s.geo, Some((major, [10.0, 50.0])));
+        let (c, a, b) = (s.geo.point(center).unwrap(), s.geo.point(major).unwrap(), s.geo.point(minor).unwrap());
+        assert!(dot(sub(a, c), sub(b, c)).abs() < 1e-4, "{c:?} {a:?} {b:?}");
+        s.trim_at(s.geo.curves[1].id, [20.0, 12.0]);
+        assert!(s.message.take().unwrap().contains("cannot be trimmed"));
     }
 
     #[test]

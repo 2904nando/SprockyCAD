@@ -97,6 +97,8 @@ const ALL_ACTIONS: &[Action] = &[
     Action::Tool(Tool::Arc3),
     Action::Tool(Tool::Polygon),
     Action::Tool(Tool::Slot),
+    Action::Tool(Tool::Spline),
+    Action::Tool(Tool::Ellipse),
     Action::Tool(Tool::Fillet),
     Action::Tool(Tool::Chamfer),
     Action::Tool(Tool::Trim),
@@ -144,10 +146,11 @@ const TOOL_GROUPS: &[(&str, &[Tool])] = &[
     ("Select", &[Tool::Select]),
     ("Line", &[Tool::Line, Tool::Centerline]),
     ("Rectangle", &[Tool::Rectangle, Tool::CenterRectangle]),
-    ("Circle", &[Tool::Circle, Tool::Circle3]),
+    ("Circle", &[Tool::Circle, Tool::Circle3, Tool::Ellipse]),
     ("Arc", &[Tool::Arc, Tool::TangentArc, Tool::Arc3]),
     ("Polygon", &[Tool::Polygon]),
     ("Slot", &[Tool::Slot]),
+    ("Spline", &[Tool::Spline]),
 ];
 
 /// The three planes every part starts with.
@@ -197,6 +200,8 @@ impl Action {
             Action::Tool(Tool::Arc3) => (icon::BEZIER_CURVE, "3-point arc"),
             Action::Tool(Tool::Polygon) => (icon::HEXAGON, "Polygon"),
             Action::Tool(Tool::Slot) => (icon::PILL, "Slot"),
+            Action::Tool(Tool::Spline) => (icon::WAVE_SINE, "Spline"),
+            Action::Tool(Tool::Ellipse) => (icon::EGG, "Ellipse"),
             Action::Tool(Tool::Fillet) => (icon::ARROW_ELBOW_DOWN_RIGHT, "Sketch fillet"),
             Action::Tool(Tool::Chamfer) => (icon::POLYGON, "Sketch chamfer"),
             Action::Tool(Tool::Trim) => (icon::SCISSORS, "Trim"),
@@ -1061,7 +1066,7 @@ impl App {
 
             if let Some(tool) = self.sketch.as_ref().map(|s| s.tool) {
                 // Names fit on a normal window; on a narrow one the icons carry it.
-                let labels = ui.available_width() > 1140.0;
+                let labels = ui.available_width() > 1200.0;
                 self.bar_action(ui, Action::FinishSketch, "Finish", labels, false, Some(theme::good()));
                 self.bar_action(ui, Action::CancelSketch, "Cancel", labels, false, Some(theme::bad()));
                 bar_rule(ui);
@@ -1087,10 +1092,12 @@ impl App {
                 self.bar_action(ui, Action::Tool(corner), if corner == Tool::Fillet { "Fillet" } else { "Chamfer" }, labels, tool == corner, None);
                 self.bar_more(ui, "corner", &[Action::Tool(Tool::Fillet), Action::Tool(Tool::Chamfer)]);
                 self.bar_action(ui, Action::Tool(Tool::Trim), "Trim", labels, tool == Tool::Trim, None);
-                self.bar_action(ui, Action::Offset, "Offset", labels, false, None);
+                let offsetting = self.sketch.as_ref().and_then(|s| s.pattern.as_ref()).is_some_and(|p| p.kind == PatternKind::Offset);
+                self.bar_action(ui, Action::Offset, "Offset", labels, offsetting, None);
                 self.bar_action(ui, Action::Mirror, "Mirror", labels, false, None);
                 let circular = self.sketch.as_ref().and_then(|s| s.pattern.as_ref()).is_some_and(|p| p.kind == PatternKind::Circular);
-                let patterning = self.sketch.as_ref().is_some_and(|s| s.pattern.is_some());
+                let offsetting = self.sketch.as_ref().and_then(|s| s.pattern.as_ref()).is_some_and(|p| p.kind == PatternKind::Offset);
+                let patterning = self.sketch.as_ref().is_some_and(|s| s.pattern.is_some()) && !offsetting;
                 self.bar_action(ui, if circular { Action::PatternCircular } else { Action::PatternLinear }, "Pattern", labels, patterning, None);
                 self.bar_more(ui, "pattern", &[Action::PatternLinear, Action::PatternCircular]);
                 bar_rule(ui);
@@ -2309,6 +2316,15 @@ if open == Some(true) {
         self.fit(Some(iso_rotation()));
         match name {
             "empty" => self.tree_hover_plane = None,
+            "curves" => {
+                self.exec(Command::Clear);
+                self.start_sketch(None, Plane::Xy, SketchGeometry::default());
+                if let Some(s) = &mut self.sketch {
+                    s.demo_curves();
+                }
+                self.fit(Some(Quat::IDENTITY));
+                self.modified = false;
+            }
             "repeat" => {
                 self.selected = Some("Cut1".into());
                 self.add_repeat(Action::FeatureLinear);

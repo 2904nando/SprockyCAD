@@ -340,3 +340,25 @@ fn patterns_mirror_sweep_and_loft() {
     let loft = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"horn","type":"loft","sketches":["a","b"],"ruled":true}}"#).state.body.unwrap();
     assert!((loft.volume - 30.0 / 3.0 * (400.0 + 100.0 + 200.0)).abs() < 1e-6, "{}", loft.volume);
 }
+
+#[test]
+fn drawn_splines_and_ellipses_extrude() {
+    let mut engine = Engine::new(OcctKernel);
+    // A leaf: a line closed by a spline through two points.
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","geometry":{
+        "points":[{"id":3,"at":[40,0]},{"id":4,"at":[80,0]},{"id":5,"at":[68,12]},{"id":6,"at":[52,12]}],
+        "curves":[{"id":2,"type":"line","a":3,"b":4},{"id":3,"type":"spline","points":[4,5,6,3]}]}}}"#);
+    let leaf = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"e","type":"extrude","sketch":"s","extent":{"type":"blind","distance":10}}}"#).state.body.unwrap();
+    // A little fuller than the trapezoid through its points (40 wide at the base, 16 at 12 up).
+    assert!(leaf.volume > 0.5 * (40.0 + 16.0) * 12.0 * 10.0 && leaf.volume < 40.0 * 15.0 * 10.0, "{}", leaf.volume);
+    assert!(leaf.bbox_max[1] > 12.0 && leaf.bbox_max[1] < 15.0, "{:?}", leaf.bbox_max);
+    let ellipse = PI * 15.0 * 6.0 * 10.0;
+    // The ellipse alone, to check its size against the formula.
+    ok(&mut engine, r#"{"cmd":"clear"}"#);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","geometry":{
+        "points":[{"id":1,"at":[15,0]},{"id":2,"at":[0,6]}],"curves":[{"id":1,"type":"ellipse","center":0,"major":1,"minor":2}]}}}"#);
+    let alone = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"e","type":"extrude","sketch":"s","extent":{"type":"blind","distance":10}}}"#).state.body.unwrap();
+    // Checked against a fine triangulation, so good to about a part in a thousand.
+    assert!((alone.volume - ellipse).abs() / ellipse < 1.5e-3, "{} vs {ellipse}", alone.volume);
+    assert!(alone.center_of_mass[0].abs() < 0.01 && (alone.bbox_max[0] - 15.0).abs() < 0.01 && (alone.bbox_max[1] - 6.0).abs() < 0.01);
+}

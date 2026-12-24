@@ -268,7 +268,21 @@ impl<K: Kernel> Engine<K> {
             cache.push(Cached { key, body: body.clone() });
         }
 
-        self.props = body.as_deref().map(|b| self.kernel.props(b));
+        // Splines, ellipses, sweeps and lofts make free-form faces, which need the careful measurement.
+        let freeform = next.iter().any(|f| match &f.kind {
+            FeatureKind::Sweep { .. } | FeatureKind::Loft { .. } => true,
+            FeatureKind::Sketch { profiles, geometry, .. } => {
+                let drawn = geometry.as_ref().is_some_and(|g| g.curves.iter().any(|c| matches!(c.kind, sketch::CurveKind::Spline { .. } | sketch::CurveKind::Ellipse { .. })));
+                let wavy = |l: &crate::model::Loop| match l {
+                    crate::model::Loop::Spline { .. } => true,
+                    crate::model::Loop::Path { segments, .. } => segments.iter().any(|s| matches!(s, crate::model::Segment::Spline { .. })),
+                    _ => false,
+                };
+                drawn || profiles.iter().any(|p| wavy(&p.outer) || p.holes.iter().any(wavy))
+            }
+            _ => false,
+        });
+        self.props = body.as_deref().map(|b| if freeform { self.kernel.measure(b) } else { self.kernel.props(b) });
         stats.micros = started.elapsed().as_micros() as u64;
         self.features = next;
         self.cache = cache;

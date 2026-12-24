@@ -83,7 +83,12 @@ select it and press `S`. `N` looks straight at the sketch (or at a selected
 face or plane); pressing it again looks from behind.
 
 Draw tools: line, centerline, corner and centre rectangle, circle, 3-point
-circle, centerpoint, tangent and 3-point arc, polygon, slot.
+circle, ellipse, centerpoint, tangent and 3-point arc, polygon, slot, spline.
+
+A spline passes through the points you click; double-click or right-click
+finishes it, and clicking the first point again closes it. An ellipse is
+three clicks: centre, the end of one axis, then the width. Both are shaped
+afterwards by dragging their points, and can be dimensioned through them.
 
 Clicks catch what is already there, and say so next to the pointer:
 
@@ -180,5 +185,7 @@ the code names a colour.
 - Fillets, chamfers and up-to-face extents remember where their edges and
   faces were, in the same way.
 - Not designed yet: sketching on curved faces or offset
-  planes other than parallel ones, splines, ellipses, and the assembly
-  workspace.
+  planes other than parallel ones, trimming splines and ellipses, and the
+  assembly workspace.
+- Between its points, a spline is drawn with a slightly different curve from
+  the one the kernel builds; they agree at the points.

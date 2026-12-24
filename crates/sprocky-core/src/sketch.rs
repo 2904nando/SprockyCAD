@@ -46,6 +46,54 @@ pub enum CurveKind {
     Circle { center: Id, radius: f64 },
     /// Counter-clockwise from `start` to `end`.
     Arc { center: Id, start: Id, end: Id },
+    /// A smooth curve through the points, in order. It closes if the last point is the first again.
+    Spline { points: Vec<Id> },
+    /// An ellipse through `major` and `minor`, the ends of its two half-axes, which stay square to each other.
+    Ellipse { center: Id, major: Id, minor: Id },
+}
+
+impl CurveKind {
+    /// The two ends of an open curve.
+    pub fn ends(&self) -> Option<(Id, Id)> {
+        match self {
+            CurveKind::Line { a, b } | CurveKind::Arc { start: a, end: b, .. } => Some((*a, *b)),
+            CurveKind::Spline { points } if points.len() >= 2 && points.first() != points.last() => Some((points[0], points[points.len() - 1])),
+            _ => None,
+        }
+    }
+}
+
+/// Points along an ellipse the same distance apart, starting at the end of the
+/// major half-axis. The kernel fits its curve through these, and that fit is
+/// only accurate when the points are evenly spaced along the curve.
+pub fn ellipse_even(center: Vec2, major: Vec2, minor: Vec2, steps: usize) -> Vec<Vec2> {
+    let fine = ellipse_outline(center, major, minor, 2880);
+    let mut along = vec![0.0];
+    for k in 0..fine.len() {
+        along.push(along[k] + dist(fine[k], fine[(k + 1) % fine.len()]));
+    }
+    let total = along[fine.len()];
+    let mut out = Vec::with_capacity(steps);
+    let mut k = 0;
+    for i in 0..steps {
+        let want = total * i as f64 / steps as f64;
+        while along[k + 1] < want {
+            k += 1;
+        }
+        let t = (want - along[k]) / (along[k + 1] - along[k]).max(1e-18);
+        let (a, b) = (fine[k], fine[(k + 1) % fine.len()]);
+        out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+    }
+    out
+}
+
+/// Points along an ellipse at equal angles, for drawing it.
+pub fn ellipse_outline(center: Vec2, major: Vec2, minor: Vec2, steps: usize) -> Vec<Vec2> {
+    let (u, v) = ([major[0] - center[0], major[1] - center[1]], [minor[0] - center[0], minor[1] - center[1]]);
+    // The minor half-axis is kept square to the major one, with the length it has.
+    let (lu, lv) = ((u[0] * u[0] + u[1] * u[1]).sqrt().max(1e-12), (v[0] * v[0] + v[1] * v[1]).sqrt());
+    let w = [-u[1] / lu * lv, u[0] / lu * lv];
+    (0..steps).map(|k| (k as f64 / steps as f64 * std::f64::consts::TAU).sin_cos()).map(|(s, c)| [center[0] + u[0] * c + w[0] * s, center[1] + u[1] * c + w[1] * s]).collect()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -159,7 +207,7 @@ impl SketchGeometry {
         match &self.curve(curve)?.kind {
             CurveKind::Circle { radius, .. } => Some(*radius),
             CurveKind::Arc { center, start, .. } => Some(dist(self.point(*center)?, self.point(*start)?)),
-            CurveKind::Line { .. } => None,
+            _ => None,
         }
     }
 
@@ -187,6 +235,8 @@ impl SketchGeometry {
                 CurveKind::Line { a, b } => (a != b, vec![*a, *b]),
                 CurveKind::Circle { center, radius } => (radius.is_finite() && *radius > 0.0, vec![*center]),
                 CurveKind::Arc { center, start, end } => (center != start && center != end && start != end, vec![*center, *start, *end]),
+                CurveKind::Spline { points } => (points.len() >= 2 && points.windows(2).all(|w| w[0] != w[1]) && (points.len() > 3 || points.first() != points.last()), points.clone()),
+                CurveKind::Ellipse { center, major, minor } => (center != major && center != minor && major != minor, vec![*center, *major, *minor]),
             };
             if !ok {
                 return Err(format!("curve {} is degenerate (zero length or radius)", c.id));
@@ -399,6 +449,9 @@ fn build(g: &SketchGeometry) -> (Layout, Vec<f64>, Vec<Eq>) {
     for c in &g.curves {
         if let CurveKind::Arc { center, start, end } = c.kind {
             eqs.push(Eq::ArcClosed(pt(center), pt(start), pt(end)));
+        }
+        if let CurveKind::Ellipse { center, major, minor } = c.kind {
+            eqs.push(Eq::Perpendicular(pt(center), pt(major), pt(center), pt(minor)));
         }
     }
     for c in &g.constraints {
@@ -749,12 +802,9 @@ pub fn solve(g: &mut SketchGeometry, drag: Option<(Id, Vec2)>) -> SolveReport {
 /// the pieces in order, and whether it closes on itself.
 pub fn path(g: &SketchGeometry) -> Result<(Vec2, Vec<Segment>, bool), String> {
     let curves: Vec<&Curve> = g.curves.iter().filter(|c| !c.construction).collect();
-    let ends = |c: &Curve| match c.kind {
-        CurveKind::Line { a, b } | CurveKind::Arc { start: a, end: b, .. } => Some((a, b)),
-        CurveKind::Circle { .. } => None,
-    };
+    let ends = |c: &Curve| c.kind.ends();
     if curves.is_empty() || curves.iter().any(|c| ends(c).is_none()) {
-        return Err("a path is a chain of lines and arcs (no full circles)".into());
+        return Err("a path is a chain of lines, arcs and open splines (no closed curves)".into());
     }
     let degree = |p: Id| curves.iter().filter(|c| ends(c).is_some_and(|(a, b)| a == p || b == p)).count();
     let all_ends: Vec<Id> = curves.iter().flat_map(|c| ends(c).map(|(a, b)| [a, b]).unwrap_or_default()).collect();
@@ -773,8 +823,15 @@ pub fn path(g: &SketchGeometry) -> Result<(Vec2, Vec<Segment>, bool), String> {
         let (a, b) = ends(curves[i]).expect("checked");
         let next = if a == at { b } else { a };
         let to = g.point(next).ok_or("missing point")?;
-        segments.push(match curves[i].kind {
-            CurveKind::Arc { center, start, end } => {
+        segments.push(match &curves[i].kind {
+            CurveKind::Spline { points } => {
+                let mut inner: Vec<Vec2> = points[1..points.len() - 1].iter().filter_map(|p| g.point(*p)).collect();
+                if a != at {
+                    inner.reverse();
+                }
+                Segment::Spline { through: inner, to }
+            }
+            &CurveKind::Arc { center, start, end } => {
                 let (c, s, e) = (g.point(center).ok_or("missing point")?, g.point(start).ok_or("missing point")?, g.point(end).ok_or("missing point")?);
                 let a0 = (s[1] - c[1]).atan2(s[0] - c[0]);
                 let mut a1 = (e[1] - c[1]).atan2(e[0] - c[0]);
@@ -823,12 +880,24 @@ pub fn profiles(g: &SketchGeometry) -> Result<Vec<Profile>, String> {
     let mut edges = Vec::new();
     let mut loops: Vec<(Loop, Vec<Vec2>)> = Vec::new(); // loop + polygon outline for nesting tests
     for c in g.curves.iter().filter(|c| !c.construction) {
-        match c.kind {
-            CurveKind::Line { a, b } | CurveKind::Arc { start: a, end: b, .. } => edges.push(Edge { ends: [find(&mut parent, a), find(&mut parent, b)], curve: c.id }),
+        match &c.kind {
             CurveKind::Circle { center, radius } => {
-                let ctr = g.point(center).ok_or("missing point")?;
+                let ctr = g.point(*center).ok_or("missing point")?;
                 let outline = (0..48).map(|k| (k as f64 / 48.0 * std::f64::consts::TAU).sin_cos()).map(|(s, co)| [ctr[0] + radius * co, ctr[1] + radius * s]).collect();
-                loops.push((Loop::Circle { center: ctr, radius }, outline));
+                loops.push((Loop::Circle { center: ctr, radius: *radius }, outline));
+            }
+            CurveKind::Ellipse { center, major, minor } => {
+                let outline = ellipse_even(g.point(*center).ok_or("missing point")?, g.point(*major).ok_or("missing point")?, g.point(*minor).ok_or("missing point")?, 64);
+                loops.push((Loop::Spline { points: outline.clone() }, outline));
+            }
+            // A spline that returns to its first point is an outline by itself.
+            CurveKind::Spline { points } if points.first() == points.last() => {
+                let outline: Vec<Vec2> = points[..points.len() - 1].iter().filter_map(|p| g.point(*p)).collect();
+                loops.push((Loop::Spline { points: outline.clone() }, outline));
+            }
+            kind => {
+                let (a, b) = kind.ends().ok_or("a curve has no ends")?;
+                edges.push(Edge { ends: [find(&mut parent, a), find(&mut parent, b)], curve: c.id });
             }
         }
     }
@@ -857,9 +926,10 @@ pub fn profiles(g: &SketchGeometry) -> Result<Vec<Profile>, String> {
         let (r, mid) = (dist(c, s), (a0 + a1) / 2.0);
         Some([c[0] + r * mid.cos(), c[1] + r * mid.sin()])
     };
+    let ends_of = |edge: &Edge| g.curve(edge.curve).and_then(|c| c.kind.ends()).expect("edges have ends");
     let position = |vertex: Id, edge: &Edge| -> Vec2 {
         // Any original point merged into this vertex will do; they coincide once solved.
-        let (CurveKind::Line { a, b } | CurveKind::Arc { start: a, end: b, .. }) = g.curve(edge.curve).unwrap().kind else { unreachable!() };
+        let (a, b) = ends_of(edge);
         g.point(if edge.ends[0] == vertex { a } else { b }).unwrap_or([0.0, 0.0])
     };
 
@@ -876,17 +946,24 @@ pub fn profiles(g: &SketchGeometry) -> Result<Vec<Profile>, String> {
         loop {
             used[edge] = true;
             let e = &edges[edge];
-            let next_vertex = if e.ends[0] == vertex { e.ends[1] } else { e.ends[0] };
-            let to = {
-                let (CurveKind::Line { a, b } | CurveKind::Arc { start: a, end: b, .. }) = g.curve(e.curve).unwrap().kind else { unreachable!() };
-                g.point(if e.ends[0] == vertex { b } else { a }).unwrap_or([0.0, 0.0])
-            };
-            match arc_mid(e.curve) {
-                Some(via) => {
+            let forward = e.ends[0] == vertex;
+            let next_vertex = if forward { e.ends[1] } else { e.ends[0] };
+            let (a, b) = ends_of(e);
+            let to = g.point(if forward { b } else { a }).unwrap_or([0.0, 0.0]);
+            match (&g.curve(e.curve).expect("edge curve").kind, arc_mid(e.curve)) {
+                (CurveKind::Spline { points }, _) => {
+                    let mut through: Vec<Vec2> = points[1..points.len() - 1].iter().filter_map(|p| g.point(*p)).collect();
+                    if !forward {
+                        through.reverse();
+                    }
+                    outline.extend(through.iter().copied());
+                    segments.push(Segment::Spline { through, to });
+                }
+                (_, Some(via)) => {
                     outline.push(via);
                     segments.push(Segment::Arc { via, to });
                 }
-                None => segments.push(Segment::Line { to }),
+                _ => segments.push(Segment::Line { to }),
             }
             outline.push(to);
             vertex = next_vertex;
@@ -1036,6 +1113,38 @@ mod tests {
         let mut g = SketchGeometry { points: vec![pt(1, 0.0, 0.0), pt(2, -12.0, 3.0)], curves: vec![], constraints: vec![con(1, Fixed { point: 1 }), con(2, HorizontalDistance { a: 1, b: 2, value: 20.0 })] };
         solve(&mut g, None);
         assert!(near(g.point(2).unwrap()[0], -20.0));
+    }
+
+    #[test]
+    fn splines_and_ellipses_make_outlines() {
+        // A "D": a straight side closed by a spline bulging to the right, with an ellipse inside it.
+        let mut g = SketchGeometry {
+            points: vec![Point { id: 1, at: [0.0, 40.0] }, Point { id: 2, at: [25.0, 30.0] }, Point { id: 3, at: [25.0, 10.0] }, Point { id: 4, at: [10.0, 20.0] }, Point { id: 5, at: [16.0, 20.5] }, Point { id: 6, at: [10.3, 24.0] }],
+            curves: vec![
+                line(1, ORIGIN, 1),
+                Curve { id: 2, construction: false, kind: CurveKind::Spline { points: vec![1, 2, 3, ORIGIN] } },
+                Curve { id: 3, construction: false, kind: CurveKind::Ellipse { center: 4, major: 5, minor: 6 } },
+            ],
+            constraints: vec![],
+        };
+        g.validate().unwrap();
+        let report = solve(&mut g, None);
+        assert_eq!(report.dof, 2 * 6 - 1, "every point free, less the ellipse's square axes");
+        // The solver squared the axes up.
+        let (c, a, b) = (g.point(4).unwrap(), g.point(5).unwrap(), g.point(6).unwrap());
+        assert!(dot2(sub(a, c), sub(b, c)).abs() < 1e-5);
+        let found = profiles(&g).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].holes.len(), 1, "the ellipse is a hole in the D");
+        let Loop::Path { segments, .. } = &found[0].outer else { panic!("{:?}", found[0].outer) };
+        assert!(segments.iter().any(|s| matches!(s, Segment::Spline { through, .. } if through.len() == 2)));
+        assert!(matches!(&found[0].holes[0], Loop::Spline { points } if points.len() == 64));
+        // The ellipse passes through the ends of both half-axes.
+        let outline = ellipse_outline(c, a, b, 4);
+        assert!(dist(outline[0], a) < 1e-9 && dist(outline[1], b) < 1e-6, "{outline:?}");
+        // An open spline with nothing closing it is reported as open.
+        g.curves.remove(0);
+        assert!(profiles(&g).unwrap_err().contains("open end"));
     }
 
     #[test]

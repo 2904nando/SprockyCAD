@@ -83,6 +83,10 @@ pub trait Kernel {
     /// Fails with a message starting "no edge" when a point is not on any edge.
     fn blend(&self, solid: &Self::Solid, near: &[Vec3], size: f64, round: bool) -> Result<Self::Solid, String>;
     fn props(&self, solid: &Self::Solid) -> BodyProps;
+    /// The same, taking more care over bodies with free-form faces, where the quick way can be a little out.
+    fn measure(&self, solid: &Self::Solid) -> BodyProps {
+        self.props(solid)
+    }
     /// Triangulate for display. `tolerance` is the largest gap to the true surface, in mm.
     fn tessellate(&self, solid: &Self::Solid, tolerance: f64) -> Result<RenderMesh, String>;
 

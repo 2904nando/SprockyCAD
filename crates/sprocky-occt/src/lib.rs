@@ -195,6 +195,35 @@ impl Kernel for OcctKernel {
         }
     }
 
+    fn measure(&self, solid: &Solid) -> BodyProps {
+        let mut props = self.props(solid);
+        let [min, max] = solid.bounding_box();
+        let (mut volume, mut c) = (props.volume, DVec3::from(props.center_of_mass));
+        // The kernel's own integration is exact for flat and round faces but can be a
+        // percent or two out on faces bounded by splines. A fine triangulation is never
+        // exact but never far out either, so it is used as a check: where the two
+        // disagree by more than the triangulation could be wrong, it wins.
+        let size = (max - min).length();
+        let fine = Tessellation { deflection_linear: (size * 1e-4).max(1e-5), deflection_angular: 0.05, relative_linear: false };
+        if let Ok(mesh) = Solid::mesh([solid], fine) {
+            let (mut v6, mut moment) = (0.0, DVec3::ZERO);
+            for t in mesh.indices.chunks_exact(3) {
+                let (p, q, r) = (mesh.vertices[t[0]], mesh.vertices[t[1]], mesh.vertices[t[2]]);
+                let d = p.dot(q.cross(r));
+                v6 += d;
+                moment += (p + q + r) * d;
+            }
+            let from_mesh = (v6 / 6.0).abs();
+            if from_mesh > 1e-12 && ((volume - from_mesh) / from_mesh).abs() > 3e-3 {
+                volume = from_mesh;
+                c = moment / (4.0 * v6);
+            }
+        }
+        props.volume = volume;
+        props.center_of_mass = [c.x, c.y, c.z];
+        props
+    }
+
     fn tessellate(&self, solid: &Solid, tolerance: f64) -> Result<RenderMesh, String> {
         let options = Tessellation { deflection_linear: tolerance, deflection_angular: 0.2, relative_linear: false };
         let mesh = Solid::mesh([solid], options).map_err(|e| format!("{e:?}"))?;

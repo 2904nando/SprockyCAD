@@ -101,7 +101,9 @@ points to satisfy them, and the closed regions become the profiles.
 
 - Point `0` is the origin and always exists. Do not define it.
 - Curves: `line` (`a`, `b`), `circle` (`center`, `radius`), `arc` (`center`,
-  `start`, `end`, counter-clockwise). Add `"construction":true` for a helper
+  `start`, `end`, counter-clockwise), `spline` (`points`: ids it passes
+  through, in order; repeat the first at the end to close it), `ellipse`
+  (`center`, `major`, `minor`: the ends of its two half-axes). Add `"construction":true` for a helper
   curve that is not part of the outline.
 - Relations: `coincident`, `fixed`, `horizontal`, `vertical`,
   `horizontal_points`, `vertical_points`, `parallel`, `perpendicular`,
@@ -182,5 +184,6 @@ geometry cannot take fails with `fillet_failed` or `chamfer_failed`.
 
 - One body per part. Added material must touch the body, and a cut may not
   split it in two.
-- Sketch splines exist only in explicit `profiles`, not yet in constrained
-  `geometry`.
+- Volumes of bodies with spline or ellipse outlines, sweeps or lofts are
+  checked against a fine triangulation and are good to about one part in a
+  thousand; everything else is exact.
