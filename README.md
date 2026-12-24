@@ -5,22 +5,63 @@ be driven by AI agents as easily as by people. GPL-3.0-or-later.
 
 **Status: milestone 1.** The headless core works: sketch profiles, extrude,
 extruded cut, incremental rebuild, undo/redo, save/open, STL and STEP export,
-PNG snapshots. There is no window yet.
+PNG snapshots, installers and self-update. There is no window yet.
+
+## Install
+
+macOS and Linux:
+
+```
+curl -fsSL https://raw.githubusercontent.com/2904nando/SprockyCAD/main/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```
+irm https://raw.githubusercontent.com/2904nando/SprockyCAD/main/install.ps1 | iex
+```
+
+Both install the newest build of the `main` channel and check its checksum.
+
+## Update and channels
+
+```
+sprocky update                     # newest build on your channel
+sprocky channel                    # which channel you follow
+sprocky channel preview/some-name  # follow a feature branch, and update to it
+sprocky channel main               # back to main
+sprocky version
+```
+
+| Channel | Rebuilt when | Use it for |
+|---|---|---|
+| `stable` | a version tag like `v0.2.0` is pushed | everyday use (no stable release yet) |
+| `main` | every push to `main` | the latest merged work |
+| `preview/<name>` | every push to the branch `preview/<name>` | trying one feature before it merges |
+
+Builds take about 10 to 15 minutes after a push. `sprocky serve` looks for a
+newer build at most once a day and says so on stderr; set
+`SPROCKY_NO_UPDATE_CHECK=1` to turn that off.
 
 ## Try it
 
 ```
-cargo build --release
 cd examples
-../target/release/sprocky run bracket.json
+sprocky run bracket.json
 ```
 
 This writes `bracket.stl`, `bracket.step`, `bracket.png` and
-`bracket.sprocky.json`. The first build downloads a prebuilt Open CASCADE 8.0.2
-(about 21 MB). Needs Rust and a C++17 compiler.
+`bracket.sprocky.json`. For an interactive session, run `sprocky serve` and
+send one JSON command per line. See [docs/AGENTS.md](docs/AGENTS.md).
 
-For an interactive session, run `sprocky serve` and send one JSON command per
-line. See [docs/AGENTS.md](docs/AGENTS.md).
+## Build from source
+
+```
+cargo build --release
+```
+
+Needs Rust and a C++17 compiler. The first build downloads a prebuilt Open
+CASCADE 8.0.2 (about 21 MB).
 
 ## Layout
 
@@ -28,7 +69,7 @@ line. See [docs/AGENTS.md](docs/AGENTS.md).
 |---|---|
 | `sprocky-core` | Document model, commands, validation, rebuild engine. No kernel or UI dependency. |
 | `sprocky-occt` | The Open CASCADE backend, behind the `Kernel` trait. |
-| `sprocky-cli` | The `sprocky` binary: `run` and `serve`. |
+| `sprocky-cli` | The `sprocky` binary: `run`, `serve`, and self-update. |
 
 ## Design rules
 

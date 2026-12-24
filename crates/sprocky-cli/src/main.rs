@@ -2,9 +2,14 @@
 //!
 //!   sprocky run <script.json>   run a JSON array of commands, print one response per line
 //!   sprocky serve               read one JSON command per line on stdin, answer on stdout
+//!   sprocky version             show the version, commit and update channel
+//!   sprocky update [--force]    install the newest build on the current channel
+//!   sprocky channel [name]      show, or switch, the update channel
 //!
 //! Both print exactly one JSON response per command, so an agent can drive a
 //! model and check volume, bounding box and face count after every step.
+
+mod update;
 
 use sprocky_core::{SprockyError, Command, Engine, Response};
 use sprocky_occt::OcctKernel;
@@ -23,6 +28,16 @@ fn bad_command(engine: &Engine<OcctKernel>, e: serde_json::Error) -> Response {
         error: Some(SprockyError::new("bad_command", e.to_string()).hint("see docs/AGENTS.md for the command format")),
         state: engine.state(),
         features: None,
+    }
+}
+
+fn finish(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("sprocky: {message}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -59,6 +74,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["serve"] => {
+            update::check_in_background();
             for line in std::io::stdin().lock().lines() {
                 let Ok(line) = line else { break };
                 if line.trim().is_empty() {
@@ -72,8 +88,21 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        ["version"] | ["--version"] | ["-V"] => {
+            update::print_version();
+            ExitCode::SUCCESS
+        }
+        ["update"] => finish(update::update(false)),
+        ["update", "--force"] => finish(update::update(true)),
+        ["channel"] => {
+            println!("{}", update::channel());
+            ExitCode::SUCCESS
+        }
+        ["channel", name] => finish(update::switch_channel(name)),
         _ => {
-            eprintln!("usage:\n  sprocky run <script.json>\n  sprocky serve");
+            eprintln!(
+                "usage:\n  sprocky run <script.json>\n  sprocky serve\n  sprocky version\n  sprocky update [--force]\n  sprocky channel [stable | main | preview/<name>]"
+            );
             ExitCode::from(2)
         }
     }

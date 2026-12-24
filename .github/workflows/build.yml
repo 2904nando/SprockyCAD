@@ -1,0 +1,152 @@
+# Builds SprockyCAD for every platform and publishes it to an update channel.
+#
+#   push to main            -> channel "main"            (release tag channel-main)
+#   push to preview/<name>  -> channel "preview/<name>"  (release tag channel-preview-<name>)
+#   push of a tag v1.2.3    -> channel "stable"          (release v1.2.3, marked latest)
+#
+# `sprocky update` and the install scripts read these releases.
+
+name: build
+
+on:
+  push:
+    branches: [main, "preview/**"]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  SPROCKY_COMMIT: ${{ github.sha }}
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, test: true }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, test: true }
+          - { os: macos-latest, target: aarch64-apple-darwin, test: true }
+          - { os: macos-latest, target: x86_64-apple-darwin, test: false } # cross-compiled
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, test: true }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out the channel
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "SPROCKY_CHANNEL=stable" >> "$GITHUB_ENV"
+          else
+            echo "SPROCKY_CHANNEL=${GITHUB_REF#refs/heads/}" >> "$GITHUB_ENV"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Test
+        if: matrix.test
+        run: cargo test --release --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }} -p sprocky-cli
+
+      - name: Smoke test
+        if: matrix.test
+        shell: bash
+        run: |
+          cd examples
+          ../target/${{ matrix.target }}/release/sprocky version
+          ../target/${{ matrix.target }}/release/sprocky run bracket.json | tail -n 1
+          test -s bracket.stl
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir dist
+          ext=""; [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
+          name="sprocky-${{ matrix.target }}$ext"
+          cp "target/${{ matrix.target }}/release/sprocky$ext" "dist/$name"
+          cd dist
+          if command -v sha256sum >/dev/null; then sha256sum "$name" > "$name.sha256"; else shasum -a 256 "$name" > "$name.sha256"; fi
+          cat "$name.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sprocky-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    # Publish whatever built, as long as something did.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish to the channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -la dist
+          ls dist/sprocky-* >/dev/null   # fail if no platform built
+
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            channel=stable
+            tag="$GITHUB_REF_NAME"
+          else
+            channel="${GITHUB_REF#refs/heads/}"
+            tag="channel-$(printf %s "$channel" | sed 's/[^A-Za-z0-9]/-/g')"
+          fi
+          printf '{"version":"%s","commit":"%s","channel":"%s","built_at":"%s"}\n' \
+            "$version" "$GITHUB_SHA" "$channel" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > manifest.json
+          cat manifest.json
+
+          notes="Automatic build of \`$channel\` at $GITHUB_SHA.
+
+          Install or switch to it with \`sprocky channel $channel\`."
+
+          if [[ "$channel" == stable ]]; then
+            gh release create "$tag" dist/* manifest.json --verify-tag --generate-notes --title "SprockyCAD $tag"
+            exit 0
+          fi
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # Move the rolling tag, then replace the files. The manifest goes
+            # last so updaters only see the new commit once its binaries exist.
+            git tag -f "$tag" "$GITHUB_SHA"
+            git push -f origin "refs/tags/$tag"
+            # Drop files from the last build that this build did not produce, so a
+            # platform that failed to build is reported as missing, not served stale.
+            for old in $(gh release view "$tag" --json assets --jq '.assets[].name'); do
+              [[ "$old" == manifest.json || -e "dist/$old" ]] || gh release delete-asset "$tag" "$old" --yes
+            done
+            gh release upload "$tag" dist/* --clobber
+            gh release upload "$tag" manifest.json --clobber
+            gh release edit "$tag" --prerelease --title "Channel: $channel" --notes "$notes"
+          else
+            gh release create "$tag" dist/* manifest.json --prerelease --target "$GITHUB_SHA" \
+              --title "Channel: $channel" --notes "$notes"
+          fi
