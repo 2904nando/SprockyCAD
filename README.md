@@ -39,7 +39,7 @@ sprocky version
 | `main` | every push to `main` | the latest merged work |
 | `preview/<name>` | every push to the branch `preview/<name>` | trying one feature before it merges |
 
-Builds take about 10 to 15 minutes after a push. `sprocky serve` looks for a
+Builds are ready about 5 minutes after a push. `sprocky serve` looks for a
 newer build at most once a day and says so on stderr; set
 `SPROCKY_NO_UPDATE_CHECK=1` to turn that off.
 
