@@ -94,6 +94,34 @@ impl Kernel for OcctKernel {
         solid.translate(v(by))
     }
 
+    fn trim(&self, solid: &Solid, point: Vec3, keep: Vec3) -> Result<Solid, String> {
+        let normal = v(keep).normalize();
+        // Whichever way the kernel fills a half-space, use the one that holds the side to keep.
+        let mut half = Solid::half_space(v(point), normal);
+        if !half.contains(v(point) + normal) {
+            half = Solid::half_space(v(point), -normal);
+        }
+        self.boolean(solid, &half, BoolOp::Intersect)
+    }
+
+    fn blend(&self, solid: &Solid, near: &[Vec3], size: f64, round: bool) -> Result<Solid, String> {
+        let mut chosen: Vec<&Edge> = Vec::new();
+        for point in near {
+            let p = v(*point);
+            let best = solid.iter_edge().map(|e| (e, (e.project(p).0 - p).length())).min_by(|a, b| a.1.total_cmp(&b.1));
+            match best {
+                Some((edge, gap)) if gap < 0.05 => {
+                    if !chosen.iter().any(|e| e.id() == edge.id()) {
+                        chosen.push(edge);
+                    }
+                }
+                _ => return Err(format!("no edge passes through ({}, {}, {})", tidy(point[0]), tidy(point[1]), tidy(point[2]))),
+            }
+        }
+        let result = if round { solid.fillet_edges(size, chosen) } else { solid.chamfer_edges(size, chosen) };
+        result.map_err(|e| format!("{e:?}"))
+    }
+
     fn props(&self, solid: &Solid) -> BodyProps {
         let [min, max] = solid.bounding_box();
         let c = solid.center();
@@ -124,11 +152,14 @@ impl Kernel for OcctKernel {
             })
             .collect();
         // Edge polylines are separated by NaN points; turn them into plain segments.
-        let mut edges = Vec::new();
+        let (mut edges, mut edge_ids, mut edge) = (Vec::new(), Vec::new(), 0u32);
         for pair in mesh.edges.windows(2) {
-            if !pair[0].is_nan() && !pair[1].is_nan() {
+            if pair[0].is_nan() {
+                edge += 1;
+            } else if !pair[1].is_nan() {
                 edges.push(f(&pair[0]));
                 edges.push(f(&pair[1]));
+                edge_ids.push(edge);
             }
         }
         Ok(RenderMesh {
@@ -137,6 +168,7 @@ impl Kernel for OcctKernel {
             indices: mesh.indices.iter().map(|i| *i as u32).collect(),
             triangle_faces,
             edges,
+            edge_ids,
         })
     }
 

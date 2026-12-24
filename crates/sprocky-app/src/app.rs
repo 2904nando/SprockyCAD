@@ -7,7 +7,7 @@
 //!   right panel  the inspector, only while something is being edited
 //!   status bar   what the current tool expects next, and facts about the body
 
-use crate::faces::{FaceMap, CURVED};
+use crate::faces::{EdgeMap, FaceMap, CURVED};
 use crate::sketch_ui::{curve_outline, PatternKind, Relation, SketchSession, Tool};
 use std::f32::consts::FRAC_PI_2;
 use crate::theme;
@@ -45,6 +45,8 @@ pub enum Action {
     ViewRight,
     ViewIso,
     ToggleProjection,
+    Fillet,
+    Chamfer,
     NormalTo,
     ToggleTheme,
     Tool(Tool),
@@ -60,6 +62,8 @@ pub enum Action {
 
 const ALL_ACTIONS: &[Action] = &[
     Action::Sketch,
+    Action::Fillet,
+    Action::Chamfer,
     Action::SketchFront,
     Action::SketchTop,
     Action::SketchRight,
@@ -78,6 +82,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::Tool(Tool::Polygon),
     Action::Tool(Tool::Slot),
     Action::Tool(Tool::Fillet),
+    Action::Tool(Tool::Chamfer),
     Action::Mirror,
     Action::PatternLinear,
     Action::PatternCircular,
@@ -176,6 +181,9 @@ impl Action {
             Action::Tool(Tool::Polygon) => (icon::HEXAGON, "Polygon"),
             Action::Tool(Tool::Slot) => (icon::PILL, "Slot"),
             Action::Tool(Tool::Fillet) => (icon::ARROW_ELBOW_DOWN_RIGHT, "Sketch fillet"),
+            Action::Tool(Tool::Chamfer) => (icon::POLYGON, "Sketch chamfer"),
+            Action::Fillet => (icon::ARROW_ELBOW_DOWN_RIGHT, "Fillet edges"),
+            Action::Chamfer => (icon::POLYGON, "Chamfer edges"),
             Action::Mirror => (icon::FLIP_HORIZONTAL, "Mirror"),
             Action::PatternLinear => (icon::DOTS_THREE, "Linear pattern"),
             Action::PatternCircular => (icon::CIRCLES_THREE, "Circular pattern"),
@@ -253,6 +261,8 @@ struct Toast {
 /// A feature open in the inspector. Changes preview live and are kept or dropped as one step.
 struct FeatureEdit {
     draft: Feature,
+    /// Waiting for a click on the face an extrusion should stop at.
+    pick_face: bool,
     /// Put the keyboard in the distance box as soon as the panel opens.
     focus: bool,
     checkpoint: usize,
@@ -286,6 +296,13 @@ pub struct App {
     faces: FaceMap,
     hover_face: Option<u32>,
     selected_face: Option<u32>,
+    /// The edges that can be pointed at: the body's, or while a fillet or chamfer
+    /// is being edited, those of the body it is applied to.
+    edges: EdgeMap,
+    hover_edge: Option<u32>,
+    selected_edges: Vec<u32>,
+    /// The corner tool last used in a sketch (fillet or chamfer).
+    corner_choice: Tool,
     /// Features whose children are showing in the tree.
     expanded: std::collections::HashSet<String>,
     ctx: egui::Context,
@@ -324,6 +341,10 @@ impl App {
             faces: FaceMap::default(),
             hover_face: None,
             selected_face: None,
+            edges: EdgeMap::default(),
+            hover_edge: None,
+            selected_edges: vec![],
+            corner_choice: Tool::Fillet,
             expanded: Default::default(),
             ctx: cc.egui_ctx.clone(),
             group_choice: TOOL_GROUPS.iter().map(|g| g.1[0]).collect(),
@@ -373,6 +394,12 @@ impl App {
         self.faces = mesh.as_ref().map(FaceMap::build).unwrap_or_default();
         self.hover_face = None;
         self.selected_face = None;
+        // While a fillet or chamfer is open, the edges to pick from are those it is applied to.
+        let blend = self.editing.as_ref().filter(|e| matches!(e.draft.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. })).map(|e| e.draft.id.clone());
+        let before = blend.and_then(|id| self.engine.render_mesh_before(&id, tolerance)).and_then(Result::ok);
+        self.edges = before.as_ref().or(mesh.as_ref()).map(EdgeMap::build).unwrap_or_default();
+        self.hover_edge = None;
+        self.selected_edges.clear();
         if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
             scene.set_mesh(&render.device, mesh.as_ref(), &self.faces.triangle_face);
             self.camera.scene = scene.bounds.unwrap_or((Vec3::ZERO, 100.0));
@@ -415,6 +442,7 @@ impl App {
                 None => self.editing.is_none() && self.engine.can_redo(),
             },
             Action::Sketch | Action::SketchFront | Action::SketchTop | Action::SketchRight => !busy,
+            Action::Fillet | Action::Chamfer => !busy && self.has_body(),
             Action::Extrude => !busy && !self.sketch_ids().is_empty(),
             Action::Cut => !busy && !self.sketch_ids().is_empty() && self.has_body(),
             Action::EditSelected | Action::DeleteSelected | Action::ToggleSuppress => !busy && self.selected.is_some(),
@@ -501,6 +529,8 @@ impl App {
                 (None, None) => self.plane_pick = !self.plane_pick,
             },
             Action::NormalTo => self.normal_to(),
+            Action::Fillet => self.add_blend(true),
+            Action::Chamfer => self.add_blend(false),
             Action::ToggleTheme => {
                 theme::set_dark(&self.ctx, !theme::is_dark());
                 self.refresh_mesh();
@@ -667,7 +697,7 @@ impl App {
                     self.modified = true;
                     self.refresh_mesh();
                     self.selected = Some(id);
-                    self.editing = Some(FeatureEdit { draft, focus: true, checkpoint, error: None });
+                    self.editing = Some(FeatureEdit { draft, pick_face: false, focus: true, checkpoint, error: None });
                     return;
                 }
                 Some(e) => last_error = Some(e),
@@ -678,10 +708,57 @@ impl App {
         }
     }
 
+    /// Round or bevel the selected edges, and open the result for editing.
+    fn add_blend(&mut self, round: bool) {
+        let edges: Vec<[f64; 3]> = self.selected_edges.iter().filter_map(|id| self.edges.point_on(*id)).collect();
+        if edges.is_empty() {
+            self.toast(ToastKind::Info, "Select the edges first.", Some("Click an edge of the part. Shift-click adds more.".into()));
+            return;
+        }
+        let checkpoint = self.engine.checkpoint();
+        let id = self.fresh_name(if round { "Fillet" } else { "Chamfer" });
+        let mut last_error = None;
+        // Start with a modest size and go smaller if the part is too small for it.
+        for size in [2.0, 1.0, 0.5, 0.2] {
+            let kind = if round { FeatureKind::Fillet { edges: edges.clone(), radius: size } } else { FeatureKind::Chamfer { edges: edges.clone(), distance: size } };
+            let response = self.engine.apply(Command::Add { feature: Feature { id: id.clone(), suppressed: false, kind } });
+            match response.error {
+                None => {
+                    let draft = self.engine.features().last().cloned().expect("just added");
+                    self.selected = Some(draft.id.clone());
+                    self.modified = true;
+                    self.editing = Some(FeatureEdit { draft, pick_face: false, focus: true, checkpoint, error: None });
+                    self.refresh_mesh();
+                    return;
+                }
+                Some(e) => last_error = Some(e),
+            }
+        }
+        if let Some(e) = last_error {
+            self.toast(ToastKind::Bad, e.message, e.hint);
+        }
+    }
+
+    /// Send the feature being edited to the engine and show the result.
+    fn apply_draft(&mut self) {
+        let Some(draft) = self.editing.as_ref().map(|e| e.draft.clone()) else { return };
+        let response = self.engine.apply(Command::Update { feature: draft });
+        if let Some(edit) = &mut self.editing {
+            edit.error = response.error;
+        }
+        if response.ok {
+            self.modified = true;
+            self.refresh_mesh();
+        }
+    }
+
     fn edit_selected(&mut self) {
         let Some(feature) = self.selected.as_ref().and_then(|id| self.engine.features().iter().find(|f| &f.id == id)).cloned() else { return };
         match &feature.kind {
-            FeatureKind::Extrude { .. } => self.editing = Some(FeatureEdit { draft: feature, focus: true, checkpoint: self.engine.checkpoint(), error: None }),
+            FeatureKind::Extrude { .. } | FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } => {
+                self.editing = Some(FeatureEdit { draft: feature, pick_face: false, focus: true, checkpoint: self.engine.checkpoint(), error: None });
+                self.refresh_mesh();
+            }
             FeatureKind::Sketch { plane, geometry: Some(geometry), .. } => self.start_sketch(Some(feature.id.clone()), plane.clone(), geometry.clone()),
             FeatureKind::Sketch { .. } => self.toast(ToastKind::Info, "This sketch was written as fixed outlines.", Some("Only sketches drawn in the app, or given as geometry, can be edited here.".into())),
         }
@@ -745,6 +822,7 @@ impl App {
                 self.selected = None;
                 self.selected_plane = None;
                 self.selected_face = None;
+                self.selected_edges.clear();
                 self.scene_dirty = true;
             }
         }
@@ -849,7 +927,12 @@ impl App {
                     }
                 }
                 bar_rule(ui);
-                self.bar_action(ui, Action::Tool(Tool::Fillet), "Fillet", labels, tool == Tool::Fillet, None);
+                if matches!(tool, Tool::Fillet | Tool::Chamfer) {
+                    self.corner_choice = tool;
+                }
+                let corner = self.corner_choice;
+                self.bar_action(ui, Action::Tool(corner), if corner == Tool::Fillet { "Fillet" } else { "Chamfer" }, labels, tool == corner, None);
+                self.bar_more(ui, "corner", &[Action::Tool(Tool::Fillet), Action::Tool(Tool::Chamfer)]);
                 self.bar_action(ui, Action::Mirror, "Mirror", labels, false, None);
                 let circular = self.sketch.as_ref().and_then(|s| s.pattern.as_ref()).is_some_and(|p| p.kind == PatternKind::Circular);
                 let patterning = self.sketch.as_ref().is_some_and(|s| s.pattern.is_some());
@@ -862,6 +945,9 @@ impl App {
                 bar_rule(ui);
                 self.bar_action(ui, Action::Extrude, "Extrude", true, false, None);
                 self.bar_action(ui, Action::Cut, "Cut", true, false, None);
+                bar_rule(ui);
+                self.bar_action(ui, Action::Fillet, "Fillet", true, false, None);
+                self.bar_action(ui, Action::Chamfer, "Chamfer", true, false, None);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -939,7 +1025,7 @@ impl App {
         let features: Vec<Feature> = self.engine.features().to_vec();
         let sketch_of = |f: &Feature| match &f.kind {
             FeatureKind::Extrude { sketch, .. } => Some(sketch.clone()),
-            FeatureKind::Sketch { .. } => None,
+            _ => None,
         };
         let absorbed: Vec<String> = features.iter().filter_map(sketch_of).collect();
         let editing_id = self.editing.as_ref().map(|e| e.draft.id.clone()).or_else(|| self.sketch.as_ref().and_then(|s| s.feature_id.clone()));
@@ -967,6 +1053,8 @@ impl App {
                     FeatureKind::Extrude { op: Op::Cut, .. } => icon::SUBTRACT,
                     FeatureKind::Extrude { op: Op::Intersect, .. } => icon::INTERSECT,
                     FeatureKind::Extrude { .. } => icon::ARROW_FAT_LINE_UP,
+                    FeatureKind::Fillet { .. } => icon::ARROW_ELBOW_DOWN_RIGHT,
+                    FeatureKind::Chamfer { .. } => icon::POLYGON,
                 };
                 let fill = if editing_id.as_deref() == Some(feature.id.as_str()) {
                     Some(theme::accent_wash())
@@ -1065,7 +1153,7 @@ impl App {
         .on_hover_text("Blue geometry can still move. Black is pinned down by relations and dimensions.");
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if let Some(session) = self.sketch.as_mut().filter(|s| s.pattern.is_some() || matches!(s.tool, Tool::Polygon | Tool::Fillet)) {
+            if let Some(session) = self.sketch.as_mut().filter(|s| s.pattern.is_some() || matches!(s.tool, Tool::Polygon | Tool::Fillet | Tool::Chamfer)) {
                 ui.add_space(6.0);
                 ui.separator();
                 session.options_panel(ui);
@@ -1110,6 +1198,9 @@ impl App {
     }
 
     fn feature_inspector(&mut self, ui: &mut egui::Ui) {
+        if self.editing.as_ref().is_some_and(|e| !matches!(e.draft.kind, FeatureKind::Extrude { .. })) {
+            return self.blend_inspector(ui);
+        }
         let sketches = self.sketch_ids();
         let Some(edit) = &mut self.editing else { return };
         let before = edit.draft.clone();
@@ -1145,9 +1236,11 @@ impl App {
             Extent::Symmetric { .. } => 1,
             Extent::ThroughAll => 2,
             Extent::ThroughAllBoth => 3,
+            Extent::UpTo { .. } => 4,
         };
-        let names = ["Blind", "Mid plane", "Through all", "Through all, both sides"];
-        let mut choice = kind(extent);
+        let names = ["Blind", "Mid plane", "Through all", "Through all, both sides", "Up to face"];
+        let mut choice = if edit.pick_face { 4 } else { kind(extent) };
+        let shown = choice;
         let distance = match extent {
             Extent::Blind { distance } | Extent::Symmetric { distance } => *distance,
             _ => 10.0,
@@ -1164,14 +1257,25 @@ impl App {
                 }
             });
         });
-        if choice != kind(extent) {
-            *extent = match choice {
-                0 => Extent::Blind { distance },
-                1 => Extent::Symmetric { distance },
-                2 => Extent::ThroughAll,
-                _ => Extent::ThroughAllBoth,
-            };
+        if choice != shown {
+            // "Up to face" changes nothing until a face is clicked.
+            edit.pick_face = choice == 4;
+            match choice {
+                0 => *extent = Extent::Blind { distance },
+                1 => *extent = Extent::Symmetric { distance },
+                2 => *extent = Extent::ThroughAll,
+                3 => *extent = Extent::ThroughAllBoth,
+                _ => {}
+            }
             edit.focus = true;
+        }
+        if choice == 4 {
+            ui.add_space(2.0);
+            if edit.pick_face {
+                ui.label(RichText::new(format!("{}  Click a flat face in the view to stop at.", icon::CURSOR)).color(theme::accent()));
+            } else if ui.button("Pick another face").clicked() {
+                edit.pick_face = true;
+            }
         }
         if let Extent::Blind { distance } | Extent::Symmetric { distance } = extent {
             ui.add_space(2.0);
@@ -1207,7 +1311,12 @@ impl App {
         }
 
         let changed = edit.draft != before;
-        if let Some(error) = &edit.error {
+        self.finish_inspector(ui, changed, decision);
+    }
+
+    /// The end of every feature panel: show what went wrong, rebuild if a value changed, and close on accept or cancel.
+    fn finish_inspector(&mut self, ui: &mut egui::Ui, changed: bool, decision: Option<bool>) {
+        if let Some(error) = self.editing.as_ref().and_then(|e| e.error.as_ref()) {
             ui.add_space(10.0);
             egui::Frame::new().fill(theme::bad().gamma_multiply(0.10)).stroke(Stroke::new(1.0, theme::bad().gamma_multiply(0.5))).corner_radius(theme::RADIUS).inner_margin(8).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1218,15 +1327,7 @@ impl App {
             });
         }
         if changed {
-            let draft = edit.draft.clone();
-            let response = self.engine.apply(Command::Update { feature: draft });
-            if let Some(edit) = &mut self.editing {
-                edit.error = response.error;
-            }
-            if response.ok {
-                self.modified = true;
-                self.refresh_mesh();
-            }
+            self.apply_draft();
         }
         if let Some(keep) = decision {
             if !keep || self.editing.as_ref().is_some_and(|e| e.error.is_none()) {
@@ -1235,21 +1336,85 @@ impl App {
         }
     }
 
+    /// The panel for a fillet or chamfer: one size, and the edges it applies to.
+    fn blend_inspector(&mut self, ui: &mut egui::Ui) {
+        let Some(edit) = &mut self.editing else { return };
+        let before = edit.draft.clone();
+        let (round, edges, size) = match &mut edit.draft.kind {
+            FeatureKind::Fillet { edges, radius } => (true, edges, radius),
+            FeatureKind::Chamfer { edges, distance } => (false, edges, distance),
+            _ => return,
+        };
+        let (glyph, what) = if round { (icon::ARROW_ELBOW_DOWN_RIGHT, "Fillet: rounds edges") } else { (icon::POLYGON, "Chamfer: bevels edges") };
+        let mut decision = Self::inspector_header(ui, glyph, &edit.draft.id, what, edit.error.is_none(), "Keep the changes  (Enter)", "Discard the changes  (Esc)");
+
+        Self::section(ui, "Size");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(if round { "Radius" } else { "Distance" }).color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let field = ui.add(
+                    egui::DragValue::new(size)
+                        .speed(0.1)
+                        .range(0.001..=100_000.0)
+                        .custom_formatter(|v, _| crate::sketch_ui::format_value(v))
+                        .custom_parser(crate::sketch_ui::parse_value)
+                        .suffix(" mm")
+                        .update_while_editing(false)
+                        .min_size(egui::vec2(120.0, theme::HIT)),
+                );
+                if edit.focus {
+                    field.request_focus();
+                    ui.ctx().request_repaint();
+                    if field.has_focus() {
+                        edit.focus = false;
+                    }
+                }
+                if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    decision = Some(true);
+                }
+            });
+        });
+
+        Self::section(ui, "Edges");
+        ui.horizontal(|ui| {
+            ui.label(match edges.len() {
+                0 => "No edges".to_string(),
+                1 => "1 edge".to_string(),
+                n => format!("{n} edges"),
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(!edges.is_empty(), egui::Button::new("Clear")).clicked() {
+                    edges.clear();
+                }
+            });
+        });
+        ui.label(RichText::new("Click edges in the view to add or remove them.").size(12.0).color(theme::muted()));
+
+        let changed = edit.draft != before;
+        self.finish_inspector(ui, changed, decision);
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.add_space(4.0);
             let hint = if let Some(s) = &self.sketch {
                 s.hint()
+            } else if self.editing.as_ref().is_some_and(|e| e.pick_face) {
+                "Click the flat face the extrusion should stop at."
+            } else if self.editing.as_ref().is_some_and(|e| !matches!(e.draft.kind, FeatureKind::Extrude { .. })) {
+                "Click edges to add or remove them. Type a size; Enter keeps the feature, Esc discards it."
             } else if self.editing.is_some() {
                 "Type a distance; the model updates as you go. Enter keeps the feature, Esc discards it."
             } else if self.plane_pick {
                 "Click a plane or a flat face to sketch on it. Esc cancels."
+            } else if !self.selected_edges.is_empty() {
+                "Fillet rounds the selected edges, Chamfer bevels them. Shift-click adds more edges."
             } else if self.selected_plane.is_some() || self.selected_face.is_some() {
                 "Press S to sketch on it, or N to look straight at it."
             } else if self.engine.features().is_empty() {
                 "Double-click a plane to sketch on it. Drag to orbit, right-drag to pan, scroll to zoom."
             } else {
-                "Click a flat face or a plane to select it; double-click to sketch on it. Drag to orbit, right-drag to pan."
+                "Click an edge or a flat face to select it; double-click a face to sketch on it. Drag to orbit, right-drag to pan."
             };
             ui.label(RichText::new(hint).size(12.0).color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1333,41 +1498,8 @@ impl App {
                 self.toast(ToastKind::Bad, message, None);
             }
             self.sketch = Some(session);
-        } else if self.editing.is_none() {
-            // What is under the pointer: a flat face of the body wins over a plane behind it.
-            let hit = response.hover_pos().filter(|_| !response.dragged()).and_then(|p| {
-                let (origin, dir) = self.camera.ray(p, rect);
-                self.faces.pick(origin, dir)
-            });
-            let face = hit.map(|h| h.0).filter(|f| *f != CURVED);
-            if face != self.hover_face {
-                self.hover_face = face;
-                self.scene_dirty = true;
-                ui.ctx().request_repaint();
-            }
-            let plane = self.planes(ui, rect, &response, hit.is_some());
-            let sketch_here = |app: &mut Self| match (face.and_then(|f| app.faces.sketch_plane(f)), plane) {
-                (Some(on_face), _) => app.start_sketch(None, on_face, SketchGeometry::default()),
-                (None, Some(i)) => app.pending.push(origin_planes()[i].2),
-                (None, None) => {}
-            };
-            if response.double_clicked() {
-                sketch_here(self);
-            } else if response.clicked() {
-                if self.plane_pick && (face.is_some() || plane.is_some()) {
-                    sketch_here(self);
-                } else if self.plane_pick && hit.is_some() {
-                    self.toast(ToastKind::Info, "That face is curved.", Some("A sketch needs a flat face or a plane.".into()));
-                } else {
-                    self.selected = None;
-                    self.selected_face = face;
-                    self.selected_plane = if face.is_some() { None } else { plane };
-                    self.scene_dirty = true;
-                }
-            }
-            if face.is_some() || plane.is_some() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
+        } else {
+            self.pick_in_view(ui, rect, &response);
         }
 
         self.origin_triad(ui, rect);
@@ -1375,6 +1507,133 @@ impl App {
         self.mode_banner(ui, rect);
         if self.engine.features().is_empty() && !sketching && !self.plane_pick {
             self.welcome(ui, rect);
+        }
+    }
+
+    /// Pointing at the part: edges, flat faces and planes light up under the
+    /// pointer, and a click selects them or, while a feature is open, feeds it.
+    fn pick_in_view(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response) {
+        let blend = self.editing.as_ref().is_some_and(|e| matches!(e.draft.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }));
+        let pick_face = self.editing.as_ref().is_some_and(|e| e.pick_face);
+        let free = self.editing.is_none();
+        let pointer = response.hover_pos().filter(|_| !response.dragged());
+
+        // Edges first: they are thin, so they win over the face behind them.
+        let edge = pointer.filter(|_| (free && !self.plane_pick) || blend).and_then(|p| {
+            // An edge hidden behind the part cannot be picked: look along the line of sight to it.
+            let depth = |w: Vec3| match self.camera.project(w, rect) {
+                Some(s) => {
+                    let (origin, dir) = self.camera.ray(s, rect);
+                    let d = (w - origin).dot(dir);
+                    if self.faces.pick(origin, dir).is_some_and(|(_, t)| t < d - 0.05) {
+                        f32::INFINITY
+                    } else {
+                        d
+                    }
+                }
+                None => f32::INFINITY,
+            };
+            self.edges.pick(|w| self.camera.project(w, rect).map(|s| [s.x, s.y]), depth, [p.x, p.y], 6.0)
+        });
+        self.hover_edge = edge;
+        let hit = pointer.filter(|_| edge.is_none() && (free || pick_face)).and_then(|p| {
+            let (origin, dir) = self.camera.ray(p, rect);
+            self.faces.pick(origin, dir)
+        });
+        let face = hit.map(|h| h.0).filter(|f| *f != CURVED);
+        if face != self.hover_face {
+            self.hover_face = face;
+            self.scene_dirty = true;
+            ui.ctx().request_repaint();
+        }
+        let plane = if free { self.planes(ui, rect, response, hit.is_some() || edge.is_some()) } else { None };
+
+        // Selected and pointed-at edges, drawn over the part.
+        let painter = ui.painter_at(rect);
+        let chosen: Vec<u32> = match self.editing.as_ref().map(|e| &e.draft.kind) {
+            Some(FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. }) => edges.iter().filter_map(|p| self.edges.find(*p)).collect(),
+            _ => self.selected_edges.clone(),
+        };
+        // While a fillet is open its edges are no longer there to see, so they are drawn lightly.
+        let quiet = if blend { 0.45 } else { 1.0 };
+        for (id, width, color) in chosen.iter().map(|id| (*id, 3.0, theme::accent().gamma_multiply(quiet))).chain(edge.map(|id| (id, 3.0, theme::select()))) {
+            for (a, b) in self.edges.lines(id) {
+                if let (Some(a), Some(b)) = (self.camera.project(a, rect), self.camera.project(b, rect)) {
+                    painter.line_segment([a, b], Stroke::new(width, color));
+                }
+            }
+        }
+
+        if blend {
+            if let (true, Some(id)) = (response.clicked(), edge) {
+                if let (Some(point), Some(edit)) = (self.edges.point_on(id), &mut self.editing) {
+                    if let FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } = &mut edit.draft.kind {
+                        // A second click on an edge takes it out again.
+                        let had = edges.len();
+                        let map = &self.edges;
+                        edges.retain(|p| map.find(*p) != Some(id));
+                        if edges.len() == had {
+                            edges.push(point);
+                        }
+                    }
+                }
+                self.apply_draft();
+            }
+        } else if pick_face {
+            if response.clicked() {
+                match face.and_then(|f| self.faces.faces.get(f as usize)) {
+                    Some(f) => {
+                        let (n, d) = (f.normal, f.offset);
+                        let tidy = |v: f32| (v as f64 * 1e6).round() / 1e6 + 0.0;
+                        if let Some(edit) = &mut self.editing {
+                            if let FeatureKind::Extrude { extent, .. } = &mut edit.draft.kind {
+                                *extent = Extent::UpTo { point: [tidy(n.x * d), tidy(n.y * d), tidy(n.z * d)], normal: [tidy(n.x), tidy(n.y), tidy(n.z)] };
+                            }
+                            edit.pick_face = false;
+                        }
+                        self.apply_draft();
+                    }
+                    None if hit.is_some() => self.toast(ToastKind::Info, "That face is curved.", Some("An extrusion can stop at a flat face.".into())),
+                    None => {}
+                }
+            }
+        } else if free {
+            let sketch_here = |app: &mut Self| match (face.and_then(|f| app.faces.sketch_plane(f)), plane) {
+                (Some(on_face), _) => app.start_sketch(None, on_face, SketchGeometry::default()),
+                (None, Some(i)) => app.pending.push(origin_planes()[i].2),
+                (None, None) => {}
+            };
+            if response.double_clicked() && edge.is_none() {
+                sketch_here(self);
+            } else if response.clicked() {
+                let adding = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+                if self.plane_pick && (face.is_some() || plane.is_some()) {
+                    sketch_here(self);
+                } else if self.plane_pick && hit.is_some() {
+                    self.toast(ToastKind::Info, "That face is curved.", Some("A sketch needs a flat face or a plane.".into()));
+                } else if let Some(id) = edge {
+                    if !adding {
+                        self.selected_edges.clear();
+                    }
+                    match self.selected_edges.iter().position(|e| *e == id) {
+                        Some(i) => drop(self.selected_edges.remove(i)),
+                        None => self.selected_edges.push(id),
+                    }
+                    self.selected = None;
+                    self.selected_face = None;
+                    self.selected_plane = None;
+                    self.scene_dirty = true;
+                } else {
+                    self.selected = None;
+                    self.selected_edges.clear();
+                    self.selected_face = face;
+                    self.selected_plane = if face.is_some() { None } else { plane };
+                    self.scene_dirty = true;
+                }
+            }
+        }
+        if edge.is_some() || face.is_some() || plane.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
     }
 
@@ -1726,6 +1985,30 @@ impl App {
         self.fit(Some(iso_rotation()));
         match name {
             "empty" => self.tree_hover_plane = None,
+            "edges" | "fillet3d" => {
+                // The four upright corners of the plate.
+                self.selected = None;
+                for corner in [[0.0, 0.0, 6.0], [60.0, 0.0, 6.0], [60.0, 40.0, 6.0], [0.0, 40.0, 6.0]] {
+                    if let Some(id) = self.edges.find(corner) {
+                        self.selected_edges.push(id);
+                    }
+                }
+                if name == "fillet3d" {
+                    self.add_blend(true);
+                    if let Some(FeatureKind::Fillet { radius, .. }) = self.editing.as_mut().map(|e| &mut e.draft.kind) {
+                        *radius = 6.0;
+                    }
+                    self.apply_draft();
+                }
+            }
+            "upto" => {
+                self.selected = Some("Cut1".into());
+                self.edit_selected();
+                if let Some(FeatureKind::Extrude { extent, .. }) = self.editing.as_mut().map(|e| &mut e.draft.kind) {
+                    *extent = Extent::UpTo { point: [0.0, 0.0, 2.0], normal: [0.0, 0.0, 1.0] };
+                }
+                self.apply_draft();
+            }
             "face" => {
                 self.selected = None;
                 self.expanded.insert("Cut1".into());

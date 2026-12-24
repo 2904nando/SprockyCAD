@@ -84,13 +84,36 @@ face or plane); pressing it again looks from behind.
 Draw tools: line, centerline, corner and centre rectangle, circle, 3-point
 circle, centerpoint, tangent and 3-point arc, polygon, slot.
 
+Clicks catch what is already there, and say so next to the pointer:
+
+| Near | The new point |
+|---|---|
+| A point | Is that point |
+| The middle of a line (every line shows a small marker there) | Stays at the middle |
+| Anywhere else on a line, circle or arc | Stays on it |
+| Level with, or straight above, another point | Lines up with it (a dashed guide shows which) |
+
+Dragging a point onto another point merges them; dropping it on a midpoint
+or a curve ties it there.
+
 Modify tools work on what is already drawn:
 
 | Tool | How |
 |---|---|
 | Fillet | Click a corner where two lines meet. The radius is in the side panel. The arc stays tangent and gets a radius dimension. |
+| Chamfer | The same, with a straight cut. The two distances from the sharp corner become dimensions. |
 | Mirror | Select what to mirror and a line to mirror across (a centerline in the selection is used; otherwise the last line selected). The copies stay mirrored. |
 | Linear / circular pattern | Select curves, set count and spacing (or the angle to spread over) in the side panel, accept. Copies keep the size of the original. A point in the selection is the centre of a circular pattern; otherwise the origin is. |
+
+## Features on the part
+
+| Feature | How |
+|---|---|
+| Extrude, Cut | From a sketch: blind, mid plane, through all, or **up to face** (pick the flat face to stop at; the direction is found for you, and a tilted face gives a tilted end). |
+| Fillet, Chamfer | Click edges of the part (Shift-click adds), then the button. Type the size; click more edges to add or remove them while the panel is open. |
+
+Edges light up under the pointer and take priority over the face behind
+them. Edges hidden behind the part cannot be picked; turn the view.
 
 ## Dimensions
 
@@ -142,6 +165,8 @@ the code names a colour.
   stable face references in the model.
 - Pattern copies keep their size but their positions are not locked; add
   dimensions to pin them.
-- Not designed yet: selecting edges, sketching on curved faces or offset
+- Fillets, chamfers and up-to-face extents remember where their edges and
+  faces were, in the same way.
+- Not designed yet: sketching on curved faces or offset
   planes from the interface, splines, ellipses, trim and offset, and the
   assembly workspace.

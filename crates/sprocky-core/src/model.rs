@@ -58,6 +58,10 @@ pub enum FeatureKind {
         #[serde(default)]
         reverse: bool,
     },
+    /// Rounds edges of the body. Each entry of `edges` is any point on the edge meant.
+    Fillet { edges: Vec<Vec3>, radius: f64 },
+    /// Bevels edges of the body, taking `distance` off each neighbouring face.
+    Chamfer { edges: Vec<Vec3>, distance: f64 },
 }
 
 impl FeatureKind {
@@ -65,6 +69,8 @@ impl FeatureKind {
         match self {
             FeatureKind::Sketch { .. } => "sketch",
             FeatureKind::Extrude { .. } => "extrude",
+            FeatureKind::Fillet { .. } => "fillet",
+            FeatureKind::Chamfer { .. } => "chamfer",
         }
     }
 }
@@ -149,6 +155,10 @@ pub enum Extent {
     ThroughAll,
     /// Through the whole body on both sides of the plane (cut and intersect only).
     ThroughAllBoth,
+    /// From the sketch plane up to the plane through `point` with normal
+    /// `normal` (a flat face of the body, say). The direction is found
+    /// automatically; `reverse` is ignored.
+    UpTo { point: Vec3, normal: Vec3 },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
@@ -272,6 +282,11 @@ pub fn validate(features: &mut [Feature]) -> Result<(), SprockyError> {
                                 .hint("use 'reverse': true to go the other way"));
                         }
                     }
+                    Extent::UpTo { point, normal } => {
+                        if !point.iter().chain(normal).all(|v| v.is_finite()) || dot(*normal, *normal) < 1e-12 {
+                            return Err(SprockyError::new("invalid_extent", "up_to needs a finite point and a normal that is not zero").feature(&id));
+                        }
+                    }
                     Extent::ThroughAll | Extent::ThroughAllBoth => {
                         if *op == Op::Add {
                             return Err(SprockyError::new("invalid_extent", "through_all only works with op 'cut' or 'intersect'")
@@ -279,6 +294,14 @@ pub fn validate(features: &mut [Feature]) -> Result<(), SprockyError> {
                                 .hint("use a blind or symmetric extent to add material"));
                         }
                     }
+                }
+            }
+            FeatureKind::Fillet { edges, radius: size } | FeatureKind::Chamfer { edges, distance: size } => {
+                if edges.is_empty() || !edges.iter().flatten().all(|v| v.is_finite()) {
+                    return Err(SprockyError::new("invalid_edges", "give at least one edge, as a finite point on it").feature(&id));
+                }
+                if !size.is_finite() || *size <= 0.0 {
+                    return Err(SprockyError::new("invalid_size", "the radius or distance must be a finite number above zero").feature(&id));
                 }
             }
         }

@@ -26,6 +26,65 @@ pub struct FaceMap {
 
 pub const CURVED: u32 = u32::MAX;
 
+/// The edges of the body as drawn, for pointing at them and for naming them
+/// to the kernel by a point that lies on them.
+#[derive(Default)]
+pub struct EdgeMap {
+    segments: Vec<(u32, Vec3, Vec3)>,
+}
+
+impl EdgeMap {
+    pub fn build(mesh: &RenderMesh) -> Self {
+        let segments = mesh.edges.chunks_exact(2).zip(&mesh.edge_ids).map(|(pair, id)| (*id, Vec3::from(pair[0]), Vec3::from(pair[1]))).collect();
+        Self { segments }
+    }
+
+    /// The edge within `reach` of `pos` on screen. Of several, the one nearest the viewer.
+    /// `project` maps a model point to the screen; `depth` says how far from the viewer it is.
+    pub fn pick(&self, project: impl Fn(Vec3) -> Option<[f32; 2]>, depth: impl Fn(Vec3) -> f32, pos: [f32; 2], reach: f32) -> Option<u32> {
+        let mut best: Option<(f32, u32)> = None;
+        for (id, a, b) in &self.segments {
+            let (Some(sa), Some(sb)) = (project(*a), project(*b)) else { continue };
+            let (ab, ap) = ([sb[0] - sa[0], sb[1] - sa[1]], [pos[0] - sa[0], pos[1] - sa[1]]);
+            let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+            let t = if len2 < 1e-6 { 0.0 } else { ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0) };
+            let gap = ((ap[0] - ab[0] * t).powi(2) + (ap[1] - ab[1] * t).powi(2)).sqrt();
+            if gap < reach {
+                let d = depth(*a + (*b - *a) * t);
+                if d.is_finite() && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, *id));
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    pub fn lines(&self, id: u32) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.segments.iter().filter(move |s| s.0 == id).map(|s| (s.1, s.2))
+    }
+
+    /// A point that lies on the edge and on no other: how the edge is named in a feature.
+    pub fn point_on(&self, id: u32) -> Option<[f64; 3]> {
+        let lines: Vec<(Vec3, Vec3)> = self.lines(id).collect();
+        let middle = lines.get(lines.len() / 2)?;
+        // A straight edge is one piece, and its middle is exactly on it. On a curved
+        // edge the pieces cut corners, but the points where they join are exact.
+        let p = if lines.len() == 1 { (middle.0 + middle.1) * 0.5 } else { middle.0 };
+        Some([p.x as f64, p.y as f64, p.z as f64])
+    }
+
+    /// The edge a stored point refers to.
+    pub fn find(&self, point: [f64; 3]) -> Option<u32> {
+        let p = Vec3::new(point[0] as f32, point[1] as f32, point[2] as f32);
+        let gap = |a: Vec3, b: Vec3| {
+            let ab = b - a;
+            let t = if ab.length_squared() < 1e-12 { 0.0 } else { ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0) };
+            (a + ab * t).distance(p)
+        };
+        self.segments.iter().map(|(id, a, b)| (gap(*a, *b), *id)).filter(|(g, _)| *g < 0.02).min_by(|a, b| a.0.total_cmp(&b.0)).map(|b| b.1)
+    }
+}
+
 impl FaceMap {
     pub fn build(mesh: &RenderMesh) -> Self {
         let mut map = Self::default();
@@ -113,6 +172,25 @@ mod tests {
         mesh.normals.extend([[0.0, 0.0, 1.0], [0.6, 0.0, 0.8], [0.0, 0.6, 0.8]]);
         mesh.indices.extend([base, base + 1, base + 2]);
         mesh
+    }
+
+    #[test]
+    fn edges_are_picked_and_named_by_a_point_on_them() {
+        let mut mesh = RenderMesh::default();
+        // A straight edge along X at the front, another behind it, and a two-piece curved one.
+        mesh.edges = vec![[0.0, 0.0, 10.0], [10.0, 0.0, 10.0], [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 5.0, 0.0], [3.0, 7.0, 0.0], [3.0, 7.0, 0.0], [6.0, 5.0, 0.0]];
+        mesh.edge_ids = vec![0, 1, 2, 2];
+        let map = EdgeMap::build(&mesh);
+        // Looking down -Z: both straight edges are under the pointer, and the front one wins.
+        let project = |p: Vec3| Some([p.x * 10.0, p.y * 10.0]);
+        let depth = |p: Vec3| 100.0 - p.z;
+        assert_eq!(map.pick(project, depth, [50.0, 2.0], 6.0), Some(0));
+        assert_eq!(map.pick(project, depth, [30.0, 68.0], 6.0), Some(2));
+        assert_eq!(map.pick(project, depth, [50.0, 30.0], 6.0), None);
+        assert_eq!(map.point_on(0), Some([5.0, 0.0, 10.0]));
+        assert_eq!(map.point_on(2), Some([3.0, 7.0, 0.0]), "where two pieces of a curved edge join");
+        assert_eq!(map.find([5.0, 0.0, 10.0]), Some(0));
+        assert_eq!(map.find([5.0, 3.0, 10.0]), None);
     }
 
     #[test]

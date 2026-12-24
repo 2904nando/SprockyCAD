@@ -55,6 +55,8 @@ pub struct RenderMesh {
     pub triangle_faces: Vec<u32>,
     /// Edge lines as point pairs: `[a0, b0, a1, b1, ...]`.
     pub edges: Vec<[f32; 3]>,
+    /// Which edge of the body each pair belongs to.
+    pub edge_ids: Vec<u32>,
 }
 
 pub trait Kernel {
@@ -64,6 +66,11 @@ pub trait Kernel {
     fn extrude(&self, frame: &Frame, profile: &Profile, vector: Vec3) -> Result<Self::Solid, String>;
     fn boolean(&self, a: &Self::Solid, b: &Self::Solid, op: BoolOp) -> Result<Self::Solid, String>;
     fn translate(&self, solid: Self::Solid, by: Vec3) -> Self::Solid;
+    /// Keep the part of `solid` on the side of the plane through `point` that `keep` points to.
+    fn trim(&self, solid: &Self::Solid, point: Vec3, keep: Vec3) -> Result<Self::Solid, String>;
+    /// Round (`round`) or bevel the edges passing through the points in `near`.
+    /// Fails with a message starting "no edge" when a point is not on any edge.
+    fn blend(&self, solid: &Self::Solid, near: &[Vec3], size: f64, round: bool) -> Result<Self::Solid, String>;
     fn props(&self, solid: &Self::Solid) -> BodyProps;
     /// Triangulate for display. `tolerance` is the largest gap to the true surface, in mm.
     fn tessellate(&self, solid: &Self::Solid, tolerance: f64) -> Result<RenderMesh, String>;

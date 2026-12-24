@@ -212,3 +212,56 @@ fn tessellation_for_display() {
     assert!(mesh.triangle_faces.len() == 12 && mesh.triangle_faces.iter().all(|f| *f < 6));
     assert_eq!(mesh.edges.len(), 12 * 2); // 12 straight edges
 }
+
+#[test]
+fn extrude_up_to_a_face_and_round_edges() {
+    let mut engine = Engine::new(OcctKernel);
+    let run = |engine: &mut Engine<OcctKernel>, json: &str| engine.apply(serde_json::from_str(json).unwrap());
+    // A 60 x 40 x 12 plate.
+    assert!(run(&mut engine, r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[0,0],"max":[60,40]}}]}}"#).ok);
+    let plate = run(&mut engine, r#"{"cmd":"add","feature":{"id":"plate","type":"extrude","sketch":"s","extent":{"type":"blind","distance":12}}}"#);
+    let volume = plate.state.body.unwrap().volume;
+    assert!((volume - 28800.0).abs() < 1e-6);
+
+    // A pocket sketched on the top face, cut down to 3 mm above the bottom: 9 deep, found without a direction.
+    assert!(run(&mut engine, r#"{"cmd":"add","feature":{"id":"s2","type":"sketch","plane":{"custom":{"origin":[0,0,12],"x_axis":[1,0,0],"normal":[0,0,1]}},"profiles":[{"outer":{"type":"rect","min":[10,10],"max":[30,30]}}]}}"#).ok);
+    let pocket = run(&mut engine, r#"{"cmd":"add","feature":{"id":"pocket","type":"extrude","sketch":"s2","op":"cut","extent":{"type":"up_to","point":[0,0,3],"normal":[0,0,1]}}}"#);
+    assert!(pocket.ok, "{:?}", pocket.error);
+    assert!((pocket.state.body.unwrap().volume - (volume - 20.0 * 20.0 * 9.0)).abs() < 1e-6);
+
+    // A boss from the front plane up to a tilted plane: a wedge-topped block, between 14 and 18 high.
+    assert!(run(&mut engine, r#"{"cmd":"add","feature":{"id":"s3","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[40,10],"max":[50,30]}}]}}"#).ok);
+    let boss = run(&mut engine, r#"{"cmd":"add","feature":{"id":"boss","type":"extrude","sketch":"s3","extent":{"type":"up_to","point":[45,0,16],"normal":[0.4,0,1]}}}"#);
+    assert!(boss.ok, "{:?}", boss.error);
+    let body = boss.state.body.unwrap();
+    assert!((body.bbox_max[2] - 18.0).abs() < 1e-6, "{:?}", body.bbox_max);
+    assert!((body.volume - (volume - 3600.0 + 10.0 * 20.0 * 4.0)).abs() < 1e-6, "the average height above the plate is 4");
+
+    // A face square to the sketch can never be reached.
+    let never = run(&mut engine, r#"{"cmd":"add","feature":{"type":"extrude","sketch":"s3","extent":{"type":"up_to","point":[60,0,0],"normal":[1,0,0]}}}"#);
+    assert_eq!(never.error.unwrap().code, "no_effect");
+
+    // Round the four upright corners of the plate: each is named by a point on it.
+    let before = engine.state().body.unwrap();
+    let fillet = run(&mut engine, r#"{"cmd":"add","feature":{"id":"round","type":"fillet","radius":5,"edges":[[0,0,6],[60,0,6],[60,40,2],[0,40,11]]}}"#);
+    assert!(fillet.ok, "{:?}", fillet.error);
+    let after = fillet.state.body.unwrap();
+    let removed = 4.0 * (25.0 - std::f64::consts::PI * 25.0 / 4.0) * 12.0;
+    assert!((before.volume - after.volume - removed).abs() < 1e-3, "{} {}", before.volume - after.volume, removed);
+    assert_eq!(after.faces, before.faces + 4);
+
+    // Bevel the top edge of the pocket; a point that is on no edge is refused and changes nothing.
+    let chamfer = run(&mut engine, r#"{"cmd":"add","feature":{"id":"bevel","type":"chamfer","distance":1,"edges":[[20,10,12]]}}"#);
+    assert!(chamfer.ok, "{:?}", chamfer.error);
+    assert!((after.volume - chamfer.state.body.unwrap().volume - 0.5 * 20.0).abs() < 1e-6);
+    let missing = run(&mut engine, r#"{"cmd":"add","feature":{"type":"fillet","radius":1,"edges":[[20,20,6]]}}"#);
+    assert_eq!(missing.error.unwrap().code, "edge_not_found");
+    let too_big = run(&mut engine, r#"{"cmd":"add","feature":{"type":"fillet","radius":500,"edges":[[30,0,0]]}}"#);
+    assert_eq!(too_big.error.unwrap().code, "fillet_failed");
+    assert_eq!(engine.features().len(), 8);
+
+    // Edges come back numbered, for picking them on screen.
+    let mesh = engine.render_mesh(0.1).unwrap().unwrap();
+    assert_eq!(mesh.edge_ids.len() * 2, mesh.edges.len());
+    assert!(mesh.edge_ids.iter().max().unwrap() + 1 >= 20);
+}

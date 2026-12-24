@@ -30,6 +30,7 @@ pub enum Tool {
     Polygon,
     Slot,
     Fillet,
+    Chamfer,
     Dimension,
 }
 
@@ -37,13 +38,13 @@ impl Tool {
     /// How many clicks a shape needs before the one that finishes it.
     fn clicks_before_last(self) -> usize {
         match self {
-            Tool::Select | Tool::Dimension | Tool::Fillet => 0,
+            Tool::Select | Tool::Dimension | Tool::Fillet | Tool::Chamfer => 0,
             Tool::Line | Tool::Centerline | Tool::Rectangle | Tool::CenterRectangle | Tool::Circle | Tool::TangentArc | Tool::Polygon => 1,
             Tool::Circle3 | Tool::Arc | Tool::Arc3 | Tool::Slot => 2,
         }
     }
     fn draws(self) -> bool {
-        !matches!(self, Tool::Select | Tool::Dimension | Tool::Fillet)
+        !matches!(self, Tool::Select | Tool::Dimension | Tool::Fillet | Tool::Chamfer)
     }
     fn chains(self) -> bool {
         matches!(self, Tool::Line | Tool::Centerline)
@@ -103,6 +104,31 @@ pub struct DimEdit {
 pub struct Anchor {
     pub id: Option<Id>,
     pub at: V2,
+    /// What a new point made at this click is tied to.
+    pub on: Attach,
+}
+
+/// What a click landed on, when it was not an existing point.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Attach {
+    #[default]
+    None,
+    /// The middle of a line.
+    Midpoint(Id),
+    /// Somewhere along a line.
+    Line(Id),
+    /// Somewhere on a circle or arc.
+    Circle(Id),
+}
+
+/// Where the pointer would land for a drawing tool, and why.
+#[derive(Clone, Copy, Debug)]
+struct Snap {
+    here: Anchor,
+    /// A relation the new line would get: level or upright with where it started.
+    inferred: Option<Relation>,
+    /// Existing points the cursor is lined up with, for the guide lines.
+    aligned: [Option<V2>; 2],
 }
 
 /// What the dimension tool has picked so far.
@@ -133,6 +159,7 @@ pub struct SketchSession {
     pub dim_edit: Option<DimEdit>,
     pub polygon_sides: usize,
     pub fillet_radius: f64,
+    pub chamfer_distance: f64,
     pub pattern: Option<Pattern>,
     /// Something went wrong that the user should hear about; the app shows and clears it.
     pub message: Option<String>,
@@ -331,7 +358,17 @@ fn new_constraint(g: &mut SketchGeometry, kind: K) -> Id {
     id
 }
 fn pid(g: &mut SketchGeometry, a: Anchor) -> Id {
-    a.id.unwrap_or_else(|| new_point(g, a.at))
+    if let Some(id) = a.id {
+        return id;
+    }
+    let point = new_point(g, a.at);
+    match a.on {
+        Attach::None => {}
+        Attach::Midpoint(line) => drop(new_constraint(g, K::Midpoint { point, line })),
+        Attach::Line(line) => drop(new_constraint(g, K::PointOnLine { point, line })),
+        Attach::Circle(circle) => drop(new_constraint(g, K::PointOnCircle { point, circle })),
+    }
+    point
 }
 
 /// Add what `tool` draws to `g`: `clicks` came first, `last` finishes the shape.
@@ -341,7 +378,7 @@ fn build_shape(g: &mut SketchGeometry, tool: Tool, clicks: &[Anchor], last: Anch
     const EMPTY: Result<Option<Id>, &'static str> = Err("");
     let first = *clicks.first().ok_or("")?;
     match tool {
-        Tool::Select | Tool::Dimension | Tool::Fillet => EMPTY,
+        Tool::Select | Tool::Dimension | Tool::Fillet | Tool::Chamfer => EMPTY,
         Tool::Line | Tool::Centerline => {
             if length(sub(last.at, first.at)) < 1e-9 || (last.id.is_some() && last.id == first.id) {
                 return EMPTY;
@@ -602,6 +639,7 @@ impl SketchSession {
             dim_edit: None,
             polygon_sides: 6,
             fillet_radius: 5.0,
+            chamfer_distance: 3.0,
             pattern: None,
             message: None,
             clicks: vec![],
@@ -699,6 +737,7 @@ impl SketchSession {
             (Tool::Slot, 1) => "Click the centre of the other end.",
             (Tool::Slot, _) => "Click to set the width.",
             (Tool::Fillet, _) => "Click a corner where two lines meet. The radius is in the panel on the right.",
+            (Tool::Chamfer, _) => "Click a corner where two lines meet. The distance is in the panel on the right.",
             (Tool::Dimension, _) => match self.dim_target {
                 None => "Click a line, circle or arc to dimension it, or a point to measure from.",
                 Some(DimTarget::Point(_)) => "Click a second point, or a line to measure to.",
@@ -1007,16 +1046,70 @@ impl SketchSession {
         best.map(|b| b.1)
     }
 
-    /// Where a click lands for a drawing tool: an existing point if one is close,
-    /// otherwise the cursor, pulled level or upright with the last click when nearly so.
-    fn snap(&self, pos: Pos2, camera: &Camera, rect: Rect) -> Option<(Anchor, Option<Relation>)> {
+    /// What lies under `pos` that a point could be tied to: an existing point,
+    /// the middle of a line, or a place along a line, circle or arc. Points in
+    /// `skip` and curves in `skip_curves` are ignored (the thing being dragged).
+    fn attach_at(&self, pos: Pos2, camera: &Camera, rect: Rect, skip: &[Id], skip_curves: &[Id]) -> Option<Anchor> {
+        let near = |at: V2, reach: f32| self.to_screen(at, camera, rect).is_some_and(|s| s.distance(pos) < reach);
         for (id, at) in self.geo.points.iter().map(|p| (p.id, p.at)).chain([(ORIGIN, [0.0, 0.0])]) {
-            if self.to_screen(at, camera, rect).is_some_and(|s| s.distance(pos) < 9.0) {
-                return Some((Anchor { id: Some(id), at }, None));
+            if !skip.contains(&id) && near(at, 9.0) {
+                return Some(Anchor { id: Some(id), at, on: Attach::None });
             }
+        }
+        let curves = || self.geo.curves.iter().filter(|c| !skip_curves.contains(&c.id));
+        for curve in curves() {
+            if let Some((a, b)) = self.line_ends(curve.id) {
+                let mid = mul(add(a, b), 0.5);
+                if near(mid, 9.0) {
+                    return Some(Anchor { id: None, at: mid, on: Attach::Midpoint(curve.id) });
+                }
+            }
+        }
+        let cursor = self.from_screen(pos, camera, rect)?;
+        let mut best: Option<(f32, Anchor)> = None;
+        for curve in curves() {
+            let (at, on) = match curve.kind {
+                CurveKind::Line { .. } => {
+                    let (a, b) = self.line_ends(curve.id)?;
+                    let d = sub(b, a);
+                    let t = (dot(sub(cursor, a), d) / dot(d, d).max(1e-12)).clamp(0.0, 1.0);
+                    (add(a, mul(d, t)), Attach::Line(curve.id))
+                }
+                CurveKind::Circle { center, .. } | CurveKind::Arc { center, .. } => {
+                    let (c, r) = (self.geo.point(center)?, self.geo.radius(curve.id)?);
+                    if length(sub(cursor, c)) < 1e-9 {
+                        continue;
+                    }
+                    let at = add(c, mul(unit(sub(cursor, c)), r));
+                    // On an arc, only the part that is actually drawn counts.
+                    if let CurveKind::Arc { start, end, .. } = curve.kind {
+                        let turn = |p: V2| (angle_of(sub(p, c)) - angle_of(sub(self.geo.point(start).unwrap_or(c), c))).rem_euclid(TAU);
+                        if turn(at) > turn(self.geo.point(end)?) {
+                            continue;
+                        }
+                    }
+                    (at, Attach::Circle(curve.id))
+                }
+            };
+            let Some(s) = self.to_screen(at, camera, rect) else { continue };
+            let gap = s.distance(pos);
+            if gap < 6.0 && best.is_none_or(|(b, _)| gap < b) {
+                best = Some((gap, Anchor { id: None, at, on }));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// Where a click lands for a drawing tool. In order: an existing point,
+    /// the middle of a line, a place on a curve; otherwise the cursor, pulled
+    /// level or upright with the last click, or into line with nearby points.
+    fn snap(&self, pos: Pos2, camera: &Camera, rect: Rect) -> Option<Snap> {
+        if let Some(here) = self.attach_at(pos, camera, rect, &[], &[]) {
+            return Some(Snap { here, inferred: None, aligned: [None, None] });
         }
         let mut at = self.from_screen(pos, camera, rect)?;
         let mut inferred = None;
+        let mut aligned = [None, None];
         if let (true, Some(anchor)) = (self.tool.chains(), self.clicks.last()) {
             if let Some(a) = self.to_screen(anchor.at, camera, rect) {
                 let (dx, dy) = ((pos.x - a.x).abs(), (pos.y - a.y).abs());
@@ -1029,13 +1122,87 @@ impl SketchSession {
                 }
             }
         }
-        Some((Anchor { id: None, at }, inferred))
+        // Line up with other points: level with one, or straight above or below one.
+        for axis in 0..2 {
+            if (axis == 1 && inferred == Some(Relation::Horizontal)) || (axis == 0 && inferred == Some(Relation::Vertical)) {
+                continue;
+            }
+            let mut best: Option<(f32, V2)> = None;
+            for other in self.geo.points.iter().map(|p| p.at).chain([[0.0, 0.0]]) {
+                let Some(s) = self.to_screen(other, camera, rect) else { continue };
+                let (off, along) = if axis == 0 { ((s.x - pos.x).abs(), (s.y - pos.y).abs()) } else { ((s.y - pos.y).abs(), (s.x - pos.x).abs()) };
+                if off < 5.0 && along > 12.0 && best.is_none_or(|(b, _)| off < b) {
+                    best = Some((off, other));
+                }
+            }
+            if let Some((_, other)) = best {
+                at[axis] = other[axis];
+                aligned[axis] = Some(other);
+            }
+        }
+        Some(Snap { here: Anchor { id: None, at, on: Attach::None }, inferred, aligned })
     }
 
-    // --- drawing tools -------------------------------------------------------
+    /// Join `point` to whatever it was dropped on: merge it into another point,
+    /// or tie it to the middle of a line or to a curve.
+    fn attach_point(&mut self, point: Id, target: Anchor) {
+        let before = self.geo.clone();
+        match (target.id, target.on) {
+            (Some(other), _) => {
+                // One point takes the place of the other everywhere.
+                let swap = |id: &mut Id| {
+                    if *id == point {
+                        *id = other;
+                    }
+                };
+                for curve in &mut self.geo.curves {
+                    match &mut curve.kind {
+                        CurveKind::Line { a, b } => [a, b].into_iter().for_each(swap),
+                        CurveKind::Circle { center, .. } => swap(center),
+                        CurveKind::Arc { center, start, end } => [center, start, end].into_iter().for_each(swap),
+                    }
+                }
+                self.geo.curves.retain(|c| !matches!(c.kind, CurveKind::Line { a, b } if a == b));
+                let json = serde_json::to_value(&self.geo.constraints).unwrap_or_default();
+                // Constraints name points by id in several fields; rewrite them all at once.
+                fn rewrite(v: &mut serde_json::Value, from: Id, to: Id) {
+                    if let serde_json::Value::Object(map) = v {
+                        for key in ["a", "b", "point"] {
+                            if map.get(key).and_then(|x| x.as_u64()) == Some(from as u64) && !(key != "point" && map.get("type").and_then(|t| t.as_str()).is_some_and(|t| matches!(t, "parallel" | "perpendicular" | "equal_length" | "equal_radius" | "angle"))) {
+                                map.insert(key.into(), serde_json::json!(to));
+                            }
+                        }
+                    }
+                }
+                let mut json = json;
+                if let serde_json::Value::Array(items) = &mut json {
+                    items.iter_mut().for_each(|c| rewrite(c, point, other));
+                }
+                if let Ok(constraints) = serde_json::from_value::<Vec<Constraint>>(json) {
+                    self.geo.constraints = constraints;
+                }
+                // A relation between a point and itself says nothing.
+                self.geo.constraints.retain(|c| {
+                    let (p, _) = refs(&c.kind);
+                    !(p.len() == 2 && p[0] == p[1])
+                });
+                self.geo.points.retain(|p| p.id != point);
+                tidy(&mut self.geo);
+            }
+            (None, Attach::Midpoint(line)) => drop(new_constraint(&mut self.geo, K::Midpoint { point, line })),
+            (None, Attach::Line(line)) => drop(new_constraint(&mut self.geo, K::PointOnLine { point, line })),
+            (None, Attach::Circle(circle)) => drop(new_constraint(&mut self.geo, K::PointOnCircle { point, circle })),
+            (None, Attach::None) => return,
+        }
+        let redundant = self.report.redundant;
+        if self.commit(before, "") && self.report.redundant > redundant {
+            self.undo();
+            self.redo.clear();
+        }
+    }
 
     fn place(&mut self, pos: Pos2, camera: &Camera, rect: Rect) {
-        let Some((here, inferred)) = self.snap(pos, camera, rect) else { return };
+        let Some(Snap { here, inferred, .. }) = self.snap(pos, camera, rect) else { return };
         // A click on top of the previous one ends a chain and is otherwise ignored.
         if let Some(last) = self.clicks.last() {
             if self.to_screen(last.at, camera, rect).is_some_and(|a| a.distance(pos) < 3.0) {
@@ -1085,7 +1252,7 @@ impl SketchSession {
                         // Keep drawing from where the last line ended, until the outline closes.
                         self.chain_start = self.chain_start.or(start.id).or_else(|| self.geo.curves.last().and_then(|c| curve_points(&c.kind).first().copied()));
                         if let Some(at) = self.geo.point(end) {
-                            self.clicks.push(Anchor { id: Some(end), at });
+                            self.clicks.push(Anchor { id: Some(end), at, on: Attach::None });
                         }
                     }
                     _ => self.chain_start = None,
@@ -1308,9 +1475,10 @@ impl SketchSession {
 
         if self.dim_edit.is_none() && self.pattern.is_none() {
             match self.tool {
-                Tool::Fillet => {
+                Tool::Fillet | Tool::Chamfer => {
                     if response.clicked() {
                         match hovered {
+                            Some(Pick::Point(p)) if self.tool == Tool::Chamfer => self.chamfer_corner(p),
                             Some(Pick::Point(p)) => self.fillet_corner(p),
                             _ => self.message = Some("Click the corner point where two lines meet.".into()),
                         }
@@ -1349,10 +1517,16 @@ impl SketchSession {
                     }
                     if response.drag_stopped() {
                         match self.drag.take() {
-                            Some(Drag::Point { before, moved: true, .. }) => {
+                            Some(Drag::Point { id, before, moved: true }) => {
                                 self.resolve();
                                 self.undo.push(before);
                                 self.redo.clear();
+                                // Dropped on a point, a midpoint or a curve: join them.
+                                let own: Vec<Id> = self.geo.curves.iter().filter(|c| curve_points(&c.kind).contains(&id)).map(|c| c.id).collect();
+                                let target = ui.input(|i| i.pointer.interact_pos()).and_then(|p| self.attach_at(p, camera, rect, &[id], &own));
+                                if let Some(target) = target {
+                                    self.attach_point(id, target);
+                                }
                             }
                             Some(Drag::Label { before, moved: true, .. }) => {
                                 self.undo.push(before);
@@ -1608,6 +1782,22 @@ impl SketchSession {
             }
         }
 
+        // A point being dragged shows what it would join if dropped here.
+        if let (Some(Drag::Point { id, .. }), Some(pos)) = (&self.drag, pointer) {
+            let own: Vec<Id> = self.geo.curves.iter().filter(|c| curve_points(&c.kind).contains(id)).map(|c| c.id).collect();
+            if let Some(target) = self.attach_at(pos, camera, rect, &[*id], &own) {
+                if let Some(s) = screen(target.at) {
+                    painter.circle_stroke(s, 8.0, Stroke::new(1.6, theme::select()));
+                    let what = match (target.id, target.on) {
+                        (Some(_), _) => "Merge points",
+                        (None, Attach::Midpoint(_)) => "Midpoint",
+                        _ => "On curve",
+                    };
+                    painter.text(s + egui::vec2(14.0, -14.0), Align2::LEFT_BOTTOM, what, FontId::proportional(11.5), theme::select());
+                }
+            }
+        }
+
         // Copies a pattern would add.
         if let Some(pattern) = &self.pattern {
             let mut trial = self.geo.clone();
@@ -1622,13 +1812,49 @@ impl SketchSession {
             }
         }
 
+        // Every line offers its middle: show it on the lines near the pointer.
+        if let (Some(pos), true) = (pointer, self.tool.draws() || self.drag.is_some()) {
+            for curve in &self.geo.curves {
+                let Some((a, b)) = self.line_ends(curve.id) else { continue };
+                let (Some(sa), Some(sb), Some(mid)) = (screen(a), screen(b), screen(mul(add(a, b), 0.5))) else { continue };
+                if distance_to_segment(pos, sa, sb) < 40.0 && sa.distance(sb) > 30.0 {
+                    let h = 4.0;
+                    painter.add(egui::Shape::closed_line(vec![mid + egui::vec2(0.0, -h), mid + egui::vec2(h, h * 0.75), mid + egui::vec2(-h, h * 0.75)], Stroke::new(1.2, theme::muted())));
+                }
+            }
+        }
+
         // What the current drawing tool is about to add.
         if let (Some(pos), true) = (pointer, self.dim_edit.is_none() && self.tool.draws()) {
-            if let Some((here, inferred)) = self.snap(pos, camera, rect) {
+            if let Some(Snap { here, inferred, aligned }) = self.snap(pos, camera, rect) {
                 let preview = Stroke::new(1.5, theme::accent().gamma_multiply(0.8));
                 let Some(cursor) = screen(here.at) else { return labels };
-                if here.id.is_some() {
-                    painter.circle_stroke(cursor, 7.0, Stroke::new(1.5, theme::select()));
+                // Say what the click would catch, at the place it would catch it.
+                let mark = Stroke::new(1.6, theme::select());
+                let caught = match (here.id, here.on) {
+                    (Some(_), _) => {
+                        painter.circle_stroke(cursor, 7.0, mark);
+                        "Point"
+                    }
+                    (None, Attach::Midpoint(_)) => {
+                        let h = 7.0;
+                        painter.add(egui::Shape::closed_line(vec![cursor + egui::vec2(0.0, -h), cursor + egui::vec2(h, h * 0.75), cursor + egui::vec2(-h, h * 0.75)], mark));
+                        "Midpoint"
+                    }
+                    (None, Attach::Line(_) | Attach::Circle(_)) => {
+                        painter.line_segment([cursor - egui::vec2(5.0, 5.0), cursor + egui::vec2(5.0, 5.0)], mark);
+                        painter.line_segment([cursor - egui::vec2(5.0, -5.0), cursor + egui::vec2(5.0, -5.0)], mark);
+                        if matches!(here.on, Attach::Line(_)) { "On line" } else { "On curve" }
+                    }
+                    (None, Attach::None) => "",
+                };
+                if !caught.is_empty() {
+                    painter.text(cursor + egui::vec2(14.0, -14.0), Align2::LEFT_BOTTOM, caught, FontId::proportional(11.5), theme::select());
+                }
+                for other in aligned.into_iter().flatten() {
+                    if let Some(s) = screen(other) {
+                        painter.extend(egui::Shape::dashed_line(&[s, cursor], Stroke::new(1.0, theme::good()), 4.0, 4.0));
+                    }
                 }
                 let mut note = String::new();
                 if self.clicks.len() >= self.tool.clicks_before_last() && !self.clicks.is_empty() {
@@ -1884,6 +2110,51 @@ impl SketchSession {
         self.commit(before, "That fillet conflicts with the relations already in the sketch.");
     }
 
+    /// Cut the corner at `corner` off with a straight line, the same distance along both lines.
+    pub fn chamfer_corner(&mut self, corner: Id) {
+        let lines: Vec<(Id, Id)> = self
+            .geo
+            .curves
+            .iter()
+            .filter_map(|c| match c.kind {
+                CurveKind::Line { a, b } if a == corner => Some((c.id, b)),
+                CurveKind::Line { a, b } if b == corner => Some((c.id, a)),
+                _ => None,
+            })
+            .collect();
+        let meeting = self.geo.curves.iter().filter(|c| curve_points(&c.kind).contains(&corner)).count();
+        if lines.len() != 2 || meeting != 2 {
+            self.message = Some("A chamfer needs a corner where exactly two lines meet.".into());
+            return;
+        }
+        let d = self.chamfer_distance;
+        let (Some(p), Some(a), Some(b)) = (self.geo.point(corner), self.geo.point(lines[0].1), self.geo.point(lines[1].1)) else { return };
+        if d > length(sub(a, p)) - 1e-6 || d > length(sub(b, p)) - 1e-6 {
+            self.message = Some(format!("A distance of {} is too large for this corner.", format_value(d)));
+            return;
+        }
+        let before = self.geo.clone();
+        let g = &mut self.geo;
+        let ends = [new_point(g, add(p, mul(unit(sub(a, p)), d))), new_point(g, add(p, mul(unit(sub(b, p)), d)))];
+        for ((line, _), stop) in lines.iter().zip(ends) {
+            if let Some(CurveKind::Line { a, b }) = g.curves.iter_mut().find(|c| c.id == *line).map(|c| &mut c.kind) {
+                if *a == corner {
+                    *a = stop;
+                } else {
+                    *b = stop;
+                }
+            }
+        }
+        new_curve(g, CurveKind::Line { a: ends[0], b: ends[1] }, false);
+        // The sharp corner stays as a point where the two lines would meet, and
+        // the chamfer is measured from it, so it can be changed like any dimension.
+        for ((line, _), end) in lines.iter().zip(ends) {
+            new_constraint(g, K::PointOnLine { point: corner, line: *line });
+            new_constraint(g, K::Distance { a: corner, b: end, value: d });
+        }
+        self.commit(before, "That chamfer conflicts with the relations already in the sketch.");
+    }
+
     /// The line to mirror across and the curves to mirror: a selected centerline
     /// is the mirror line; without one, the line selected last is.
     fn mirror_parts(&self) -> Option<(Id, Vec<Id>)> {
@@ -1954,7 +2225,7 @@ impl SketchSession {
             self.message = Some("Select the curves to copy first.".into());
             return;
         }
-        let center = self.selection.iter().find_map(|p| if let Pick::Point(id) = p { self.geo.point(*id).map(|at| Anchor { id: Some(*id), at }) } else { None }).unwrap_or(Anchor { id: Some(ORIGIN), at: [0.0, 0.0] });
+        let center = self.selection.iter().find_map(|p| if let Pick::Point(id) = p { self.geo.point(*id).map(|at| Anchor { id: Some(*id), at, on: Attach::None }) } else { None }).unwrap_or(Anchor { id: Some(ORIGIN), at: [0.0, 0.0], on: Attach::None });
         // A first guess at the spacing: one and a half times the width of what is copied.
         let xs: Vec<f64> = source.iter().filter_map(|id| self.geo.curve(*id)).flat_map(|c| curve_outline(&self.geo, &c.kind)).map(|p| p[0]).collect();
         let width = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max) - xs.iter().copied().fold(f64::INFINITY, f64::min);
@@ -2024,6 +2295,9 @@ impl SketchSession {
         } else if self.tool == Tool::Fillet {
             ui.label(RichText::new("Fillet").strong());
             number(ui, "Radius", &mut self.fillet_radius, " mm", 0.001..=1.0e6);
+        } else if self.tool == Tool::Chamfer {
+            ui.label(RichText::new("Chamfer").strong());
+            number(ui, "Distance", &mut self.chamfer_distance, " mm", 0.001..=1.0e6);
         } else {
             return false;
         }
@@ -2196,7 +2470,7 @@ impl SketchSession {
     }
     /// A filleted rectangle with a mirrored hole, for screenshots of a sketch on a face.
     pub fn demo_face_sketch(&mut self) {
-        let at = |x: f64, y: f64| Anchor { id: None, at: [x, y] };
+        let at = |x: f64, y: f64| Anchor { id: None, at: [x, y], on: Attach::None };
         self.set_tool(Tool::Rectangle);
         self.click_at(at(8.0, 8.0), None);
         self.click_at(at(52.0, 32.0), None);
@@ -2219,8 +2493,8 @@ impl SketchSession {
 
     /// A sketch that uses every kind of shape, for screenshots.
     pub fn demo_shapes(&mut self) {
-        let at = |x: f64, y: f64| Anchor { id: None, at: [x, y] };
-        let origin = Anchor { id: Some(ORIGIN), at: [0.0, 0.0] };
+        let at = |x: f64, y: f64| Anchor { id: None, at: [x, y], on: Attach::None };
+        let origin = Anchor { id: Some(ORIGIN), at: [0.0, 0.0], on: Attach::None };
         fn draw(s: &mut SketchSession, tool: Tool, clicks: &[Anchor]) {
             s.set_tool(tool);
             for c in clicks {
@@ -2233,7 +2507,7 @@ impl SketchSession {
         draw(self, Tool::Circle, &[at(-30.0, -16.0), at(-20.0, -16.0)]);
         draw(self, Tool::Arc3, &[at(10.0, -28.0), at(44.0, -28.0), at(27.0, -12.0)]);
         let ends = [self.geo.points.iter().rev().nth(1).map(|p| p.id), self.geo.points.last().map(|p| p.id)];
-        draw(self, Tool::Line, &[Anchor { id: ends[0], at: [10.0, -28.0] }, Anchor { id: ends[1], at: [44.0, -28.0] }]);
+        draw(self, Tool::Line, &[Anchor { id: ends[0], at: [10.0, -28.0], on: Attach::None }, Anchor { id: ends[1], at: [44.0, -28.0], on: Attach::None }]);
         self.set_tool(Tool::Dimension);
         let width = self.geo.curves.first().map(|c| c.id);
         let circle = self.geo.curves.iter().find(|c| matches!(c.kind, CurveKind::Circle { .. }) && !c.construction).map(|c| c.id);
@@ -2276,9 +2550,9 @@ mod tests {
         s.to_screen(p, camera, rect).unwrap()
     }
     fn at(x: f64, y: f64) -> Anchor {
-        Anchor { id: None, at: [x, y] }
+        Anchor { id: None, at: [x, y], on: Attach::None }
     }
-    const ORIGIN_CLICK: Anchor = Anchor { id: Some(ORIGIN), at: [0.0, 0.0] };
+    const ORIGIN_CLICK: Anchor = Anchor { id: Some(ORIGIN), at: [0.0, 0.0], on: Attach::None };
     fn draw(s: &mut SketchSession, tool: Tool, clicks: &[Anchor]) {
         s.set_tool(tool);
         for c in clicks {
@@ -2386,7 +2660,7 @@ mod tests {
         assert!(length(s.geo.point(center).unwrap()) < 1e-9);
         // Counter-clockwise through the top means it starts on the right.
         assert!(s.geo.point(start).unwrap()[0] > 0.0);
-        let chord = [Anchor { id: Some(start), at: s.geo.point(start).unwrap() }, Anchor { id: Some(end), at: s.geo.point(end).unwrap() }];
+        let chord = [Anchor { id: Some(start), at: s.geo.point(start).unwrap(), on: Attach::None }, Anchor { id: Some(end), at: s.geo.point(end).unwrap(), on: Attach::None }];
         draw(&mut s, Tool::Line, &chord);
         assert_eq!(profile_count(&s), 1);
 
@@ -2403,7 +2677,7 @@ mod tests {
         s.click_at(at(5.0, 5.0), None);
         assert!(s.message.take().is_some() && s.clicks.is_empty(), "it has to start on a line end");
         let end = s.geo.points[0].id;
-        draw(&mut s, Tool::TangentArc, &[Anchor { id: Some(end), at: [20.0, 0.0] }, at(30.0, 10.0)]);
+        draw(&mut s, Tool::TangentArc, &[Anchor { id: Some(end), at: [20.0, 0.0], on: Attach::None }, at(30.0, 10.0)]);
         let CurveKind::Arc { center, .. } = s.geo.curves[1].kind else { panic!() };
         let c = s.geo.point(center).unwrap();
         assert!((c[0] - 20.0).abs() < 1e-6 && (c[1] - 10.0).abs() < 1e-6, "{c:?}");
@@ -2646,6 +2920,103 @@ mod tests {
         assert!(s.message.is_none(), "{:?}", s.message);
         assert_eq!(sketch::profiles(&s.finished_geometry()).unwrap().len(), 1, "a plate with two mirrored holes");
         assert!(s.geo.constraints.iter().any(|c| matches!(c.kind, K::Symmetric { .. })));
+    }
+
+    #[test]
+    fn chamfer_cuts_a_corner_and_can_be_resized() {
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Rectangle, &[ORIGIN_CLICK, at(50.0, 30.0)]);
+        let corner = s.geo.points.iter().find(|p| p.at == [50.0, 30.0]).unwrap().id;
+        s.chamfer_distance = 5.0;
+        s.chamfer_corner(corner);
+        assert!(s.message.is_none(), "{:?}", s.message);
+        assert_eq!(s.geo.curves.len(), 5);
+        assert_eq!((s.report.dof, s.report.redundant), (2, 0), "still just width and height");
+        assert_eq!(profile_count(&s), 1);
+        let (a, b) = s.line_ends(s.geo.curves[4].id).unwrap();
+        let mut ends = [a, b];
+        ends.sort_by(|p, q| p[0].total_cmp(&q[0]));
+        assert!(length(sub(ends[0], [45.0, 30.0])) < 1e-6 && length(sub(ends[1], [50.0, 25.0])) < 1e-6, "{ends:?}");
+        // Its two distances are ordinary dimensions: change one and that side moves.
+        let dimension = s.geo.constraints.iter().find(|c| c.kind.value().is_some()).unwrap().id;
+        s.panel_set_value(dimension, 12.0);
+        s.flush_panel_edit();
+        let lengths: Vec<f64> = s.geo.constraints.iter().filter_map(|c| c.kind.value()).collect();
+        assert_eq!(lengths, vec![12.0, 5.0]);
+        assert_eq!(profile_count(&s), 1);
+        s.chamfer_distance = 400.0;
+        s.chamfer_corner(s.geo.points[0].id);
+        assert!(s.message.take().unwrap().contains("too large"));
+    }
+
+    #[test]
+    fn clicks_catch_midpoints_curves_and_points() {
+        let (mut s, camera, rect) = session();
+        draw(&mut s, Tool::Line, &[ORIGIN_CLICK, at(40.0, 0.0)]);
+        draw(&mut s, Tool::Circle, &[at(60.0, 20.0), at(70.0, 20.0)]);
+        let (base, circle) = (s.geo.curves[0].id, s.geo.curves[1].id);
+        s.set_tool(Tool::Line);
+        let catch = |s: &SketchSession, p: V2| s.snap(screen(s, &camera, rect, p), &camera, rect).unwrap().here;
+        // Near the middle of the line: exactly the middle. Elsewhere on it: on the line. Near its end: the end point.
+        let mid = catch(&s, [20.3, 0.4]);
+        assert_eq!((mid.at, mid.on, mid.id), ([20.0, 0.0], Attach::Midpoint(base), None));
+        let on = catch(&s, [31.0, 0.5]);
+        assert!(on.on == Attach::Line(base) && on.at[1].abs() < 1e-9 && (on.at[0] - 31.0).abs() < 1e-3, "{on:?}");
+        assert_eq!(catch(&s, [39.7, -0.4]).id, Some(s.geo.points[0].id));
+        let rim = catch(&s, [60.0, 30.4]);
+        assert!(rim.on == Attach::Circle(circle) && (rim.at[1] - 30.0).abs() < 1e-3, "{rim:?}");
+        assert_eq!(catch(&s, [10.0, 25.0]).on, Attach::None);
+        // Free space level with a point lines up with it, and says which point.
+        let lined = s.snap(screen(&s, &camera, rect, [25.0, 20.4]), &camera, rect).unwrap();
+        assert_eq!((lined.here.at[1], lined.aligned[1]), (20.0, Some([60.0, 20.0])));
+
+        // A line from the midpoint to the circle keeps both ends attached.
+        for p in [[20.3, 0.4], [60.0, 30.4]] {
+            let pos = screen(&s, &camera, rect, p);
+            s.place(pos, &camera, rect);
+        }
+        s.escape();
+        assert!(s.geo.constraints.iter().any(|c| matches!(c.kind, K::Midpoint { line, .. } if line == base)));
+        assert!(s.geo.constraints.iter().any(|c| matches!(c.kind, K::PointOnCircle { circle: c2, .. } if c2 == circle)));
+        // Stretch the base line: the new line's start stays in its middle.
+        let end = s.geo.points[0].id;
+        s.report = sketch::solve(&mut s.geo, Some((end, [80.0, 0.0])));
+        let (a, _) = s.line_ends(s.geo.curves[2].id).unwrap();
+        let tip = s.geo.point(end).unwrap();
+        assert!((a[0] - tip[0] / 2.0).abs() < 1e-6 && (a[1] - tip[1] / 2.0).abs() < 1e-6, "{a:?} {tip:?}");
+    }
+
+    #[test]
+    fn a_point_dropped_on_another_merges_with_it() {
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Line, &[ORIGIN_CLICK, at(40.0, 0.0)]);
+        s.escape();
+        draw(&mut s, Tool::Line, &[at(41.0, 3.0), at(40.0, 30.0)]);
+        s.escape();
+        draw(&mut s, Tool::Line, &[at(1.0, 31.0), at(-2.0, 2.0)]);
+        s.escape();
+        assert_eq!(s.geo.points.len(), 5);
+        assert!(sketch::profiles(&s.finished_geometry()).is_err(), "three loose lines are not an outline");
+        let ids: Vec<Id> = s.geo.points.iter().map(|p| p.id).collect();
+        // Close the outline by dropping ends onto ends.
+        s.attach_point(ids[1], Anchor { id: Some(ids[0]), at: [40.0, 0.0], on: Attach::None });
+        s.attach_point(ids[3], Anchor { id: Some(ids[2]), at: [40.0, 30.0], on: Attach::None });
+        s.attach_point(ids[4], Anchor { id: Some(ORIGIN), at: [0.0, 0.0], on: Attach::None });
+        assert_eq!(s.geo.points.len(), 2);
+        assert_eq!(s.geo.curves.len(), 3);
+        assert_eq!(profile_count(&s), 1);
+        s.undo();
+        assert_eq!(s.geo.points.len(), 3, "each merge is one undo step");
+        // Dropping a point on a line ties it there.
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Line, &[ORIGIN_CLICK, at(40.0, 0.0)]);
+        s.escape();
+        draw(&mut s, Tool::Line, &[at(10.0, 20.0), at(20.0, 1.0)]);
+        s.escape();
+        let (base, tip) = (s.geo.curves[0].id, s.geo.points[2].id);
+        s.attach_point(tip, Anchor { id: None, at: [20.0, 0.0], on: Attach::Midpoint(base) });
+        let ((a, b), tip) = (s.line_ends(base).unwrap(), s.geo.point(tip).unwrap());
+        assert!(length(sub(tip, mul(add(a, b), 0.5))) < 1e-6, "{tip:?} is the middle of {a:?} to {b:?}");
     }
 
     #[test]

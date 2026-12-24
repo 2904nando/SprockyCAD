@@ -132,10 +132,23 @@ Extruding a sketch with no closed outline fails with `no_profile`.
 ```
 
 - `op`: `add` (default; creates the body or joins it), `cut`, `intersect`.
+- `extent` may also be `{"type":"up_to","point":[x,y,z],"normal":[x,y,z]}`: stop at
+  that plane (a flat face, say). The direction is found automatically.
 - `extent`: `{"type":"blind","distance":d}`, `{"type":"symmetric","distance":d}`,
   `{"type":"through_all"}`, `{"type":"through_all_both"}`. The through-all
   extents are for `cut` and `intersect`.
 - Direction is along the plane normal. Set `reverse` to go the other way.
+
+### `fillet` and `chamfer`
+
+```json
+{"id":"round","type":"fillet","radius":5,"edges":[[0,0,6],[60,0,6]]}
+{"id":"bevel","type":"chamfer","distance":1,"edges":[[20,10,12]]}
+```
+
+Each entry of `edges` is any point lying on the edge meant (its middle, for
+a straight edge). A point on no edge fails with `edge_not_found`; a size the
+geometry cannot take fails with `fillet_failed` or `chamfer_failed`.
 
 ## Current limits
 

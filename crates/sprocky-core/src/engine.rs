@@ -190,6 +190,13 @@ impl<K: Kernel> Engine<K> {
         self.body().map(|b| self.kernel.tessellate(b, tolerance))
     }
 
+    /// The body as it was just before feature `id` was applied: what that feature works on.
+    pub fn render_mesh_before(&self, id: &str, tolerance: f64) -> Option<Result<RenderMesh, String>> {
+        let index = self.features.iter().position(|f| f.id == id)?;
+        let body = index.checked_sub(1).and_then(|i| self.cache.get(i)).and_then(|c| c.body.as_deref())?;
+        Some(self.kernel.tessellate(body, tolerance))
+    }
+
     /// A marker for "the model as it is now", to group or discard later changes.
     pub fn checkpoint(&self) -> usize {
         self.undo.len()
@@ -271,8 +278,21 @@ impl<K: Kernel> Engine<K> {
     }
 
     fn evaluate(&self, feature: &Feature, earlier: &[Feature], body: Option<Rc<K::Solid>>) -> Result<Option<Rc<K::Solid>>, SprockyError> {
-        let FeatureKind::Extrude { sketch, extent, op, reverse } = &feature.kind else {
-            return Ok(body); // sketches add no material
+        let (sketch, extent, op, reverse) = match &feature.kind {
+            FeatureKind::Sketch { .. } => return Ok(body), // sketches add no material
+            FeatureKind::Extrude { sketch, extent, op, reverse } => (sketch, extent, op, reverse),
+            FeatureKind::Fillet { edges, radius: size } | FeatureKind::Chamfer { edges, distance: size } => {
+                let round = matches!(feature.kind, FeatureKind::Fillet { .. });
+                let current = body.as_deref().ok_or_else(no_body)?;
+                let result = self.kernel.blend(current, edges, *size, round).map_err(|m| {
+                    if m.starts_with("no edge") {
+                        SprockyError::new("edge_not_found", m).hint("the edge this refers to has moved or gone: pick the edges again")
+                    } else {
+                        SprockyError::new(if round { "fillet_failed" } else { "chamfer_failed" }, format!("the kernel could not build it ({m})")).hint("try a smaller size, or fewer edges at once")
+                    }
+                })?;
+                return Ok(Some(Rc::new(result)));
+            }
         };
         let source = earlier.iter().find(|f| &f.id == sketch).expect("validated reference");
         if source.suppressed {
@@ -288,12 +308,35 @@ impl<K: Kernel> Engine<K> {
             None => profiles,
         };
         let frame = plane.frame()?;
-        let direction = if *reverse { scale(frame.normal, -1.0) } else { frame.normal };
+        let mut direction = if *reverse { scale(frame.normal, -1.0) } else { frame.normal };
+        // For "up to": the plane to stop at, and the side of it to keep.
+        let mut stop: Option<(Vec3, Vec3)> = None;
 
         // Where the tool starts (along `direction`, from the plane) and how long it is.
         let (start, length) = match extent {
             Extent::Blind { distance } => (0.0, *distance),
             Extent::Symmetric { distance } => (-distance / 2.0, *distance),
+            Extent::UpTo { point, normal } => {
+                let n = scale(*normal, 1.0 / dot(*normal, *normal).sqrt());
+                let to_plane = dot([point[0] - frame.origin[0], point[1] - frame.origin[1], point[2] - frame.origin[2]], n);
+                let slope = dot(frame.normal, n);
+                if slope.abs() < 1e-6 {
+                    return Err(SprockyError::new("no_effect", "that face is square to the sketch plane, so the extrusion never reaches it").hint("pick a face the sketch looks at"));
+                }
+                // Head toward the plane, whichever side of the sketch it is on.
+                let reach = to_plane / slope;
+                if reach.abs() < 1e-9 {
+                    return Err(SprockyError::new("no_effect", "that face lies in the sketch plane, so there is nothing to extrude").hint("pick a face away from the sketch"));
+                }
+                direction = if reach < 0.0 { scale(frame.normal, -1.0) } else { frame.normal };
+                stop = Some((*point, if dot(direction, n) > 0.0 { scale(n, -1.0) } else { n }));
+                // Overshoot, then cut back to the plane: that also handles a tilted face.
+                let spread = body.as_deref().map_or(0.0, |b| {
+                    let p = self.kernel.props(b);
+                    (0..3).map(|k| (p.bbox_max[k] - p.bbox_min[k]).powi(2)).sum::<f64>().sqrt()
+                });
+                (0.0, reach.abs() * 2.0 + spread + 10.0)
+            }
             Extent::ThroughAll | Extent::ThroughAllBoth => {
                 let current = body.as_deref().ok_or_else(no_body)?;
                 let p = self.kernel.props(current);
@@ -321,7 +364,11 @@ impl<K: Kernel> Engine<K> {
         let mut pieces = Vec::with_capacity(profiles.len());
         for profile in profiles {
             let piece = self.kernel.extrude(&frame, profile, scale(direction, length)).map_err(|m| SprockyError::new("extrude_failed", m).hint("check that every loop is closed and does not cross itself"))?;
-            pieces.push(if start != 0.0 { self.kernel.translate(piece, scale(direction, start)) } else { piece });
+            let piece = if start != 0.0 { self.kernel.translate(piece, scale(direction, start)) } else { piece };
+            pieces.push(match stop {
+                Some((point, keep)) => self.kernel.trim(&piece, point, keep).map_err(|m| SprockyError::new("extrude_failed", format!("could not stop at the face ({m})")))?,
+                None => piece,
+            });
         }
         if *op == Op::Intersect && pieces.len() > 1 {
             return Err(SprockyError::new("unsupported", "intersect takes a sketch with exactly one profile"));
