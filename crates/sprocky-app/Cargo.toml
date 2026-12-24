@@ -1,0 +1,19 @@
+[package]
+name = "sprocky-app"
+description = "The SprockyCAD desktop application."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sprocky-core = { path = "../sprocky-core" }
+sprocky-occt = { path = "../sprocky-occt" }
+serde.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "x11", "wayland", "default_fonts"] }
+egui-phosphor = "0.15"
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
+rfd = "0.18"
+wgpu = "30"
+png = "0.18"

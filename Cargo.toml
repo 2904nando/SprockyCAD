@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sprocky-core", "crates/sprocky-occt", "crates/sprocky-cli"]
+members = ["crates/sprocky-core", "crates/sprocky-occt", "crates/sprocky-cli", "crates/sprocky-app"]
 
 [workspace.package]
 version = "0.1.0"

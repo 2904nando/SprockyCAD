@@ -46,6 +46,16 @@ newer build at most once a day and says so on stderr; set
 ## Try it
 
 ```
+sprocky
+```
+
+opens the app. Press `S` to start a sketch, draw a closed outline, finish it,
+then press `E` to extrude. The reasoning behind the interface is in
+[docs/DESIGN.md](docs/DESIGN.md).
+
+Without a window:
+
+```
 cd examples
 sprocky run bracket.json
 ```
@@ -67,14 +77,15 @@ CASCADE 8.0.2 (about 21 MB).
 
 | Crate | What it holds |
 |---|---|
-| `sprocky-core` | Document model, commands, validation, rebuild engine. No kernel or UI dependency. |
+| `sprocky-core` | Document model, commands, sketch solver, rebuild engine. No kernel or UI dependency. |
 | `sprocky-occt` | The Open CASCADE backend, behind the `Kernel` trait. |
-| `sprocky-cli` | The `sprocky` binary: `run`, `serve`, and self-update. |
+| `sprocky-app` | The window: viewport, sketch tools, feature tree. |
+| `sprocky-cli` | The `sprocky` binary: the app, `run`, `serve`, and self-update. |
 
 ## Design rules
 
 1. **One command layer.** Every change is a serializable `Command` applied by
-   `Engine::apply`. The GUI will send the same commands the agents do.
+   `Engine::apply`. The app sends the same commands the agents do.
 2. **Atomic commands.** A command that fails leaves the model untouched and
    returns a structured error with a hint.
 3. **Measured feedback.** Every response carries volume, area, centre of mass,
@@ -85,10 +96,11 @@ CASCADE 8.0.2 (about 21 MB).
 
 ## Roadmap
 
-1. ~~Core, kernel, agent path, STL~~ (this milestone)
-2. Window and viewport (wgpu + egui), selection
-3. Sketch solver: constraints, dimensions, drag
-4. More features: revolve, fillet, chamfer, up-to-surface, draft, thin
-5. Stable face and edge references across edits
-6. Assemblies and mates
-7. MCP server on top of the command layer
+1. ~~Core, kernel, agent path, STL~~
+2. ~~Window and viewport~~
+3. ~~Sketch solver: relations, dimensions, drag~~
+4. Sketch arcs and splines, sketching on faces, 3D selection
+5. More features: revolve, fillet, chamfer, up-to-surface, draft, thin
+6. Stable face and edge references across edits
+7. Assemblies and mates
+8. MCP server on top of the command layer

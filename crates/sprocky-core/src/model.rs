@@ -3,6 +3,7 @@
 
 use crate::error::SprockyError;
 use crate::kernel::Frame;
+use crate::sketch::SketchGeometry;
 use serde::{Deserialize, Serialize};
 
 pub type Vec2 = [f64; 2];
@@ -37,8 +38,16 @@ pub struct Feature {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FeatureKind {
-    /// Closed profiles on a plane. Produces no solid by itself.
-    Sketch { plane: Plane, profiles: Vec<Profile> },
+    /// A sketch on a plane. Produces no solid by itself. Give either explicit
+    /// `profiles`, or `geometry` (points, curves and constraints) which is solved
+    /// and whose closed outlines become the profiles.
+    Sketch {
+        plane: Plane,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        profiles: Vec<Profile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        geometry: Option<SketchGeometry>,
+    },
     /// Pushes a sketch along its plane normal. `op: "cut"` is an extruded cut.
     Extrude {
         sketch: String,
@@ -229,10 +238,12 @@ pub fn validate(features: &mut [Feature]) -> Result<(), SprockyError> {
             return Err(SprockyError::new("duplicate_id", format!("feature id '{id}' is used twice")).feature(&id));
         }
         match &features[i].kind {
-            FeatureKind::Sketch { plane, profiles } => {
+            FeatureKind::Sketch { plane, profiles, geometry } => {
                 plane.frame().map_err(|e| e.feature(&id))?;
-                if profiles.is_empty() {
-                    return Err(SprockyError::new("invalid_profile", "sketch has no profiles").feature(&id));
+                if let Some(geometry) = geometry {
+                    geometry.validate().map_err(|m| SprockyError::new("invalid_sketch", m).feature(&id))?;
+                } else if profiles.is_empty() {
+                    return Err(SprockyError::new("invalid_profile", "sketch has neither profiles nor geometry").feature(&id));
                 }
                 for p in profiles {
                     p.outer.validate().map_err(|e| e.feature(&id))?;

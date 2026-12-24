@@ -1,0 +1,1391 @@
+//! The application window: layout, commands, and how the pieces talk to the model.
+//!
+//! Layout (see docs/DESIGN.md):
+//!   top bar      tools for the current mode, undo/redo, command search
+//!   left panel   the feature tree (the model's history)
+//!   centre       the 3D view, with the mode banner and view controls floating on it
+//!   right panel  the inspector, only while something is being edited
+//!   status bar   what the current tool expects next, and facts about the body
+
+use crate::sketch_ui::{curve_outline, Relation, SketchSession, Tool};
+use crate::theme;
+use crate::viewport::{iso_rotation, Camera, SceneRenderer};
+use eframe::egui::{self, Align, Align2, Color32, FontId, Key, KeyboardShortcut, Layout, Modifiers, Pos2, Rect, RichText, Sense, Stroke};
+use egui_phosphor::regular as icon;
+use glam::{Mat3, Quat, Vec3};
+use sprocky_core::{Command, Engine, ExportFormat, Extent, Feature, FeatureKind, Loop, Op, Plane, Segment, SketchGeometry, SprockyError};
+use sprocky_occt::OcctKernel;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Action {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    ExportStl,
+    ExportStep,
+    Undo,
+    Redo,
+    Palette,
+    SketchFront,
+    SketchTop,
+    SketchRight,
+    Extrude,
+    Cut,
+    EditSelected,
+    DeleteSelected,
+    ToggleSuppress,
+    Fit,
+    ViewFront,
+    ViewTop,
+    ViewRight,
+    ViewIso,
+    ToggleProjection,
+    Tool(Tool),
+    Relate(Relation),
+    Construction,
+    DeleteInSketch,
+    FinishSketch,
+    CancelSketch,
+}
+
+const ALL_ACTIONS: &[Action] = &[
+    Action::SketchFront,
+    Action::SketchTop,
+    Action::SketchRight,
+    Action::Extrude,
+    Action::Cut,
+    Action::Tool(Tool::Select),
+    Action::Tool(Tool::Line),
+    Action::Tool(Tool::Rectangle),
+    Action::Tool(Tool::Circle),
+    Action::Tool(Tool::Dimension),
+    Action::Relate(Relation::Horizontal),
+    Action::Relate(Relation::Vertical),
+    Action::Relate(Relation::Coincident),
+    Action::Relate(Relation::Parallel),
+    Action::Relate(Relation::Perpendicular),
+    Action::Relate(Relation::Equal),
+    Action::Relate(Relation::Tangent),
+    Action::Relate(Relation::Midpoint),
+    Action::Relate(Relation::Fix),
+    Action::Construction,
+    Action::FinishSketch,
+    Action::CancelSketch,
+    Action::EditSelected,
+    Action::ToggleSuppress,
+    Action::DeleteSelected,
+    Action::Undo,
+    Action::Redo,
+    Action::Fit,
+    Action::ViewFront,
+    Action::ViewTop,
+    Action::ViewRight,
+    Action::ViewIso,
+    Action::ToggleProjection,
+    Action::New,
+    Action::Open,
+    Action::Save,
+    Action::SaveAs,
+    Action::ExportStl,
+    Action::ExportStep,
+];
+
+const RELATIONS: &[Relation] = &[Relation::Horizontal, Relation::Vertical, Relation::Coincident, Relation::Parallel, Relation::Perpendicular, Relation::Equal, Relation::Tangent, Relation::Midpoint, Relation::Fix];
+
+impl Action {
+    /// Icon and name. Every button, menu and the command search read these, so a command looks the same everywhere.
+    fn info(self) -> (&'static str, &'static str) {
+        match self {
+            Action::New => (icon::FILE_PLUS, "New part"),
+            Action::Open => (icon::FOLDER_OPEN, "Open…"),
+            Action::Save => (icon::FLOPPY_DISK, "Save"),
+            Action::SaveAs => (icon::FLOPPY_DISK, "Save as…"),
+            Action::ExportStl => (icon::EXPORT, "Export STL…"),
+            Action::ExportStep => (icon::EXPORT, "Export STEP…"),
+            Action::Undo => (icon::ARROW_COUNTER_CLOCKWISE, "Undo"),
+            Action::Redo => (icon::ARROW_CLOCKWISE, "Redo"),
+            Action::Palette => (icon::MAGNIFYING_GLASS, "Search commands"),
+            Action::SketchFront => (icon::PENCIL_SIMPLE, "Sketch on Front plane"),
+            Action::SketchTop => (icon::PENCIL_SIMPLE, "Sketch on Top plane"),
+            Action::SketchRight => (icon::PENCIL_SIMPLE, "Sketch on Right plane"),
+            Action::Extrude => (icon::ARROW_FAT_LINE_UP, "Extrude"),
+            Action::Cut => (icon::SUBTRACT, "Cut"),
+            Action::EditSelected => (icon::PENCIL_RULER, "Edit feature"),
+            Action::DeleteSelected => (icon::TRASH, "Delete feature"),
+            Action::ToggleSuppress => (icon::EYE_SLASH, "Suppress / unsuppress"),
+            Action::Fit => (icon::CORNERS_OUT, "Zoom to fit"),
+            Action::ViewFront => (icon::SQUARE, "Front view"),
+            Action::ViewTop => (icon::SQUARE, "Top view"),
+            Action::ViewRight => (icon::SQUARE, "Right view"),
+            Action::ViewIso => (icon::CUBE, "Isometric view"),
+            Action::ToggleProjection => (icon::PERSPECTIVE, "Perspective / parallel"),
+            Action::Tool(Tool::Select) => (icon::CURSOR, "Select"),
+            Action::Tool(Tool::Line) => (icon::LINE_SEGMENT, "Line"),
+            Action::Tool(Tool::Rectangle) => (icon::RECTANGLE, "Rectangle"),
+            Action::Tool(Tool::Circle) => (icon::CIRCLE, "Circle"),
+            Action::Tool(Tool::Dimension) => (icon::RULER, "Dimension"),
+            Action::Relate(Relation::Horizontal) => (icon::MINUS, "Horizontal"),
+            Action::Relate(Relation::Vertical) => (icon::MINUS, "Vertical"),
+            Action::Relate(Relation::Coincident) => (icon::CROSSHAIR, "Coincident"),
+            Action::Relate(Relation::Parallel) => (icon::EQUALS, "Parallel"),
+            Action::Relate(Relation::Perpendicular) => (icon::ANGLE, "Perpendicular"),
+            Action::Relate(Relation::Equal) => (icon::EQUALS, "Equal"),
+            Action::Relate(Relation::Tangent) => (icon::CIRCLE_DASHED, "Tangent"),
+            Action::Relate(Relation::Midpoint) => (icon::LINE_SEGMENTS, "Midpoint"),
+            Action::Relate(Relation::Fix) => (icon::PUSH_PIN, "Fix"),
+            Action::Construction => (icon::CIRCLE_DASHED, "Construction geometry"),
+            Action::DeleteInSketch => (icon::TRASH, "Delete selection"),
+            Action::FinishSketch => (icon::CHECK, "Finish sketch"),
+            Action::CancelSketch => (icon::X, "Cancel sketch"),
+        }
+    }
+
+    fn shortcut(self) -> Option<KeyboardShortcut> {
+        let cmd = Modifiers::COMMAND;
+        let key = |k| Some(KeyboardShortcut::new(Modifiers::NONE, k));
+        match self {
+            Action::New => Some(KeyboardShortcut::new(cmd, Key::N)),
+            Action::Open => Some(KeyboardShortcut::new(cmd, Key::O)),
+            Action::Save => Some(KeyboardShortcut::new(cmd, Key::S)),
+            Action::SaveAs => Some(KeyboardShortcut::new(cmd | Modifiers::SHIFT, Key::S)),
+            Action::ExportStl => Some(KeyboardShortcut::new(cmd, Key::E)),
+            Action::Undo => Some(KeyboardShortcut::new(cmd, Key::Z)),
+            Action::Redo => Some(KeyboardShortcut::new(cmd | Modifiers::SHIFT, Key::Z)),
+            Action::Palette => Some(KeyboardShortcut::new(cmd, Key::K)),
+            Action::FinishSketch => Some(KeyboardShortcut::new(cmd, Key::Enter)),
+            Action::SketchFront => key(Key::S),
+            Action::Extrude => key(Key::E),
+            Action::Cut => key(Key::X),
+            Action::Fit => key(Key::F),
+            Action::ViewFront => key(Key::Num1),
+            Action::ViewTop => key(Key::Num2),
+            Action::ViewRight => key(Key::Num3),
+            Action::ViewIso => key(Key::Num0),
+            Action::ToggleProjection => key(Key::P),
+            Action::DeleteSelected | Action::DeleteInSketch => key(Key::Delete),
+            Action::Tool(Tool::Line) => key(Key::L),
+            Action::Tool(Tool::Rectangle) => key(Key::R),
+            Action::Tool(Tool::Circle) => key(Key::C),
+            Action::Tool(Tool::Dimension) => key(Key::D),
+            Action::Relate(Relation::Horizontal) => key(Key::H),
+            Action::Relate(Relation::Vertical) => key(Key::V),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ToastKind {
+    Info,
+    Good,
+    Bad,
+}
+
+struct Toast {
+    kind: ToastKind,
+    text: String,
+    detail: Option<String>,
+    until: f64,
+}
+
+/// A feature open in the inspector. Changes preview live and are kept or dropped as one step.
+struct FeatureEdit {
+    draft: Feature,
+    checkpoint: usize,
+    error: Option<SprockyError>,
+}
+
+struct Palette {
+    query: String,
+    index: usize,
+    focus: bool,
+}
+
+pub struct App {
+    engine: Engine<OcctKernel>,
+    render: Option<eframe::egui_wgpu::RenderState>,
+    scene: Option<SceneRenderer>,
+    scene_dirty: bool,
+    last_size: [u32; 2],
+    camera: Camera,
+    path: Option<PathBuf>,
+    modified: bool,
+    selected: Option<String>,
+    editing: Option<FeatureEdit>,
+    sketch: Option<SketchSession>,
+    toasts: Vec<Toast>,
+    palette: Option<Palette>,
+    pending: Vec<Action>,
+    now: f64,
+    pub demo: Option<String>,
+    pub shot: Option<PathBuf>,
+    frames: u64,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let render = cc.wgpu_render_state.clone();
+        let scene = render.as_ref().map(|r| SceneRenderer::new(&r.device));
+        Self {
+            engine: Engine::new(OcctKernel),
+            render,
+            scene,
+            scene_dirty: true,
+            last_size: [0, 0],
+            camera: Camera::default(),
+            path: None,
+            modified: false,
+            selected: None,
+            editing: None,
+            sketch: None,
+            toasts: vec![],
+            palette: None,
+            pending: vec![],
+            now: 0.0,
+            demo: std::env::var("SPROCKY_DEMO").ok(),
+            shot: std::env::var_os("SPROCKY_SHOT").map(PathBuf::from),
+            frames: 0,
+        }
+    }
+
+    // --- model access ---------------------------------------------------------
+
+    fn toast(&mut self, kind: ToastKind, text: impl Into<String>, detail: Option<String>) {
+        self.toasts.push(Toast { kind, text: text.into(), detail, until: self.now + 6.0 });
+    }
+
+    /// Run a model command. On failure nothing changed, and the reason is shown.
+    fn exec(&mut self, command: Command) -> bool {
+        let response = self.engine.apply(command);
+        match response.error {
+            None => {
+                self.modified = true;
+                self.refresh_mesh();
+                true
+            }
+            Some(e) => {
+                self.toast(ToastKind::Bad, e.message, e.hint);
+                false
+            }
+        }
+    }
+
+    fn refresh_mesh(&mut self) {
+        let tolerance = self
+            .engine
+            .state()
+            .body
+            .map(|b| {
+                let d: f64 = (0..3).map(|k| (b.bbox_max[k] - b.bbox_min[k]).powi(2)).sum::<f64>().sqrt();
+                (d * 0.0015).clamp(0.01, 0.5)
+            })
+            .unwrap_or(0.05);
+        let mesh = self.engine.render_mesh(tolerance).and_then(Result::ok);
+        if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
+            scene.set_mesh(&render.device, mesh.as_ref());
+            self.camera.scene = scene.bounds.unwrap_or((Vec3::ZERO, 100.0));
+        }
+        self.scene_dirty = true;
+    }
+
+    fn sketch_ids(&self) -> Vec<String> {
+        self.engine.features().iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id.clone()).collect()
+    }
+
+    fn fresh_name(&self, base: &str) -> String {
+        (1..).map(|n| format!("{base}{n}")).find(|name| !self.engine.features().iter().any(|f| &f.id == name)).expect("a free name exists")
+    }
+
+    fn has_body(&self) -> bool {
+        self.engine.body().is_some()
+    }
+
+    fn title(&self) -> String {
+        let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
+        format!("{name}{}", if self.modified { " •" } else { "" })
+    }
+
+    // --- actions ----------------------------------------------------------------
+
+    fn enabled(&self, action: Action) -> bool {
+        let sketching = self.sketch.is_some();
+        let busy = sketching || self.editing.is_some();
+        match action {
+            Action::New | Action::Open => !busy,
+            Action::Save | Action::SaveAs => !busy && !self.engine.features().is_empty(),
+            Action::ExportStl | Action::ExportStep => !busy && self.has_body(),
+            Action::Undo => match &self.sketch {
+                Some(s) => s.can_undo(),
+                None => self.editing.is_none() && self.engine.can_undo(),
+            },
+            Action::Redo => match &self.sketch {
+                Some(s) => s.can_redo(),
+                None => self.editing.is_none() && self.engine.can_redo(),
+            },
+            Action::SketchFront | Action::SketchTop | Action::SketchRight => !busy,
+            Action::Extrude => !busy && !self.sketch_ids().is_empty(),
+            Action::Cut => !busy && !self.sketch_ids().is_empty() && self.has_body(),
+            Action::EditSelected | Action::DeleteSelected | Action::ToggleSuppress => !busy && self.selected.is_some(),
+            Action::Tool(_) | Action::FinishSketch | Action::CancelSketch => sketching,
+            Action::Relate(r) => self.sketch.as_ref().is_some_and(|s| s.can_relate(r)),
+            Action::Construction => self.sketch.as_ref().is_some_and(|s| s.has_curve_selected()),
+            Action::DeleteInSketch => self.sketch.as_ref().is_some_and(|s| !s.selection.is_empty()),
+            Action::Palette | Action::Fit | Action::ViewFront | Action::ViewTop | Action::ViewRight | Action::ViewIso | Action::ToggleProjection => true,
+        }
+    }
+
+    fn run(&mut self, action: Action) {
+        if !self.enabled(action) {
+            return;
+        }
+        match action {
+            Action::New => {
+                if self.exec(Command::Clear) {
+                    self.path = None;
+                    self.modified = false;
+                    self.selected = None;
+                    self.camera = Camera::default();
+                }
+            }
+            Action::Open => {
+                if let Some(path) = rfd::FileDialog::new().add_filter("SprockyCAD part", &["json"]).pick_file() {
+                    if self.exec(Command::Open { path: path.to_string_lossy().into_owned() }) {
+                        self.path = Some(path);
+                        self.modified = false;
+                        self.selected = None;
+                        self.fit(Some(iso_rotation()));
+                    }
+                }
+            }
+            Action::Save | Action::SaveAs => {
+                let path = match (&self.path, action) {
+                    (Some(p), Action::Save) => Some(p.clone()),
+                    _ => rfd::FileDialog::new().add_filter("SprockyCAD part", &["json"]).set_file_name("part.sprocky.json").save_file(),
+                };
+                if let Some(path) = path {
+                    let was_modified = self.modified;
+                    if self.exec(Command::Save { path: path.to_string_lossy().into_owned() }) {
+                        self.path = Some(path);
+                        self.modified = false;
+                        self.toast(ToastKind::Good, "Saved", None);
+                    } else {
+                        self.modified = was_modified;
+                    }
+                }
+            }
+            Action::ExportStl | Action::ExportStep => {
+                let (format, ext) = if action == Action::ExportStl { (ExportFormat::Stl, "stl") } else { (ExportFormat::Step, "step") };
+                if let Some(path) = rfd::FileDialog::new().add_filter(ext, &[ext]).set_file_name(format!("part.{ext}")).save_file() {
+                    let was_modified = self.modified;
+                    if self.exec(Command::Export { format, path: path.to_string_lossy().into_owned(), tolerance: None }) {
+                        self.toast(ToastKind::Good, format!("Exported {}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), None);
+                    }
+                    self.modified = was_modified;
+                }
+            }
+            Action::Undo => match &mut self.sketch {
+                Some(s) => s.undo(),
+                None => {
+                    self.exec(Command::Undo);
+                }
+            },
+            Action::Redo => match &mut self.sketch {
+                Some(s) => s.redo(),
+                None => {
+                    self.exec(Command::Redo);
+                }
+            },
+            Action::Palette => self.palette = Some(Palette { query: String::new(), index: 0, focus: true }),
+            Action::SketchFront => self.start_sketch(None, Plane::Xy, SketchGeometry::default()),
+            Action::SketchTop => self.start_sketch(None, Plane::Xz, SketchGeometry::default()),
+            Action::SketchRight => self.start_sketch(None, Plane::Yz, SketchGeometry::default()),
+            Action::Extrude => self.add_extrude(Op::Add),
+            Action::Cut => self.add_extrude(Op::Cut),
+            Action::EditSelected => self.edit_selected(),
+            Action::DeleteSelected => {
+                if let Some(id) = self.selected.clone() {
+                    if self.exec(Command::Delete { id }) {
+                        self.selected = None;
+                    }
+                }
+            }
+            Action::ToggleSuppress => {
+                if let Some(id) = self.selected.clone() {
+                    let suppressed = self.engine.features().iter().find(|f| f.id == id).is_some_and(|f| f.suppressed);
+                    self.exec(Command::Suppress { id, suppressed: !suppressed });
+                }
+            }
+            Action::Fit => self.fit(None),
+            Action::ViewFront => self.camera.look(Quat::IDENTITY, self.now),
+            Action::ViewTop => self.camera.look(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2), self.now),
+            Action::ViewRight => self.camera.look(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), self.now),
+            Action::ViewIso => self.camera.look(iso_rotation(), self.now),
+            Action::ToggleProjection => {
+                self.camera.orthographic = !self.camera.orthographic;
+                self.scene_dirty = true;
+            }
+            Action::Tool(tool) => {
+                if let Some(s) = &mut self.sketch {
+                    s.set_tool(tool);
+                }
+            }
+            Action::Relate(relation) => {
+                if let Some(s) = &mut self.sketch {
+                    s.relate(relation);
+                }
+            }
+            Action::Construction => {
+                if let Some(s) = &mut self.sketch {
+                    s.toggle_construction();
+                }
+            }
+            Action::DeleteInSketch => {
+                if let Some(s) = &mut self.sketch {
+                    s.delete_selection();
+                }
+            }
+            Action::FinishSketch => self.finish_sketch(),
+            Action::CancelSketch => {
+                self.sketch = None;
+                self.fit(Some(iso_rotation()));
+            }
+        }
+    }
+
+    /// Frame the body (or a default area) in the view.
+    fn fit(&mut self, rotation: Option<Quat>) {
+        let (center, radius) = match (&self.sketch, self.scene.as_ref().and_then(|s| s.bounds)) {
+            (Some(s), _) => s.bounds(),
+            (None, Some(b)) => b,
+            (None, None) => (Vec3::ZERO, 60.0),
+        };
+        self.camera.frame(center, radius, rotation, self.now);
+    }
+
+    fn start_sketch(&mut self, feature_id: Option<String>, plane: Plane, geometry: SketchGeometry) {
+        match SketchSession::new(feature_id, plane, geometry) {
+            Ok(session) => {
+                let f = &session.frame;
+                let v = |a: [f64; 3]| Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32);
+                let rotation = Quat::from_mat3(&Mat3::from_cols(v(f.x), v(f.y), v(f.normal)));
+                let (center, radius) = session.bounds();
+                self.camera.orthographic = true;
+                self.camera.frame(center, radius, Some(rotation), self.now);
+                self.sketch = Some(session);
+                self.selected = None;
+            }
+            Err(message) => self.toast(ToastKind::Bad, "This sketch cannot be opened", Some(message)),
+        }
+    }
+
+    fn finish_sketch(&mut self) {
+        let Some(session) = &self.sketch else { return };
+        if session.is_empty() {
+            self.sketch = None;
+            self.toast(ToastKind::Info, "The sketch was empty, so nothing was added.", None);
+            return;
+        }
+        let id = session.feature_id.clone().unwrap_or_else(|| self.fresh_name("Sketch"));
+        let feature = Feature { id: id.clone(), suppressed: false, kind: FeatureKind::Sketch { plane: session.plane.clone(), profiles: vec![], geometry: Some(session.finished_geometry()) } };
+        let command = if session.feature_id.is_some() { Command::Update { feature } } else { Command::Add { feature } };
+        if self.exec(command) {
+            self.sketch = None;
+            self.selected = Some(id);
+            self.fit(Some(iso_rotation()));
+        }
+    }
+
+    fn add_extrude(&mut self, op: Op) {
+        // Use the selected sketch, else the newest one.
+        let sketches = self.sketch_ids();
+        let Some(sketch) = self.selected.clone().filter(|s| sketches.contains(s)).or_else(|| sketches.last().cloned()) else { return };
+        let id = self.fresh_name(if op == Op::Cut { "Cut" } else { "Extrude" });
+        let checkpoint = self.engine.checkpoint();
+        // Try the likeliest settings first; a cut usually goes through, one way or the other.
+        let attempts: Vec<(Extent, bool)> = match op {
+            Op::Cut => vec![(Extent::ThroughAll, false), (Extent::ThroughAll, true), (Extent::Blind { distance: 5.0 }, true), (Extent::Blind { distance: 5.0 }, false)],
+            _ => vec![(Extent::Blind { distance: 10.0 }, false)],
+        };
+        let mut last_error = None;
+        for (extent, reverse) in attempts {
+            let draft = Feature { id: id.clone(), suppressed: false, kind: FeatureKind::Extrude { sketch: sketch.clone(), extent, op, reverse } };
+            let response = self.engine.apply(Command::Add { feature: draft.clone() });
+            match response.error {
+                None => {
+                    self.modified = true;
+                    self.refresh_mesh();
+                    self.selected = Some(id);
+                    self.editing = Some(FeatureEdit { draft, checkpoint, error: None });
+                    return;
+                }
+                Some(e) => last_error = Some(e),
+            }
+        }
+        if let Some(e) = last_error {
+            self.toast(ToastKind::Bad, e.message, e.hint);
+        }
+    }
+
+    fn edit_selected(&mut self) {
+        let Some(feature) = self.selected.as_ref().and_then(|id| self.engine.features().iter().find(|f| &f.id == id)).cloned() else { return };
+        match &feature.kind {
+            FeatureKind::Extrude { .. } => self.editing = Some(FeatureEdit { draft: feature, checkpoint: self.engine.checkpoint(), error: None }),
+            FeatureKind::Sketch { plane, geometry: Some(geometry), .. } => self.start_sketch(Some(feature.id.clone()), plane.clone(), geometry.clone()),
+            FeatureKind::Sketch { .. } => self.toast(ToastKind::Info, "This sketch was written as fixed outlines.", Some("Only sketches drawn in the app, or given as geometry, can be edited here.".into())),
+        }
+    }
+
+    fn finish_edit(&mut self, keep: bool) {
+        let Some(edit) = self.editing.take() else { return };
+        if keep && edit.error.is_none() {
+            self.engine.squash_undo(edit.checkpoint);
+        } else {
+            let _ = self.engine.rollback(edit.checkpoint);
+            if !self.engine.features().iter().any(|f| Some(&f.id) == self.selected.as_ref()) {
+                self.selected = None;
+            }
+            self.refresh_mesh();
+        }
+    }
+
+    // --- frame ----------------------------------------------------------------
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.palette.is_some() {
+            return;
+        }
+        let typing = ctx.egui_wants_keyboard_input();
+        let mut fired = None;
+        ctx.input_mut(|i| {
+            // Longer chords first, so Shift+Cmd+Z is not taken for Cmd+Z.
+            let mut actions: Vec<(Action, KeyboardShortcut)> = ALL_ACTIONS.iter().chain([Action::Palette, Action::DeleteInSketch].iter()).filter_map(|a| a.shortcut().map(|s| (*a, s))).collect();
+            actions.sort_by_key(|(_, s)| std::cmp::Reverse(s.modifiers.shift as u8 + s.modifiers.command as u8));
+            for (action, shortcut) in actions {
+                let plain = shortcut.modifiers == Modifiers::NONE;
+                if plain && (typing || i.modifiers.any()) {
+                    continue;
+                }
+                if !self.enabled(action) {
+                    continue;
+                }
+                if i.consume_shortcut(&shortcut) {
+                    fired = Some(action);
+                    break;
+                }
+            }
+            if fired.is_none() && !typing && i.key_pressed(Key::Backspace) {
+                fired = Some(if self.sketch.is_some() { Action::DeleteInSketch } else { Action::DeleteSelected });
+            }
+        });
+        if let Some(action) = fired {
+            self.run(action);
+        }
+        let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+        let enter = !typing && ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.any());
+        if escape {
+            if let Some(s) = &mut self.sketch {
+                s.escape();
+            } else if self.editing.is_some() {
+                self.finish_edit(false);
+            } else {
+                self.selected = None;
+            }
+        }
+        if enter && self.editing.is_some() {
+            self.finish_edit(true);
+        }
+    }
+
+    fn tool_button(&mut self, ui: &mut egui::Ui, action: Action, label: bool, active: bool) {
+        let (glyph, name) = action.info();
+        let enabled = self.enabled(action);
+        let text = if label { format!("{glyph}  {name}") } else { glyph.to_string() };
+        let mut button = egui::Button::new(RichText::new(text).size(if label { 13.5 } else { 16.0 })).selected(active).min_size(egui::vec2(theme::HIT, theme::HIT));
+        if !active {
+            button = button.fill(Color32::TRANSPARENT);
+        }
+        let tip = match action.shortcut() {
+            Some(s) => format!("{name}  ({})", ui.ctx().format_shortcut(&s)),
+            None => name.to_string(),
+        };
+        if ui.add_enabled(enabled, button).on_hover_text(tip).clicked() {
+            self.pending.push(action);
+        }
+    }
+
+    fn menu_item(&mut self, ui: &mut egui::Ui, action: Action) {
+        let (glyph, name) = action.info();
+        let mut button = egui::Button::new(format!("{glyph}  {name}"));
+        if let Some(s) = action.shortcut() {
+            button = button.shortcut_text(ui.ctx().format_shortcut(&s));
+        }
+        if ui.add_enabled(self.enabled(action), button).clicked() {
+            self.pending.push(action);
+            ui.close();
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.menu_button(RichText::new(icon::LIST).size(17.0), |ui| {
+                ui.set_min_width(230.0);
+                for a in [Action::New, Action::Open, Action::Save, Action::SaveAs] {
+                    self.menu_item(ui, a);
+                }
+                ui.separator();
+                for a in [Action::ExportStl, Action::ExportStep] {
+                    self.menu_item(ui, a);
+                }
+                ui.separator();
+                for a in [Action::Fit, Action::ViewFront, Action::ViewTop, Action::ViewRight, Action::ViewIso, Action::ToggleProjection] {
+                    self.menu_item(ui, a);
+                }
+            })
+            .response
+            .on_hover_text("Menu");
+            ui.add_space(4.0);
+            ui.label(RichText::new(self.title()).color(theme::MUTED));
+            ui.add_space(10.0);
+            ui.add(egui::Separator::default().vertical().spacing(8.0));
+            ui.add_space(6.0);
+
+            if let Some(tool) = self.sketch.as_ref().map(|s| s.tool) {
+                for t in [Tool::Select, Tool::Line, Tool::Rectangle, Tool::Circle, Tool::Dimension] {
+                    self.tool_button(ui, Action::Tool(t), true, tool == t);
+                }
+            } else {
+                ui.add_enabled_ui(self.enabled(Action::SketchFront), |ui| {
+                    ui.menu_button(format!("{}  Sketch", icon::PENCIL_SIMPLE), |ui| {
+                        ui.set_min_width(230.0);
+                        for a in [Action::SketchFront, Action::SketchTop, Action::SketchRight] {
+                            self.menu_item(ui, a);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Start a sketch on a plane  (S for Front)");
+                });
+                self.tool_button(ui, Action::Extrude, true, false);
+                self.tool_button(ui, Action::Cut, true, false);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let shortcut = ui.ctx().format_shortcut(&Action::Palette.shortcut().expect("has a shortcut"));
+                let search = egui::Button::new(RichText::new(format!("{}  Search commands   {shortcut}", icon::MAGNIFYING_GLASS)).color(theme::MUTED)).min_size(egui::vec2(0.0, theme::HIT));
+                if ui.add(search).clicked() {
+                    self.pending.push(Action::Palette);
+                }
+                ui.add_space(6.0);
+                self.tool_button(ui, Action::Redo, false, false);
+                self.tool_button(ui, Action::Undo, false, false);
+            });
+        });
+    }
+
+    fn feature_tree(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(RichText::new("MODEL").size(11.0).color(theme::FAINT).strong());
+        });
+        ui.add_space(4.0);
+        let features: Vec<Feature> = self.engine.features().to_vec();
+        let locked = self.sketch.is_some() || self.editing.is_some();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if features.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Features appear here as you build.").color(theme::FAINT).size(12.5));
+                });
+            }
+            for feature in &features {
+                let selected = self.selected.as_deref() == Some(feature.id.as_str());
+                let glyph = match &feature.kind {
+                    FeatureKind::Sketch { .. } => icon::PENCIL_SIMPLE,
+                    FeatureKind::Extrude { op: Op::Cut, .. } => icon::SUBTRACT,
+                    FeatureKind::Extrude { op: Op::Intersect, .. } => icon::INTERSECT,
+                    FeatureKind::Extrude { .. } => icon::ARROW_FAT_LINE_UP,
+                };
+                let (row, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), theme::HIT), if locked { Sense::hover() } else { Sense::click() });
+                let inner = row.shrink2(egui::vec2(6.0, 1.0));
+                let being_edited = self.editing.as_ref().is_some_and(|e| e.draft.id == feature.id) || self.sketch.as_ref().is_some_and(|s| s.feature_id.as_deref() == Some(feature.id.as_str()));
+                if selected || being_edited {
+                    ui.painter().rect_filled(inner, theme::RADIUS, theme::ACCENT.gamma_multiply(if being_edited { 0.40 } else { 0.28 }));
+                } else if response.hovered() {
+                    ui.painter().rect_filled(inner, theme::RADIUS, theme::HOVER);
+                }
+                let color = if feature.suppressed { theme::FAINT } else { theme::TEXT };
+                ui.painter().text(inner.left_center() + egui::vec2(10.0, 0.0), Align2::LEFT_CENTER, glyph, FontId::proportional(15.0), if feature.suppressed { theme::FAINT } else { theme::MUTED });
+                ui.painter().text(inner.left_center() + egui::vec2(34.0, 0.0), Align2::LEFT_CENTER, &feature.id, FontId::proportional(13.5), color);
+                if feature.suppressed {
+                    ui.painter().text(inner.right_center() - egui::vec2(10.0, 0.0), Align2::RIGHT_CENTER, icon::EYE_SLASH, FontId::proportional(14.0), theme::FAINT);
+                }
+                if response.clicked() {
+                    self.selected = Some(feature.id.clone());
+                }
+                if response.double_clicked() {
+                    self.selected = Some(feature.id.clone());
+                    self.pending.push(Action::EditSelected);
+                }
+                response.context_menu(|ui| {
+                    self.selected = Some(feature.id.clone());
+                    ui.set_min_width(200.0);
+                    for a in [Action::EditSelected, Action::ToggleSuppress, Action::DeleteSelected] {
+                        self.menu_item(ui, a);
+                    }
+                });
+            }
+        });
+    }
+
+    fn section(ui: &mut egui::Ui, title: &str) {
+        ui.add_space(12.0);
+        ui.label(RichText::new(title.to_uppercase()).size(11.0).color(theme::FAINT).strong());
+        ui.add_space(2.0);
+    }
+
+    fn sketch_inspector(&mut self, ui: &mut egui::Ui) {
+        let Some(session) = &self.sketch else { return };
+        let (status, color) = session.status_text();
+        let count = session.selection.len();
+        ui.label(RichText::new(format!("{}  Sketch", icon::PENCIL_SIMPLE)).heading());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 4.0, color);
+            ui.label(RichText::new(status).color(color));
+        });
+        ui.label(RichText::new("Blue geometry can still move. White is pinned down by relations and dimensions.").size(12.0).color(theme::FAINT));
+
+        Self::section(ui, "Relations");
+        ui.label(RichText::new(if count == 0 { "Select lines, circles or points to relate them.".to_string() } else { format!("{count} selected") }).size(12.0).color(theme::MUTED));
+        ui.add_space(4.0);
+        egui::Grid::new("relations").num_columns(2).spacing([6.0, 6.0]).show(ui, |ui| {
+            for (i, relation) in RELATIONS.iter().enumerate() {
+                let action = Action::Relate(*relation);
+                let (_, name) = action.info();
+                let width = (theme::INSPECTOR - 24.0 - 6.0) / 2.0 - 8.0;
+                let tip = match action.shortcut() {
+                    Some(s) => format!("{name}  ({})", ui.ctx().format_shortcut(&s)),
+                    None => name.to_string(),
+                };
+                if ui.add_enabled(self.enabled(action), egui::Button::new(name).min_size(egui::vec2(width, theme::HIT))).on_hover_text(tip).clicked() {
+                    self.pending.push(action);
+                }
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+
+        Self::section(ui, "Selection");
+        ui.horizontal(|ui| {
+            for action in [Action::Construction, Action::DeleteInSketch] {
+                let (glyph, name) = action.info();
+                if ui.add_enabled(self.enabled(action), egui::Button::new(format!("{glyph}  {}", if action == Action::Construction { "Construction" } else { "Delete" }))).on_hover_text(name).clicked() {
+                    self.pending.push(action);
+                }
+            }
+        });
+    }
+
+    fn feature_inspector(&mut self, ui: &mut egui::Ui) {
+        let sketches = self.sketch_ids();
+        let Some(edit) = &mut self.editing else { return };
+        let before = edit.draft.clone();
+        let FeatureKind::Extrude { sketch, extent, op, reverse } = &mut edit.draft.kind else { return };
+        ui.label(RichText::new(format!("{}  {}", if *op == Op::Cut { icon::SUBTRACT } else { icon::ARROW_FAT_LINE_UP }, edit.draft.id)).heading());
+
+        Self::section(ui, "Sketch");
+        egui::ComboBox::from_id_salt("sketch").width(ui.available_width()).selected_text(sketch.clone()).show_ui(ui, |ui| {
+            for s in &sketches {
+                ui.selectable_value(sketch, s.clone(), s);
+            }
+        });
+
+        Self::section(ui, "Operation");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let width = (ui.available_width() - 8.0) / 3.0;
+            for (value, name) in [(Op::Add, "Add"), (Op::Cut, "Cut"), (Op::Intersect, "Intersect")] {
+                if ui.add(egui::Button::new(name).selected(*op == value).min_size(egui::vec2(width, theme::HIT))).clicked() {
+                    *op = value;
+                }
+            }
+        });
+
+        Self::section(ui, "Extent");
+        let kind = |e: &Extent| match e {
+            Extent::Blind { .. } => 0,
+            Extent::Symmetric { .. } => 1,
+            Extent::ThroughAll => 2,
+            Extent::ThroughAllBoth => 3,
+        };
+        let names = ["Blind", "Symmetric", "Through all", "Through all, both sides"];
+        let mut choice = kind(extent);
+        let distance = match extent {
+            Extent::Blind { distance } | Extent::Symmetric { distance } => *distance,
+            _ => 10.0,
+        };
+        egui::ComboBox::from_id_salt("extent").width(ui.available_width()).selected_text(names[choice]).show_ui(ui, |ui| {
+            for (i, name) in names.iter().enumerate() {
+                ui.selectable_value(&mut choice, i, *name);
+            }
+        });
+        if choice != kind(extent) {
+            *extent = match choice {
+                0 => Extent::Blind { distance },
+                1 => Extent::Symmetric { distance },
+                2 => Extent::ThroughAll,
+                _ => Extent::ThroughAllBoth,
+            };
+        }
+        if let Extent::Blind { distance } | Extent::Symmetric { distance } = extent {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Distance").color(theme::MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(egui::DragValue::new(distance).speed(0.25).range(0.001..=100_000.0).max_decimals(3).suffix(" mm").min_size(egui::vec2(110.0, theme::HIT)));
+                });
+            });
+        }
+        ui.add_space(6.0);
+        ui.checkbox(reverse, "Reverse direction");
+
+        let changed = edit.draft != before;
+        if let Some(error) = &edit.error {
+            ui.add_space(12.0);
+            egui::Frame::new().fill(theme::BAD.gamma_multiply(0.12)).corner_radius(theme::RADIUS).inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("{}  {}", icon::WARNING, error.message)).color(theme::BAD));
+                if let Some(hint) = &error.hint {
+                    ui.label(RichText::new(hint).size(12.0).color(theme::MUTED));
+                }
+            });
+        }
+        if changed {
+            let draft = edit.draft.clone();
+            let response = self.engine.apply(Command::Update { feature: draft });
+            if let Some(edit) = &mut self.editing {
+                edit.error = response.error;
+            }
+            if response.ok {
+                self.modified = true;
+                self.refresh_mesh();
+            }
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.add_space(4.0);
+            let hint = if let Some(s) = &self.sketch {
+                s.hint()
+            } else if self.editing.is_some() {
+                "Adjust the values; the model updates as you type. Enter keeps the change, Esc discards it."
+            } else if self.engine.features().is_empty() {
+                "Start with a sketch: press S, or use the Sketch button."
+            } else {
+                "Drag to orbit, right-drag to pan, scroll to zoom. Double-click a feature to edit it."
+            };
+            ui.label(RichText::new(hint).size(12.0).color(theme::MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("mm").size(12.0).color(theme::FAINT));
+                if let Some(s) = &self.sketch {
+                    let (text, color) = s.status_text();
+                    ui.label(RichText::new(text).size(12.0).color(color));
+                } else if let Some(body) = self.engine.state().body {
+                    let size: Vec<String> = (0..3).map(|k| crate::sketch_ui::format_value(((body.bbox_max[k] - body.bbox_min[k]) * 100.0).round() / 100.0)).collect();
+                    ui.label(RichText::new(format!("{} × {} × {}   ·   {:.2} cm³   ·   {} faces", size[0], size[1], size[2], body.volume / 1000.0, body.faces)).size(12.0).color(theme::MUTED));
+                }
+            });
+        });
+    }
+
+    fn viewport(&mut self, ui: &mut egui::Ui) {
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let sketching = self.sketch.is_some();
+
+        // Navigation. Mouse: drag orbits, right-drag pans, wheel zooms.
+        // Trackpad: two fingers orbit (pan while sketching), Shift swaps them, pinch zooms.
+        if response.hovered() {
+            let (events, pinch, shift, hover) = ui.input(|i| (i.events.clone(), i.zoom_delta(), i.modifiers.shift, i.pointer.hover_pos()));
+            for event in events {
+                if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = event {
+                    if modifiers.ctrl || modifiers.command {
+                        continue; // arrives as a pinch
+                    }
+                    match unit {
+                        egui::MouseWheelUnit::Point => {
+                            if sketching != shift {
+                                self.camera.pan(delta, rect);
+                            } else {
+                                self.camera.orbit(delta);
+                            }
+                        }
+                        _ => self.camera.zoom((delta.y * 0.2).exp(), hover, rect),
+                    }
+                    self.scene_dirty = true;
+                }
+            }
+            if pinch != 1.0 {
+                self.camera.zoom(pinch, hover, rect);
+                self.scene_dirty = true;
+            }
+        }
+        let shift = ui.input(|i| i.modifiers.shift);
+        let primary = !sketching && response.dragged_by(egui::PointerButton::Primary);
+        if response.dragged_by(egui::PointerButton::Middle) || (primary && !shift) {
+            self.camera.orbit(response.drag_delta());
+            self.scene_dirty = true;
+        } else if response.dragged_by(egui::PointerButton::Secondary) || (primary && shift) {
+            self.camera.pan(response.drag_delta(), rect);
+            self.scene_dirty = true;
+        }
+        if self.camera.tick(self.now) {
+            self.scene_dirty = true;
+            ui.ctx().request_repaint();
+        }
+
+        // The 3D image, redrawn only when something changed.
+        let ppp = ui.ctx().pixels_per_point();
+        let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
+        if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
+            let texture = if self.scene_dirty || size != self.last_size { Some(scene.render(render, &self.camera, size, ppp, if sketching { 0.22 } else { 1.0 })) } else { scene.texture() };
+            self.scene_dirty = false;
+            self.last_size = size;
+            if let Some(texture) = texture {
+                ui.painter().image(texture, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            }
+        } else {
+            ui.painter().rect_filled(rect, 0.0, theme::VIEWPORT);
+        }
+
+        self.draw_sketch_features(ui, rect);
+        if let Some(mut session) = self.sketch.take() {
+            session.ui(ui, rect, &response, &self.camera);
+            session.dim_editor(ui.ctx());
+            if let Some(message) = session.message.take() {
+                self.toast(ToastKind::Bad, message, None);
+            }
+            self.sketch = Some(session);
+        } else if response.clicked() {
+            self.selected = None;
+        }
+
+        self.origin_triad(ui, rect);
+        self.view_controls(ui, rect);
+        self.mode_banner(ui, rect);
+        if self.engine.features().is_empty() && !sketching {
+            self.welcome(ui, rect);
+        }
+    }
+
+    /// Finished sketches, drawn over the 3D view so you can see what an extrude will use.
+    fn draw_sketch_features(&self, ui: &egui::Ui, rect: Rect) {
+        let features = self.engine.features();
+        let editing_id = self.sketch.as_ref().and_then(|s| s.feature_id.clone());
+        let painter = ui.painter_at(rect);
+        for feature in features {
+            let FeatureKind::Sketch { plane, profiles, geometry } = &feature.kind else { continue };
+            if feature.suppressed || editing_id.as_deref() == Some(feature.id.as_str()) {
+                continue;
+            }
+            let selected = self.selected.as_deref() == Some(feature.id.as_str());
+            let used = features.iter().any(|f| matches!(&f.kind, FeatureKind::Extrude { sketch, .. } if sketch == &feature.id));
+            let previewed = self.editing.as_ref().is_some_and(|e| matches!(&e.draft.kind, FeatureKind::Extrude { sketch, .. } if sketch == &feature.id));
+            if used && !selected && !previewed {
+                continue; // absorbed into a feature; show it only on request
+            }
+            let Ok(frame) = plane.frame() else { continue };
+            let stroke = Stroke::new(if selected { 2.2 } else { 1.5 }, if selected { theme::SELECT } else { theme::ACCENT.gamma_multiply(0.85) });
+            let mut outlines: Vec<Vec<[f64; 2]>> = Vec::new();
+            if let Some(g) = geometry {
+                outlines.extend(g.curves.iter().filter(|c| !c.construction).map(|c| curve_outline(g, &c.kind)));
+            }
+            for profile in profiles {
+                outlines.extend(std::iter::once(&profile.outer).chain(&profile.holes).map(loop_outline));
+            }
+            for outline in outlines {
+                let points: Vec<Pos2> = outline
+                    .iter()
+                    .filter_map(|p| {
+                        let w = frame.to_3d(*p);
+                        self.camera.project(Vec3::new(w[0] as f32, w[1] as f32, w[2] as f32), rect)
+                    })
+                    .collect();
+                painter.line(points, stroke);
+            }
+        }
+    }
+
+    /// The X, Y, Z arrows at the model origin, always the same size on screen.
+    fn origin_triad(&self, ui: &egui::Ui, rect: Rect) {
+        let painter = ui.painter_at(rect);
+        let Some(origin) = self.camera.project(Vec3::ZERO, rect) else { return };
+        let length = self.camera.units_per_point(rect) * 34.0;
+        for (axis, color) in [(Vec3::X, theme::AXIS_X), (Vec3::Y, theme::AXIS_Y), (Vec3::Z, theme::AXIS_Z)] {
+            if let Some(tip) = self.camera.project(axis * length, rect) {
+                painter.line_segment([origin, tip], Stroke::new(1.6, color.gamma_multiply(0.9)));
+            }
+        }
+        painter.circle_filled(origin, 2.5, theme::MUTED);
+    }
+
+    /// The orientation widget (click an axis to look along it) and view buttons.
+    fn view_controls(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let center = rect.right_top() + egui::vec2(-58.0, 58.0);
+        let area = Rect::from_center_size(center, egui::vec2(92.0, 92.0));
+        let response = ui.interact(area, ui.scope_id().with("view gizmo"), Sense::click());
+        let painter = ui.painter_at(rect);
+        painter.circle_filled(center, 44.0, Color32::from_black_alpha(if response.hovered() { 70 } else { 36 }));
+        let inverse = self.camera.rotation.inverse();
+        let mut ends: Vec<(Vec3, Color32, &str, Quat)> = vec![
+            (Vec3::X, theme::AXIS_X, "X", Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)),
+            (Vec3::Y, theme::AXIS_Y, "Y", Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+            (Vec3::Z, theme::AXIS_Z, "Z", Quat::IDENTITY),
+            (-Vec3::X, theme::AXIS_X, "", Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2)),
+            (-Vec3::Y, theme::AXIS_Y, "", Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            (-Vec3::Z, theme::AXIS_Z, "", Quat::from_rotation_y(std::f32::consts::PI)),
+        ];
+        ends.sort_by(|a, b| (inverse * a.0).z.total_cmp(&(inverse * b.0).z)); // far ones first
+        let hover = response.hover_pos();
+        let mut clicked = None;
+        for (axis, color, label, rotation) in ends {
+            let v = inverse * axis;
+            let tip = center + egui::vec2(v.x, -v.y) * 31.0;
+            let positive = !label.is_empty();
+            let near = hover.is_some_and(|h| h.distance(tip) < 10.0);
+            if positive {
+                painter.line_segment([center, tip], Stroke::new(2.0, color));
+                painter.circle_filled(tip, if near { 10.0 } else { 8.5 }, color);
+                painter.text(tip, Align2::CENTER_CENTER, label, FontId::proportional(10.5), theme::VIEWPORT);
+            } else {
+                painter.circle_filled(tip, if near { 7.5 } else { 6.0 }, theme::VIEWPORT);
+                painter.circle_stroke(tip, if near { 7.5 } else { 6.0 }, Stroke::new(1.5, color.gamma_multiply(0.8)));
+            }
+            if near && response.clicked() {
+                clicked = Some(rotation);
+            }
+        }
+        if let Some(rotation) = clicked {
+            self.camera.look(rotation, self.now);
+        }
+        response.on_hover_text("Click an axis to look along it");
+
+        let mut y = area.bottom() + 8.0;
+        for action in [Action::Fit, Action::ViewIso, Action::ToggleProjection] {
+            let slot = Rect::from_min_size(Pos2::new(rect.right() - 58.0 - theme::HIT / 2.0, y), egui::vec2(theme::HIT, theme::HIT));
+            let (glyph, name) = action.info();
+            let active = action == Action::ToggleProjection && !self.camera.orthographic;
+            let tip = match action.shortcut() {
+                Some(s) => format!("{name}  ({})", ui.ctx().format_shortcut(&s)),
+                None => name.to_string(),
+            };
+            let button = egui::Button::new(RichText::new(glyph).size(16.0)).selected(active).fill(Color32::from_black_alpha(46));
+            if ui.put(slot, button).on_hover_text(tip).clicked() {
+                self.pending.push(action);
+            }
+            y += theme::HIT + 4.0;
+        }
+    }
+
+    /// Says which mode you are in and holds its confirm and cancel buttons: always top centre.
+    fn mode_banner(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let (title, subtitle, can_confirm) = if let Some(s) = &self.sketch {
+            let plane = match s.plane {
+                Plane::Xy => "Front plane",
+                Plane::Xz => "Top plane",
+                Plane::Yz => "Right plane",
+                _ => "Custom plane",
+            };
+            (s.feature_id.clone().unwrap_or_else(|| "New sketch".into()), plane.to_string(), true)
+        } else if let Some(e) = &self.editing {
+            (e.draft.id.clone(), "Editing".to_string(), e.error.is_none())
+        } else {
+            return;
+        };
+        let sketching = self.sketch.is_some();
+        let mut decision = None;
+        egui::Area::new(egui::Id::unique("mode banner")).order(egui::Order::Middle).pivot(Align2::CENTER_TOP).fixed_pos(rect.center_top() + egui::vec2(0.0, 12.0)).show(ui.ctx(), |ui| {
+            egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 6)).shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(if sketching { icon::PENCIL_SIMPLE } else { icon::PENCIL_RULER }).size(16.0).color(theme::ACCENT));
+                    ui.label(RichText::new(title).strong());
+                    ui.label(RichText::new(subtitle).color(theme::MUTED));
+                    ui.add_space(10.0);
+                    if ui.add(egui::Button::new(format!("{}  Cancel", icon::X)).fill(Color32::TRANSPARENT)).on_hover_text(if sketching { "Discard this sketch session" } else { "Discard the changes  (Esc)" }).clicked() {
+                        decision = Some(false);
+                    }
+                    let confirm = egui::Button::new(RichText::new(format!("{}  {}", icon::CHECK, if sketching { "Finish" } else { "Done" })).color(Color32::WHITE)).fill(theme::ACCENT);
+                    let tip = if sketching { format!("Finish the sketch  ({})", ui.ctx().format_shortcut(&Action::FinishSketch.shortcut().expect("has a shortcut"))) } else { "Keep the changes  (Enter)".to_string() };
+                    if ui.add_enabled(can_confirm, confirm).on_hover_text(tip).clicked() {
+                        decision = Some(true);
+                    }
+                });
+            });
+        });
+        match (decision, sketching) {
+            (Some(true), true) => self.pending.push(Action::FinishSketch),
+            (Some(false), true) => self.pending.push(Action::CancelSketch),
+            (Some(keep), false) => self.finish_edit(keep),
+            (None, _) => {}
+        }
+    }
+
+    /// First-run guidance: an empty window should say what to do.
+    fn welcome(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        egui::Area::new(egui::Id::unique("welcome")).order(egui::Order::Middle).pivot(Align2::CENTER_CENTER).fixed_pos(rect.center()).show(ui.ctx(), |ui| {
+            egui::Frame::new().fill(theme::PANEL).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(14).inner_margin(24).show(ui, |ui| {
+                ui.set_width(340.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(icon::CUBE).size(34.0).color(theme::ACCENT));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Start a part").size(18.0).strong());
+                    ui.label(RichText::new("Every part begins with a sketch on a plane.\nDraw a closed outline, then extrude it.").color(theme::MUTED));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let width = (ui.available_width() - 12.0) / 3.0;
+                        for (action, name) in [(Action::SketchFront, "Front"), (Action::SketchTop, "Top"), (Action::SketchRight, "Right")] {
+                            if ui.add(egui::Button::new(name).min_size(egui::vec2(width, 34.0))).on_hover_text(action.info().1).clicked() {
+                                self.pending.push(action);
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if ui.add(egui::Button::new(RichText::new(format!("{}  Open a file…", icon::FOLDER_OPEN)).color(theme::MUTED)).fill(Color32::TRANSPARENT)).clicked() {
+                        self.pending.push(Action::Open);
+                    }
+                });
+            });
+        });
+    }
+
+    fn toasts(&mut self, ctx: &egui::Context) {
+        self.toasts.retain(|t| t.until > self.now);
+        if self.toasts.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        let bottom = ctx.content_rect().center_bottom() - egui::vec2(0.0, theme::STATUS_BAR + 14.0);
+        let mut dismiss = None;
+        egui::Area::new(egui::Id::unique("toasts")).order(egui::Order::Foreground).pivot(Align2::CENTER_BOTTOM).fixed_pos(bottom).show(ctx, |ui| {
+            for (i, toast) in self.toasts.iter().enumerate() {
+                let (color, glyph) = match toast.kind {
+                    ToastKind::Info => (theme::ACCENT, icon::INFO),
+                    ToastKind::Good => (theme::GOOD, icon::CHECK_CIRCLE),
+                    ToastKind::Bad => (theme::BAD, icon::WARNING),
+                };
+                egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.0, color.gamma_multiply(0.6))).corner_radius(10).inner_margin(egui::Margin::symmetric(12, 8)).shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) }).show(ui, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(glyph).size(17.0).color(color));
+                        ui.vertical(|ui| {
+                            ui.label(&toast.text);
+                            if let Some(detail) = &toast.detail {
+                                ui.label(RichText::new(detail).size(12.0).color(theme::MUTED));
+                            }
+                        });
+                        if ui.add(egui::Button::new(icon::X).fill(Color32::TRANSPARENT).small()).clicked() {
+                            dismiss = Some(i);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        });
+        if let Some(i) = dismiss {
+            self.toasts.remove(i);
+        }
+    }
+
+    /// Search every command by name (Cmd/Ctrl+K). Unavailable ones are shown dimmed, so you learn they exist.
+    fn palette(&mut self, ctx: &egui::Context) {
+        let Some(mut palette) = self.palette.take() else { return };
+        let query = palette.query.to_lowercase();
+        let matches: Vec<Action> = ALL_ACTIONS.iter().copied().filter(|a| query.split_whitespace().all(|word| a.info().1.to_lowercase().contains(word))).collect();
+        palette.index = palette.index.min(matches.len().saturating_sub(1));
+        let (up, down, enter, escape) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+        if down && palette.index + 1 < matches.len() {
+            palette.index += 1;
+        }
+        if up {
+            palette.index = palette.index.saturating_sub(1);
+        }
+        let mut chosen = None;
+        let mut close = escape;
+        let top = ctx.content_rect().center_top() + egui::vec2(0.0, 96.0);
+        let area = egui::Area::new(egui::Id::unique("palette")).order(egui::Order::Foreground).pivot(Align2::CENTER_TOP).fixed_pos(top).show(ctx, |ui| {
+            egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(12).inner_margin(8).shadow(egui::Shadow { offset: [0, 10], blur: 40, spread: 0, color: Color32::from_black_alpha(140) }).show(ui, |ui| {
+                ui.set_width(480.0);
+                let edit = ui.add(egui::TextEdit::singleline(&mut palette.query).hint_text("Search commands…").desired_width(f32::INFINITY).frame(egui::Frame::NONE).margin(egui::vec2(8.0, 8.0)).font(FontId::proportional(15.0)));
+                if palette.focus {
+                    edit.request_focus();
+                    palette.focus = false;
+                }
+                if edit.changed() {
+                    palette.index = 0;
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                    if matches.is_empty() {
+                        ui.label(RichText::new("No command matches.").color(theme::MUTED));
+                    }
+                    for (i, action) in matches.iter().enumerate() {
+                        let (glyph, name) = action.info();
+                        let enabled = self.enabled(*action);
+                        let (row, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), theme::HIT + 2.0), Sense::click());
+                        if i == palette.index {
+                            ui.painter().rect_filled(row, theme::RADIUS, theme::ACCENT.gamma_multiply(0.30));
+                            if up || down {
+                                ui.scroll_to_rect(row, None);
+                            }
+                        } else if response.hovered() {
+                            ui.painter().rect_filled(row, theme::RADIUS, theme::HOVER);
+                        }
+                        let color = if enabled { theme::TEXT } else { theme::FAINT };
+                        ui.painter().text(row.left_center() + egui::vec2(10.0, 0.0), Align2::LEFT_CENTER, glyph, FontId::proportional(15.0), if enabled { theme::MUTED } else { theme::FAINT });
+                        ui.painter().text(row.left_center() + egui::vec2(36.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.5), color);
+                        if let Some(s) = action.shortcut() {
+                            ui.painter().text(row.right_center() - egui::vec2(10.0, 0.0), Align2::RIGHT_CENTER, ui.ctx().format_shortcut(&s), FontId::proportional(12.0), theme::FAINT);
+                        }
+                        if response.clicked() {
+                            chosen = Some(*action);
+                        }
+                    }
+                });
+            });
+        });
+        if enter {
+            chosen = matches.get(palette.index).copied();
+        }
+        if ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() {
+            close = true;
+        }
+        match chosen {
+            Some(action) if self.enabled(action) => self.pending.push(action),
+            Some(_) => {
+                self.palette = Some(palette); // not available right now: stay open
+            }
+            None if !close => self.palette = Some(palette),
+            None => {}
+        }
+    }
+
+    /// Scripted states used to render screenshots of the interface for review.
+    fn load_demo(&mut self, name: &str) {
+        let send = |app: &mut Self, json: &str| {
+            let command: Command = serde_json::from_str(json).expect("demo command");
+            app.exec(command);
+        };
+        let sketch_json = r#"{"points":[{"id":1,"at":[0,0]},{"id":2,"at":[60,0]},{"id":3,"at":[60,40]},{"id":4,"at":[0,40]},{"id":5,"at":[20,20]},{"id":6,"at":[44,22]}],
+            "curves":[{"id":1,"type":"line","a":1,"b":2},{"id":2,"type":"line","a":2,"b":3},{"id":3,"type":"line","a":3,"b":4},{"id":4,"type":"line","a":4,"b":1},{"id":5,"type":"circle","center":5,"radius":7},{"id":6,"type":"circle","center":6,"radius":5}],
+            "constraints":[{"id":1,"type":"coincident","a":1,"b":0},{"id":2,"type":"horizontal","line":1},{"id":3,"type":"vertical","line":2},{"id":4,"type":"horizontal","line":3},{"id":5,"type":"vertical","line":4},
+                {"id":6,"type":"distance","a":1,"b":2,"value":60},{"id":7,"type":"distance","a":2,"b":3,"value":40},{"id":8,"type":"diameter","circle":5,"value":14},
+                {"id":9,"type":"point_line_distance","point":5,"line":4,"value":20},{"id":10,"type":"point_line_distance","point":5,"line":1,"value":20}]}"#;
+        if name != "empty" {
+            send(self, &format!(r#"{{"cmd":"add","feature":{{"id":"Sketch1","type":"sketch","plane":"xy","geometry":{sketch_json}}}}}"#));
+            send(self, r#"{"cmd":"add","feature":{"id":"Extrude1","type":"extrude","sketch":"Sketch1","extent":{"type":"blind","distance":12}}}"#);
+            send(self, r#"{"cmd":"add","feature":{"id":"Sketch2","type":"sketch","plane":{"offset":{"plane":"xy","distance":12}},"geometry":{"points":[{"id":1,"at":[8,30]},{"id":2,"at":[30,30]},{"id":3,"at":[30,36]},{"id":4,"at":[8,36]}],"curves":[{"id":1,"type":"line","a":1,"b":2},{"id":2,"type":"line","a":2,"b":3},{"id":3,"type":"line","a":3,"b":4},{"id":4,"type":"line","a":4,"b":1}]}}}"#);
+            send(self, r#"{"cmd":"add","feature":{"id":"Cut1","type":"extrude","sketch":"Sketch2","op":"cut","reverse":true,"extent":{"type":"blind","distance":5}}}"#);
+        }
+        self.modified = false;
+        self.toasts.clear();
+        self.fit(Some(iso_rotation()));
+        match name {
+            "sketch" => {
+                self.selected = Some("Sketch1".into());
+                self.edit_selected();
+                if let Some(s) = &mut self.sketch {
+                    s.selection = vec![crate::sketch_ui::Pick::Curve(6)];
+                }
+            }
+            "edit" => {
+                self.selected = Some("Cut1".into());
+                self.edit_selected();
+            }
+            "palette" => self.palette = Some(Palette { query: "sk".into(), index: 0, focus: true }),
+            _ => self.selected = Some("Extrude1".into()),
+        }
+        self.camera.finish_animation();
+    }
+}
+
+/// An explicit profile loop as a closed polyline (arcs are drawn through their middle point).
+fn loop_outline(l: &Loop) -> Vec<[f64; 2]> {
+    match l {
+        Loop::Rect { min, max } => vec![*min, [max[0], min[1]], *max, [min[0], max[1]], *min],
+        Loop::Circle { center, radius } => (0..=72).map(|k| (k as f64 / 72.0 * std::f64::consts::TAU).sin_cos()).map(|(s, c)| [center[0] + radius * c, center[1] + radius * s]).collect(),
+        Loop::Polygon { points } | Loop::Spline { points } => points.iter().copied().chain(points.first().copied()).collect(),
+        Loop::Path { start, segments } => {
+            let mut out = vec![*start];
+            for segment in segments {
+                match segment {
+                    Segment::Line { to } => out.push(*to),
+                    Segment::Arc { via, to } => out.extend([*via, *to]),
+                    Segment::Spline { through, to } => {
+                        out.extend(through.iter().copied());
+                        out.push(*to);
+                    }
+                }
+            }
+            out.push(*start);
+            out
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.now = ctx.input(|i| i.time);
+        self.frames += 1;
+        if self.frames == 1 {
+            if let Some(name) = self.demo.clone() {
+                self.load_demo(&name);
+            }
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} — SprockyCAD", self.title())));
+        self.shortcuts(&ctx);
+
+        let bar = egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(8, 0));
+        egui::Panel::top("top bar").exact_size(theme::TOP_BAR).frame(bar).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("status bar").exact_size(theme::STATUS_BAR).frame(bar).show(ui, |ui| self.status_bar(ui));
+        egui::Panel::left("feature tree").exact_size(theme::SIDE_PANEL).resizable(false).frame(egui::Frame::new().fill(theme::PANEL)).show(ui, |ui| self.feature_tree(ui));
+        if self.sketch.is_some() || self.editing.is_some() {
+            egui::Panel::right("inspector").exact_size(theme::INSPECTOR).resizable(false).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(12)).show(ui, |ui| {
+                if self.sketch.is_some() {
+                    self.sketch_inspector(ui);
+                } else {
+                    self.feature_inspector(ui);
+                }
+            });
+        }
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.viewport(ui));
+
+        self.toasts(&ctx);
+        self.palette(&ctx);
+        for action in std::mem::take(&mut self.pending) {
+            self.run(action);
+        }
+
+        // Screenshot mode: let the layout settle, save one frame, then quit.
+        if let Some(path) = self.shot.clone() {
+            self.camera.finish_animation();
+            self.scene_dirty = true;
+            ctx.request_repaint();
+            if self.frames == 8 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
+                    crate::write_png(&path, &image);
+                    std::process::exit(0);
+                })));
+            }
+        }
+    }
+}

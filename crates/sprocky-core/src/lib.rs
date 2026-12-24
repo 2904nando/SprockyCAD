@@ -10,9 +10,11 @@ pub mod engine;
 pub mod error;
 pub mod kernel;
 pub mod model;
+pub mod sketch;
 
 pub use command::{Command, ExportFormat, Response, State};
 pub use engine::Engine;
 pub use error::SprockyError;
-pub use kernel::{BodyProps, BoolOp, Frame, Kernel};
+pub use kernel::{BodyProps, BoolOp, Frame, Kernel, RenderMesh};
+pub use sketch::{SketchGeometry, SolveReport};
 pub use model::*;

@@ -3,6 +3,7 @@
 use crate::error::SprockyError;
 use crate::kernel::BodyProps;
 use crate::model::{Feature, Vec3};
+use crate::sketch::SolveReport;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -74,6 +75,9 @@ pub struct Response {
     /// The state after the command. On an error this is the unchanged state.
     #[serde(flatten)]
     pub state: State,
+    /// For a sketch with geometry that was just added or updated: how well it is constrained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<SolveReport>,
     /// Full feature definitions. Only present in the answer to `state` and `open`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<Feature>>,

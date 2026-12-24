@@ -44,6 +44,19 @@ pub struct BodyProps {
     pub edges: usize,
 }
 
+/// Triangles and edge lines for drawing a body on screen.
+#[derive(Clone, Debug, Default)]
+pub struct RenderMesh {
+    pub positions: Vec<[f32; 3]>,
+    /// One unit normal per position, taken from the true surface.
+    pub normals: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+    /// Which face each triangle belongs to (index into the body's faces).
+    pub triangle_faces: Vec<u32>,
+    /// Edge lines as point pairs: `[a0, b0, a1, b1, ...]`.
+    pub edges: Vec<[f32; 3]>,
+}
+
 pub trait Kernel {
     type Solid: Clone;
 
@@ -52,6 +65,8 @@ pub trait Kernel {
     fn boolean(&self, a: &Self::Solid, b: &Self::Solid, op: BoolOp) -> Result<Self::Solid, String>;
     fn translate(&self, solid: Self::Solid, by: Vec3) -> Self::Solid;
     fn props(&self, solid: &Self::Solid) -> BodyProps;
+    /// Triangulate for display. `tolerance` is the largest gap to the true surface, in mm.
+    fn tessellate(&self, solid: &Self::Solid, tolerance: f64) -> Result<RenderMesh, String>;
 
     /// `tolerance` is the largest allowed gap between the mesh and the true surface, in mm.
     fn write_stl(&self, solid: &Self::Solid, tolerance: f64, out: &mut dyn Write) -> Result<(), String>;

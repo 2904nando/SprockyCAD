@@ -81,6 +81,43 @@ a `type`.
     `{"type":"spline","through":[[x,y],...],"to":[x,y]}`. A path closes back
     to `start` with a straight line if it does not end there.
 
+#### Constrained sketches
+
+Instead of `profiles`, a sketch can carry `geometry`: rough points and curves
+plus the relations and dimensions that pin them down. The solver moves the
+points to satisfy them, and the closed regions become the profiles.
+
+```json
+{"id":"s","type":"sketch","plane":"xy","geometry":{
+ "points":[{"id":1,"at":[1,-1]},{"id":2,"at":[37,2]},{"id":3,"at":[42,28]},{"id":4,"at":[-2,33]}],
+ "curves":[{"id":1,"type":"line","a":1,"b":2},{"id":2,"type":"line","a":2,"b":3},
+           {"id":3,"type":"line","a":3,"b":4},{"id":4,"type":"line","a":4,"b":1}],
+ "constraints":[{"id":1,"type":"coincident","a":1,"b":0},
+                {"id":2,"type":"horizontal","line":1},{"id":3,"type":"vertical","line":2},
+                {"id":4,"type":"horizontal","line":3},{"id":5,"type":"vertical","line":4},
+                {"id":6,"type":"distance","a":1,"b":2,"value":40},
+                {"id":7,"type":"distance","a":2,"b":3,"value":30}]}}
+```
+
+- Point `0` is the origin and always exists. Do not define it.
+- Curves: `line` (`a`, `b`), `circle` (`center`, `radius`), `arc` (`center`,
+  `start`, `end`, counter-clockwise). Add `"construction":true` for a helper
+  curve that is not part of the outline.
+- Relations: `coincident`, `fixed`, `horizontal`, `vertical`,
+  `horizontal_points`, `vertical_points`, `parallel`, `perpendicular`,
+  `equal_length`, `equal_radius`, `point_on_line`, `point_on_circle`,
+  `midpoint`, `tangent`.
+- Dimensions (each has a `value`, in mm or degrees): `distance`,
+  `horizontal_distance`, `vertical_distance`, `point_line_distance`, `radius`,
+  `diameter`, `angle`.
+- The exact fields of each are in `crates/sprocky-core/src/sketch.rs`.
+
+The response to adding or updating such a sketch includes a `sketch` report:
+`status` (`fully_defined`, `under_defined`, `over_defined`), `dof` (how many
+degrees of freedom are left; aim for 0) and the points still free to move.
+Conflicting constraints are refused with the error `sketch_over_defined`.
+Extruding a sketch with no closed outline fails with `no_profile`.
+
 ### `extrude`
 
 ```json
@@ -98,5 +135,5 @@ a `type`.
 
 - One body per part. Added material must touch the body, and a cut may not
   split it in two.
-- Sketches are explicit coordinates. Constraints and dimensions arrive with
-  the sketch solver.
+- Sketch splines exist only in explicit `profiles`, not yet in constrained
+  `geometry`.

@@ -2,7 +2,8 @@
 
 use crate::command::{Command, ExportFormat, RebuildStats, Response, State};
 use crate::error::SprockyError;
-use crate::kernel::{BodyProps, BoolOp, Kernel};
+use crate::kernel::{BodyProps, BoolOp, Kernel, RenderMesh};
+use crate::sketch::{self, SolveReport, Status};
 use crate::model::{dot, scale, validate, Document, Extent, Feature, FeatureKind, Op, Vec3, FORMAT_VERSION};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -24,13 +25,16 @@ pub struct Engine<K: Kernel> {
     stats: RebuildStats,
     undo: Vec<Vec<Feature>>,
     redo: Vec<Vec<Feature>>,
+    /// Set by a command that rebuilt the model; read once by `apply`.
+    rebuilt: bool,
+    last_sketch: Option<SolveReport>,
 }
 
 const UNDO_LIMIT: usize = 256;
 
 impl<K: Kernel> Engine<K> {
     pub fn new(kernel: K) -> Self {
-        Self { kernel, features: Vec::new(), cache: Vec::new(), props: None, stats: RebuildStats::default(), undo: Vec::new(), redo: Vec::new() }
+        Self { kernel, features: Vec::new(), cache: Vec::new(), props: None, stats: RebuildStats::default(), undo: Vec::new(), redo: Vec::new(), rebuilt: false, last_sketch: None }
     }
 
     pub fn features(&self) -> &[Feature] {
@@ -58,20 +62,29 @@ impl<K: Kernel> Engine<K> {
     /// Apply one command. A command that fails leaves the model exactly as it was.
     pub fn apply(&mut self, command: Command) -> Response {
         let wants_features = matches!(command, Command::State | Command::Open { .. });
-        match self.run(command) {
-            Ok(()) => Response { ok: true, error: None, state: self.state(), features: wants_features.then(|| self.features.clone()) },
-            Err(e) => Response { ok: false, error: Some(e), state: self.state(), features: None },
+        self.rebuilt = false;
+        self.last_sketch = None;
+        let result = self.run(command);
+        let mut state = self.state();
+        if !self.rebuilt {
+            state.rebuild = RebuildStats::default(); // this command did no rebuilding
+        }
+        match result {
+            Ok(()) => Response { ok: true, error: None, state, sketch: self.last_sketch.take(), features: wants_features.then(|| self.features.clone()) },
+            Err(e) => Response { ok: false, error: Some(e), state, sketch: None, features: None },
         }
     }
 
     fn run(&mut self, command: Command) -> Result<(), SprockyError> {
         match command {
-            Command::Add { feature } => {
+            Command::Add { mut feature } => {
+                self.solve_sketch(&mut feature)?;
                 let mut next = self.features.clone();
                 next.push(feature);
                 self.commit(next)
             }
-            Command::Update { feature } => {
+            Command::Update { mut feature } => {
+                self.solve_sketch(&mut feature)?;
                 let mut next = self.features.clone();
                 let slot = next.iter_mut().find(|f| f.id == feature.id).ok_or_else(|| not_found(&feature.id))?;
                 *slot = feature;
@@ -158,6 +171,53 @@ impl<K: Kernel> Engine<K> {
         }
     }
 
+    /// Solve a sketch's constraints before it is stored, so the saved points are exact.
+    fn solve_sketch(&mut self, feature: &mut Feature) -> Result<(), SprockyError> {
+        let FeatureKind::Sketch { geometry: Some(geometry), .. } = &mut feature.kind else { return Ok(()) };
+        geometry.validate().map_err(|m| SprockyError::new("invalid_sketch", m).feature(&feature.id))?;
+        let report = sketch::solve(geometry, None);
+        if report.status == Status::OverDefined {
+            return Err(SprockyError::new("sketch_over_defined", "the sketch's constraints contradict each other")
+                .feature(&feature.id)
+                .hint("remove or change the most recently added constraint or dimension"));
+        }
+        self.last_sketch = Some(report);
+        Ok(())
+    }
+
+    /// Triangles and edges of the current body, for display.
+    pub fn render_mesh(&self, tolerance: f64) -> Option<Result<RenderMesh, String>> {
+        self.body().map(|b| self.kernel.tessellate(b, tolerance))
+    }
+
+    /// A marker for "the model as it is now", to group or discard later changes.
+    pub fn checkpoint(&self) -> usize {
+        self.undo.len()
+    }
+    /// Make every change since `checkpoint` a single undo step.
+    pub fn squash_undo(&mut self, checkpoint: usize) {
+        if self.undo.len() > checkpoint + 1 {
+            self.undo.truncate(checkpoint + 1);
+        }
+    }
+    /// Throw away every change since `checkpoint`.
+    pub fn rollback(&mut self, checkpoint: usize) -> Result<(), SprockyError> {
+        if self.undo.len() > checkpoint {
+            let features = self.undo[checkpoint].clone();
+            self.rebuild(features)?;
+            self.undo.truncate(checkpoint);
+            self.redo.clear();
+        }
+        Ok(())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     /// Validate and rebuild `next`; on success it becomes the model and the old one goes on the undo stack.
     fn commit(&mut self, mut next: Vec<Feature>) -> Result<(), SprockyError> {
         validate(&mut next)?;
@@ -206,6 +266,7 @@ impl<K: Kernel> Engine<K> {
         self.features = next;
         self.cache = cache;
         self.stats = stats;
+        self.rebuilt = true;
         Ok(())
     }
 
@@ -217,7 +278,15 @@ impl<K: Kernel> Engine<K> {
         if source.suppressed {
             return Err(SprockyError::new("suppressed_reference", format!("sketch '{sketch}' is suppressed")).hint("unsuppress the sketch, or suppress this feature too"));
         }
-        let FeatureKind::Sketch { plane, profiles } = &source.kind else { unreachable!("validated as sketch") };
+        let FeatureKind::Sketch { plane, profiles, geometry } = &source.kind else { unreachable!("validated as sketch") };
+        let derived;
+        let profiles = match geometry {
+            Some(geometry) => {
+                derived = sketch::profiles(geometry).map_err(|m| SprockyError::new("no_profile", format!("sketch '{sketch}': {m}")))?;
+                &derived
+            }
+            None => profiles,
+        };
         let frame = plane.frame()?;
         let direction = if *reverse { scale(frame.normal, -1.0) } else { frame.normal };
 

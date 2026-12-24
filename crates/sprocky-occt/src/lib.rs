@@ -1,6 +1,6 @@
 //! The Open CASCADE backend. All OCCT-specific code lives in this one crate.
 
-use sprocky_core::{BodyProps, BoolOp, Frame, Kernel, Loop, Profile, Segment, Vec2, Vec3};
+use sprocky_core::{BodyProps, BoolOp, Frame, Kernel, Loop, Profile, RenderMesh, Segment, Vec2, Vec3};
 use cadrum::{Boundary, DVec3, Edge, SceneOption, Solid, Tessellation};
 use std::io::Write;
 
@@ -107,6 +107,37 @@ impl Kernel for OcctKernel {
             faces: solid.iter_face().count(),
             edges: solid.iter_edge().count(),
         }
+    }
+
+    fn tessellate(&self, solid: &Solid, tolerance: f64) -> Result<RenderMesh, String> {
+        let options = Tessellation { deflection_linear: tolerance, deflection_angular: 0.2, relative_linear: false };
+        let mesh = Solid::mesh([solid], options).map_err(|e| format!("{e:?}"))?;
+        let f = |v: &DVec3| [v.x as f32, v.y as f32, v.z as f32];
+        // Number faces 0, 1, 2... in the order they first appear.
+        let mut face_index = std::collections::HashMap::new();
+        let triangle_faces = mesh
+            .face_ids
+            .iter()
+            .map(|id| {
+                let next = face_index.len() as u32;
+                *face_index.entry(*id).or_insert(next)
+            })
+            .collect();
+        // Edge polylines are separated by NaN points; turn them into plain segments.
+        let mut edges = Vec::new();
+        for pair in mesh.edges.windows(2) {
+            if !pair[0].is_nan() && !pair[1].is_nan() {
+                edges.push(f(&pair[0]));
+                edges.push(f(&pair[1]));
+            }
+        }
+        Ok(RenderMesh {
+            positions: mesh.vertices.iter().map(f).collect(),
+            normals: mesh.normals.iter().map(f).collect(),
+            indices: mesh.indices.iter().map(|i| *i as u32).collect(),
+            triangle_faces,
+            edges,
+        })
     }
 
     fn write_stl(&self, solid: &Solid, tolerance: f64, mut out: &mut dyn Write) -> Result<(), String> {

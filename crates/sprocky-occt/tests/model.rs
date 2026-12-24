@@ -167,3 +167,48 @@ fn save_open_round_trip_and_state_lists_features() {
     assert!(ok(&mut fresh, r#"{"cmd":"undo"}"#).features.is_none());
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn constrained_sketch_is_solved_then_extruded() {
+    let mut e = Engine::new(OcctKernel);
+    // A roughly drawn rectangle with a circle inside, pinned down by constraints.
+    let r = ok(&mut e, r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","geometry":{
+        "points":[{"id":1,"at":[1,-1]},{"id":2,"at":[37,2]},{"id":3,"at":[42,28]},{"id":4,"at":[-2,33]},{"id":5,"at":[18,13]}],
+        "curves":[{"id":1,"type":"line","a":1,"b":2},{"id":2,"type":"line","a":2,"b":3},{"id":3,"type":"line","a":3,"b":4},{"id":4,"type":"line","a":4,"b":1},
+                  {"id":5,"type":"circle","center":5,"radius":4}],
+        "constraints":[{"id":1,"type":"coincident","a":1,"b":0},{"id":2,"type":"horizontal","line":1},{"id":3,"type":"vertical","line":2},
+                       {"id":4,"type":"horizontal","line":3},{"id":5,"type":"vertical","line":4},
+                       {"id":6,"type":"distance","a":1,"b":2,"value":40},{"id":7,"type":"distance","a":2,"b":3,"value":30},
+                       {"id":8,"type":"diameter","circle":5,"value":10},
+                       {"id":9,"type":"horizontal_distance","a":0,"b":5,"value":20},{"id":10,"type":"vertical_distance","a":0,"b":5,"value":15}]}}}"#);
+    let report = r.sketch.expect("sketch report");
+    assert_eq!(report.dof, 0, "{report:?}");
+    let r = ok(&mut e, r#"{"cmd":"add","feature":{"id":"pad","type":"extrude","sketch":"s","extent":{"type":"blind","distance":10}}}"#);
+    let body = r.state.body.unwrap();
+    assert!(close(body.volume, 40.0 * 30.0 * 10.0 - PI * 25.0 * 10.0), "volume {}", body.volume);
+    assert_eq!(body.faces, 7);
+
+    // Conflicting dimension: rejected, model unchanged.
+    let r = send(&mut e, r#"{"cmd":"add","feature":{"id":"bad","type":"sketch","plane":"xy","geometry":{
+        "points":[{"id":1,"at":[0,0]},{"id":2,"at":[10,0]}],"curves":[{"id":1,"type":"line","a":1,"b":2}],
+        "constraints":[{"id":1,"type":"distance","a":1,"b":2,"value":10},{"id":2,"type":"distance","a":1,"b":2,"value":12}]}}}"#);
+    assert_eq!(r.error.unwrap().code, "sketch_over_defined");
+    assert_eq!(e.features().len(), 2);
+
+    // An open outline is fine as a sketch, but cannot be extruded.
+    ok(&mut e, r#"{"cmd":"add","feature":{"id":"open","type":"sketch","plane":"xy","geometry":{
+        "points":[{"id":1,"at":[0,0]},{"id":2,"at":[10,0]}],"curves":[{"id":1,"type":"line","a":1,"b":2}]}}}"#);
+    let r = send(&mut e, r#"{"cmd":"add","feature":{"type":"extrude","sketch":"open","extent":{"type":"blind","distance":5}}}"#);
+    assert_eq!(r.error.unwrap().code, "no_profile");
+}
+
+#[test]
+fn tessellation_for_display() {
+    let mut e = Engine::new(OcctKernel);
+    plate(&mut e);
+    let mesh = e.render_mesh(0.05).unwrap().unwrap();
+    assert_eq!(mesh.indices.len(), 12 * 3); // a box is 12 triangles
+    assert_eq!(mesh.positions.len(), mesh.normals.len());
+    assert!(mesh.triangle_faces.len() == 12 && mesh.triangle_faces.iter().all(|f| *f < 6));
+    assert_eq!(mesh.edges.len(), 12 * 2); // 12 straight edges
+}

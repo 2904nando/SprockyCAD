@@ -1,5 +1,6 @@
-//! Headless SprockyCAD.
+//! SprockyCAD: the desktop app and its command-line tools in one binary.
 //!
+//!   sprocky                     open the app
 //!   sprocky run <script.json>   run a JSON array of commands, print one response per line
 //!   sprocky serve               read one JSON command per line on stdin, answer on stdout
 //!   sprocky version             show the version, commit and update channel
@@ -27,6 +28,7 @@ fn bad_command(engine: &Engine<OcctKernel>, e: serde_json::Error) -> Response {
         ok: false,
         error: Some(SprockyError::new("bad_command", e.to_string()).hint("see docs/AGENTS.md for the command format")),
         state: engine.state(),
+        sketch: None,
         features: None,
     }
 }
@@ -88,6 +90,10 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        [] | ["app"] => {
+            update::check_in_background();
+            finish(sprocky_app::run())
+        }
         ["version"] | ["--version"] | ["-V"] => {
             update::print_version();
             ExitCode::SUCCESS
@@ -101,7 +107,7 @@ fn main() -> ExitCode {
         ["channel", name] => finish(update::switch_channel(name)),
         _ => {
             eprintln!(
-                "usage:\n  sprocky run <script.json>\n  sprocky serve\n  sprocky version\n  sprocky update [--force]\n  sprocky channel [stable | main | preview/<name>]"
+                "usage:\n  sprocky                      open the app\n  sprocky run <script.json>\n  sprocky serve\n  sprocky version\n  sprocky update [--force]\n  sprocky channel [stable | main | preview/<name>]"
             );
             ExitCode::from(2)
         }

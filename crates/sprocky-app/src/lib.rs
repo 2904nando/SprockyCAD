@@ -1,0 +1,27 @@
+//! The SprockyCAD desktop application. `run` opens the window and returns when it closes.
+
+mod app;
+mod sketch_ui;
+mod theme;
+mod viewport;
+
+use eframe::egui;
+
+/// Save a frame as a PNG (used by screenshot mode).
+pub fn write_png(path: &std::path::Path, image: &egui::ColorImage) {
+    let file = std::fs::File::create(path).expect("create screenshot file");
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.width() as u32, image.height() as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().expect("write png header");
+    writer.write_image_data(image.as_raw()).expect("write png data");
+}
+
+pub fn run() -> Result<(), String> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_title("SprockyCAD").with_inner_size([1440.0, 900.0]).with_min_inner_size([960.0, 600.0]),
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+    eframe::run_native("SprockyCAD", options, Box::new(|cc| Ok(Box::new(app::App::new(cc))))).map_err(|e| format!("the window could not be opened: {e}"))
+}
