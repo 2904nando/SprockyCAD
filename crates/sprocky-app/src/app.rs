@@ -7,7 +7,8 @@
 //!   right panel  the inspector, only while something is being edited
 //!   status bar   what the current tool expects next, and facts about the body
 
-use crate::sketch_ui::{curve_outline, Relation, SketchSession, Tool};
+use crate::faces::{FaceMap, CURVED};
+use crate::sketch_ui::{curve_outline, PatternKind, Relation, SketchSession, Tool};
 use std::f32::consts::FRAC_PI_2;
 use crate::theme;
 use crate::viewport::{iso_rotation, Camera, SceneRenderer};
@@ -44,8 +45,13 @@ pub enum Action {
     ViewRight,
     ViewIso,
     ToggleProjection,
+    NormalTo,
+    ToggleTheme,
     Tool(Tool),
     Relate(Relation),
+    Mirror,
+    PatternLinear,
+    PatternCircular,
     Construction,
     DeleteInSketch,
     FinishSketch,
@@ -71,6 +77,10 @@ const ALL_ACTIONS: &[Action] = &[
     Action::Tool(Tool::Arc3),
     Action::Tool(Tool::Polygon),
     Action::Tool(Tool::Slot),
+    Action::Tool(Tool::Fillet),
+    Action::Mirror,
+    Action::PatternLinear,
+    Action::PatternCircular,
     Action::Tool(Tool::Dimension),
     Action::Relate(Relation::Horizontal),
     Action::Relate(Relation::Vertical),
@@ -80,6 +90,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::Relate(Relation::Equal),
     Action::Relate(Relation::Tangent),
     Action::Relate(Relation::Midpoint),
+    Action::Relate(Relation::Symmetric),
     Action::Relate(Relation::Fix),
     Action::Construction,
     Action::FinishSketch,
@@ -94,7 +105,9 @@ const ALL_ACTIONS: &[Action] = &[
     Action::ViewTop,
     Action::ViewRight,
     Action::ViewIso,
+    Action::NormalTo,
     Action::ToggleProjection,
+    Action::ToggleTheme,
     Action::New,
     Action::Open,
     Action::Save,
@@ -113,7 +126,6 @@ const TOOL_GROUPS: &[(&str, &[Tool])] = &[
     ("Arc", &[Tool::Arc, Tool::TangentArc, Tool::Arc3]),
     ("Polygon", &[Tool::Polygon]),
     ("Slot", &[Tool::Slot]),
-    ("Dimension", &[Tool::Dimension]),
 ];
 
 /// The three planes every part starts with.
@@ -121,7 +133,7 @@ fn origin_planes() -> [(Plane, &'static str, Action); 3] {
     [(Plane::Xy, "Front", Action::SketchFront), (Plane::Xz, "Top", Action::SketchTop), (Plane::Yz, "Right", Action::SketchRight)]
 }
 
-const RELATIONS: &[Relation] = &[Relation::Horizontal, Relation::Vertical, Relation::Coincident, Relation::Parallel, Relation::Perpendicular, Relation::Equal, Relation::Tangent, Relation::Midpoint, Relation::Fix];
+const RELATIONS: &[Relation] = &[Relation::Horizontal, Relation::Vertical, Relation::Coincident, Relation::Parallel, Relation::Perpendicular, Relation::Equal, Relation::Tangent, Relation::Midpoint, Relation::Symmetric, Relation::Fix];
 
 impl Action {
     /// Icon and name. Every button, menu and the command search read these, so a command looks the same everywhere.
@@ -163,6 +175,13 @@ impl Action {
             Action::Tool(Tool::Arc3) => (icon::BEZIER_CURVE, "3-point arc"),
             Action::Tool(Tool::Polygon) => (icon::HEXAGON, "Polygon"),
             Action::Tool(Tool::Slot) => (icon::PILL, "Slot"),
+            Action::Tool(Tool::Fillet) => (icon::ARROW_ELBOW_DOWN_RIGHT, "Sketch fillet"),
+            Action::Mirror => (icon::FLIP_HORIZONTAL, "Mirror"),
+            Action::PatternLinear => (icon::DOTS_THREE, "Linear pattern"),
+            Action::PatternCircular => (icon::CIRCLES_THREE, "Circular pattern"),
+            Action::NormalTo => (icon::CUBE_FOCUS, "Normal to"),
+            Action::ToggleTheme => (icon::MOON, "Dark / light theme"),
+            Action::Relate(Relation::Symmetric) => (icon::FLIP_HORIZONTAL, "Symmetric"),
             Action::Tool(Tool::Dimension) => (icon::RULER, "Dimension"),
             Action::Relate(Relation::Horizontal) => (icon::MINUS, "Horizontal"),
             Action::Relate(Relation::Vertical) => (icon::MINUS, "Vertical"),
@@ -202,6 +221,8 @@ impl Action {
             Action::ViewRight => key(Key::Num3),
             Action::ViewIso => key(Key::Num0),
             Action::ToggleProjection => key(Key::P),
+            Action::NormalTo => key(Key::N),
+            Action::Mirror => key(Key::M),
             Action::DeleteSelected | Action::DeleteInSketch => key(Key::Delete),
             Action::Tool(Tool::Line) => key(Key::L),
             Action::Tool(Tool::Rectangle) => key(Key::R),
@@ -232,6 +253,8 @@ struct Toast {
 /// A feature open in the inspector. Changes preview live and are kept or dropped as one step.
 struct FeatureEdit {
     draft: Feature,
+    /// Put the keyboard in the distance box as soon as the panel opens.
+    focus: bool,
     checkpoint: usize,
     error: Option<SprockyError>,
 }
@@ -259,6 +282,13 @@ pub struct App {
     selected_plane: Option<usize>,
     hover_plane: Option<usize>,
     tree_hover_plane: Option<usize>,
+    /// The flat faces of the body, for pointing at and sketching on.
+    faces: FaceMap,
+    hover_face: Option<u32>,
+    selected_face: Option<u32>,
+    /// Features whose children are showing in the tree.
+    expanded: std::collections::HashSet<String>,
+    ctx: egui::Context,
     /// The variant last used in each toolbar group.
     group_choice: Vec<Tool>,
     toasts: Vec<Toast>,
@@ -272,7 +302,7 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::apply(&cc.egui_ctx);
+        theme::init(&cc.egui_ctx);
         let render = cc.wgpu_render_state.clone();
         let scene = render.as_ref().map(|r| SceneRenderer::new(&r.device));
         Self {
@@ -291,6 +321,11 @@ impl App {
             selected_plane: None,
             hover_plane: None,
             tree_hover_plane: None,
+            faces: FaceMap::default(),
+            hover_face: None,
+            selected_face: None,
+            expanded: Default::default(),
+            ctx: cc.egui_ctx.clone(),
             group_choice: TOOL_GROUPS.iter().map(|g| g.1[0]).collect(),
             toasts: vec![],
             palette: None,
@@ -335,8 +370,11 @@ impl App {
             })
             .unwrap_or(0.05);
         let mesh = self.engine.render_mesh(tolerance).and_then(Result::ok);
+        self.faces = mesh.as_ref().map(FaceMap::build).unwrap_or_default();
+        self.hover_face = None;
+        self.selected_face = None;
         if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
-            scene.set_mesh(&render.device, mesh.as_ref());
+            scene.set_mesh(&render.device, mesh.as_ref(), &self.faces.triangle_face);
             self.camera.scene = scene.bounds.unwrap_or((Vec3::ZERO, 100.0));
         }
         self.scene_dirty = true;
@@ -381,6 +419,10 @@ impl App {
             Action::Cut => !busy && !self.sketch_ids().is_empty() && self.has_body(),
             Action::EditSelected | Action::DeleteSelected | Action::ToggleSuppress => !busy && self.selected.is_some(),
             Action::Tool(_) | Action::FinishSketch | Action::CancelSketch => sketching,
+            Action::Mirror => self.sketch.as_ref().is_some_and(|s| s.can_mirror()),
+            Action::PatternLinear | Action::PatternCircular => self.sketch.as_ref().is_some_and(|s| s.can_pattern()),
+            Action::NormalTo => sketching || self.selected_face.is_some() || self.selected_plane.is_some(),
+            Action::ToggleTheme => true,
             Action::Relate(r) => self.sketch.as_ref().is_some_and(|s| s.can_relate(r)),
             Action::Construction => self.sketch.as_ref().is_some_and(|s| s.has_curve_selected()),
             Action::DeleteInSketch => self.sketch.as_ref().is_some_and(|s| !s.selection.is_empty()),
@@ -452,11 +494,27 @@ impl App {
                 }
             },
             Action::Palette => self.palette = Some(Palette { query: String::new(), index: 0, focus: true }),
-            Action::Sketch => match self.selected_plane {
-                // A plane is already chosen: go straight in. Otherwise ask for one.
-                Some(i) => self.start_sketch(None, origin_planes()[i].0.clone(), SketchGeometry::default()),
-                None => self.plane_pick = !self.plane_pick,
+            Action::Sketch => match (self.selected_face.and_then(|f| self.faces.sketch_plane(f)), self.selected_plane) {
+                // A face or plane is already chosen: go straight in. Otherwise ask for one.
+                (Some(plane), _) => self.start_sketch(None, plane, SketchGeometry::default()),
+                (None, Some(i)) => self.start_sketch(None, origin_planes()[i].0.clone(), SketchGeometry::default()),
+                (None, None) => self.plane_pick = !self.plane_pick,
             },
+            Action::NormalTo => self.normal_to(),
+            Action::ToggleTheme => {
+                theme::set_dark(&self.ctx, !theme::is_dark());
+                self.refresh_mesh();
+            }
+            Action::Mirror => {
+                if let Some(s) = &mut self.sketch {
+                    s.mirror_selection();
+                }
+            }
+            Action::PatternLinear | Action::PatternCircular => {
+                if let Some(s) = &mut self.sketch {
+                    s.start_pattern(if action == Action::PatternLinear { PatternKind::Linear } else { PatternKind::Circular });
+                }
+            }
             Action::SketchFront => self.start_sketch(None, Plane::Xy, SketchGeometry::default()),
             Action::SketchTop => self.start_sketch(None, Plane::Xz, SketchGeometry::default()),
             Action::SketchRight => self.start_sketch(None, Plane::Yz, SketchGeometry::default()),
@@ -513,6 +571,22 @@ impl App {
         }
     }
 
+    /// Look straight at the sketch, or at the selected face or plane. Asking
+    /// again while already there looks at it from behind instead.
+    fn normal_to(&mut self) {
+        let plane = match (&self.sketch, self.selected_face, self.selected_plane) {
+            (Some(s), _, _) => Some(s.plane.clone()),
+            (None, Some(f), _) => self.faces.sketch_plane(f),
+            (None, None, Some(i)) => Some(origin_planes()[i].0.clone()),
+            _ => None,
+        };
+        let Some(frame) = plane.and_then(|p| p.frame().ok()) else { return };
+        let v = |a: [f64; 3]| Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32);
+        let front = Quat::from_mat3(&Mat3::from_cols(v(frame.x), v(frame.y), v(frame.normal)));
+        let already = self.camera.rotation.dot(front).abs() > 0.9995;
+        self.camera.look(if already { front * Quat::from_rotation_y(std::f32::consts::PI) } else { front }, self.now);
+    }
+
     /// Frame the body (or a default area) in the view.
     fn fit(&mut self, rotation: Option<Quat>) {
         let (center, radius) = match (&self.sketch, self.scene.as_ref().and_then(|s| s.bounds)) {
@@ -529,11 +603,18 @@ impl App {
                 let f = &session.frame;
                 let v = |a: [f64; 3]| Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32);
                 let rotation = Quat::from_mat3(&Mat3::from_cols(v(f.x), v(f.y), v(f.normal)));
-                let (center, radius) = session.bounds();
+                // A new sketch on a part is framed around the part, since that is what it will be drawn against.
+                let (center, radius) = match self.scene.as_ref().and_then(|s| s.bounds).filter(|_| session.is_empty()) {
+                    Some(body) => body,
+                    None => session.bounds(),
+                };
                 self.camera.orthographic = true;
                 self.camera.frame(center, radius, Some(rotation), self.now);
                 self.sketch = Some(session);
                 self.selected = None;
+                self.selected_face = None;
+                self.hover_face = None;
+                self.scene_dirty = true;
                 self.selected_plane = None;
                 self.plane_pick = false;
             }
@@ -564,6 +645,7 @@ impl App {
         let Some(sketch) = self.selected.clone().filter(|s| sketches.contains(s)).or_else(|| sketches.last().cloned()) else { return };
         let id = self.fresh_name(if op == Op::Cut { "Cut" } else { "Extrude" });
         let checkpoint = self.engine.checkpoint();
+        let volume_before = self.engine.state().body.map(|b| b.volume);
         // Try the likeliest settings first; a cut usually goes through, one way or the other.
         let attempts: Vec<(Extent, bool)> = match op {
             Op::Cut => vec![(Extent::ThroughAll, false), (Extent::ThroughAll, true), (Extent::Blind { distance: 5.0 }, true), (Extent::Blind { distance: 5.0 }, false)],
@@ -573,12 +655,19 @@ impl App {
         for (extent, reverse) in attempts {
             let draft = Feature { id: id.clone(), suppressed: false, kind: FeatureKind::Extrude { sketch: sketch.clone(), extent, op, reverse } };
             let response = self.engine.apply(Command::Add { feature: draft.clone() });
+            // A cut that goes the wrong way succeeds but removes nothing: try the next way.
+            let unchanged = op == Op::Cut && matches!((volume_before, response.state.body.as_ref().map(|b| b.volume)), (Some(a), Some(b)) if (a - b).abs() < 1e-9);
+            if response.error.is_none() && unchanged {
+                let _ = self.engine.rollback(checkpoint);
+                last_error = Some(SprockyError { hint: Some("The sketch may lie outside the body.".into()), ..SprockyError::new("cut_removes_nothing", "This cut does not remove any material.") });
+                continue;
+            }
             match response.error {
                 None => {
                     self.modified = true;
                     self.refresh_mesh();
                     self.selected = Some(id);
-                    self.editing = Some(FeatureEdit { draft, checkpoint, error: None });
+                    self.editing = Some(FeatureEdit { draft, focus: true, checkpoint, error: None });
                     return;
                 }
                 Some(e) => last_error = Some(e),
@@ -592,7 +681,7 @@ impl App {
     fn edit_selected(&mut self) {
         let Some(feature) = self.selected.as_ref().and_then(|id| self.engine.features().iter().find(|f| &f.id == id)).cloned() else { return };
         match &feature.kind {
-            FeatureKind::Extrude { .. } => self.editing = Some(FeatureEdit { draft: feature, checkpoint: self.engine.checkpoint(), error: None }),
+            FeatureKind::Extrude { .. } => self.editing = Some(FeatureEdit { draft: feature, focus: true, checkpoint: self.engine.checkpoint(), error: None }),
             FeatureKind::Sketch { plane, geometry: Some(geometry), .. } => self.start_sketch(Some(feature.id.clone()), plane.clone(), geometry.clone()),
             FeatureKind::Sketch { .. } => self.toast(ToastKind::Info, "This sketch was written as fixed outlines.", Some("Only sketches drawn in the app, or given as geometry, can be edited here.".into())),
         }
@@ -655,6 +744,8 @@ impl App {
             } else {
                 self.selected = None;
                 self.selected_plane = None;
+                self.selected_face = None;
+                self.scene_dirty = true;
             }
         }
         if enter && self.editing.is_some() {
@@ -662,21 +753,37 @@ impl App {
         }
     }
 
-    fn tool_button(&mut self, ui: &mut egui::Ui, action: Action, label: bool, active: bool) {
-        let (glyph, name) = action.info();
-        let enabled = self.enabled(action);
-        let text = if label { format!("{glyph}  {name}") } else { glyph.to_string() };
-        let mut button = egui::Button::new(RichText::new(text).size(if label { 13.5 } else { 16.0 })).selected(active).min_size(egui::vec2(theme::HIT, theme::HIT));
-        if !active {
-            button = button.fill(Color32::TRANSPARENT);
-        }
+    /// One command as a toolbar button. `name` is the short label under the icon.
+    fn bar_action(&mut self, ui: &mut egui::Ui, action: Action, name: &str, labels: bool, active: bool, tint: Option<Color32>) {
+        let (glyph, full) = action.info();
         let tip = match action.shortcut() {
-            Some(s) => format!("{name}  ({})", ui.ctx().format_shortcut(&s)),
-            None => name.to_string(),
+            Some(s) => format!("{full}  ({})", ui.ctx().format_shortcut(&s)),
+            None => full.to_string(),
         };
-        if ui.add_enabled(enabled, button).on_hover_text(tip).clicked() {
+        if bar_button(ui, glyph, labels.then_some(name), active, self.enabled(action), tint).on_hover_text(tip).clicked() {
             self.pending.push(action);
         }
+    }
+
+    /// The small arrow beside a toolbar button, holding its variants.
+    fn bar_more(&mut self, ui: &mut egui::Ui, what: &str, actions: &[Action]) {
+        ui.add_space(-2.0);
+        ui.scope(|ui| {
+            let visuals = ui.visuals_mut();
+            visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+            visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+            visuals.widgets.open.bg_stroke = Stroke::NONE;
+            ui.spacing_mut().button_padding = egui::vec2(2.0, 14.0);
+            ui.menu_button(RichText::new(icon::CARET_DOWN).size(9.0).color(theme::muted()), |ui| {
+                ui.set_min_width(210.0);
+                for action in actions {
+                    self.menu_item(ui, *action);
+                }
+            })
+            .response
+            .on_hover_text(format!("More {what} tools"));
+        });
     }
 
     fn menu_item(&mut self, ui: &mut egui::Ui, action: Action) {
@@ -693,171 +800,199 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.menu_button(RichText::new(icon::LIST).size(17.0), |ui| {
-                ui.set_min_width(230.0);
-                for a in [Action::New, Action::Open, Action::Save, Action::SaveAs] {
-                    self.menu_item(ui, a);
-                }
-                ui.separator();
-                for a in [Action::ExportStl, Action::ExportStep] {
-                    self.menu_item(ui, a);
-                }
-                ui.separator();
-                for a in [Action::Fit, Action::ViewFront, Action::ViewTop, Action::ViewRight, Action::ViewIso, Action::ToggleProjection] {
-                    self.menu_item(ui, a);
-                }
-            })
-            .response
-            .on_hover_text("Menu");
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.scope(|ui| {
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+                ui.menu_button(RichText::new(icon::LIST).size(18.0), |ui| {
+                    ui.set_min_width(230.0);
+                    for a in [Action::New, Action::Open, Action::Save, Action::SaveAs] {
+                        self.menu_item(ui, a);
+                    }
+                    ui.separator();
+                    for a in [Action::ExportStl, Action::ExportStep] {
+                        self.menu_item(ui, a);
+                    }
+                    ui.separator();
+                    for a in [Action::Fit, Action::ViewFront, Action::ViewTop, Action::ViewRight, Action::ViewIso, Action::NormalTo, Action::ToggleProjection] {
+                        self.menu_item(ui, a);
+                    }
+                    ui.separator();
+                    self.menu_item(ui, Action::ToggleTheme);
+                })
+                .response
+                .on_hover_text("Menu");
+            });
             ui.add_space(4.0);
-            ui.label(RichText::new(self.title()).color(theme::MUTED));
-            ui.add_space(10.0);
-            ui.add(egui::Separator::default().vertical().spacing(8.0));
-            ui.add_space(6.0);
+            ui.label(RichText::new(self.title()).color(theme::muted()));
+            ui.add_space(8.0);
+            bar_rule(ui);
 
             if let Some(tool) = self.sketch.as_ref().map(|s| s.tool) {
                 // Names fit on a normal window; on a narrow one the icons carry it.
-                let labels = ui.available_width() > 1110.0;
+                let labels = ui.available_width() > 1010.0;
+                self.bar_action(ui, Action::FinishSketch, "Finish", labels, false, Some(theme::good()));
+                self.bar_action(ui, Action::CancelSketch, "Cancel", labels, false, Some(theme::bad()));
+                bar_rule(ui);
                 for (i, (name, tools)) in TOOL_GROUPS.iter().enumerate() {
                     if tools.contains(&tool) {
                         self.group_choice[i] = tool;
                     }
                     let shown = self.group_choice[i];
-                    let action = Action::Tool(shown);
-                    let (glyph, full) = action.info();
-                    let text = if labels { format!("{glyph}  {name}") } else { glyph.to_string() };
-                    let mut button = egui::Button::new(RichText::new(text).size(if labels { 13.5 } else { 16.0 })).selected(tool == shown).min_size(egui::vec2(theme::HIT, theme::HIT));
-                    if tool != shown {
-                        button = button.fill(Color32::TRANSPARENT);
-                    }
-                    let tip = match action.shortcut() {
-                        Some(s) => format!("{full}  ({})", ui.ctx().format_shortcut(&s)),
-                        None => full.to_string(),
-                    };
-                    if ui.add(button).on_hover_text(tip).clicked() {
-                        self.pending.push(action);
-                    }
+                    self.bar_action(ui, Action::Tool(shown), name, labels, tool == shown, None);
                     if tools.len() > 1 {
-                        // The arrow belongs to the button beside it, so it sits tight against it with no box of its own.
-                        ui.add_space(-4.0);
-                        ui.scope(|ui| {
-                            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                            ui.spacing_mut().button_padding.x = 3.0;
-                            ui.menu_button(RichText::new(icon::CARET_DOWN).size(10.0).color(theme::MUTED), |ui| {
-                                ui.set_min_width(210.0);
-                                for t in tools.iter() {
-                                    self.menu_item(ui, Action::Tool(*t));
-                                }
-                            })
-                            .response
-                            .on_hover_text(format!("More {} tools", name.to_lowercase()));
-                        });
+                        let variants: Vec<Action> = tools.iter().map(|t| Action::Tool(*t)).collect();
+                        self.bar_more(ui, &name.to_lowercase(), &variants);
                     }
-                    if i == 0 || i == TOOL_GROUPS.len() - 2 {
-                        ui.add(egui::Separator::default().vertical().spacing(8.0));
+                    if i == 0 {
+                        bar_rule(ui);
                     }
                 }
+                bar_rule(ui);
+                self.bar_action(ui, Action::Tool(Tool::Fillet), "Fillet", labels, tool == Tool::Fillet, None);
+                self.bar_action(ui, Action::Mirror, "Mirror", labels, false, None);
+                let circular = self.sketch.as_ref().and_then(|s| s.pattern.as_ref()).is_some_and(|p| p.kind == PatternKind::Circular);
+                let patterning = self.sketch.as_ref().is_some_and(|s| s.pattern.is_some());
+                self.bar_action(ui, if circular { Action::PatternCircular } else { Action::PatternLinear }, "Pattern", labels, patterning, None);
+                self.bar_more(ui, "pattern", &[Action::PatternLinear, Action::PatternCircular]);
+                bar_rule(ui);
+                self.bar_action(ui, Action::Tool(Tool::Dimension), "Dimension", labels, tool == Tool::Dimension, None);
             } else {
-                self.tool_button(ui, Action::Sketch, true, self.plane_pick);
-                self.tool_button(ui, Action::Extrude, true, false);
-                self.tool_button(ui, Action::Cut, true, false);
+                self.bar_action(ui, Action::Sketch, "Sketch", true, self.plane_pick, None);
+                bar_rule(ui);
+                self.bar_action(ui, Action::Extrude, "Extrude", true, false, None);
+                self.bar_action(ui, Action::Cut, "Cut", true, false, None);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 2.0;
                 let shortcut = ui.ctx().format_shortcut(&Action::Palette.shortcut().expect("has a shortcut"));
-                let search = egui::Button::new(RichText::new(format!("{}  Search commands   {shortcut}", icon::MAGNIFYING_GLASS)).color(theme::MUTED)).min_size(egui::vec2(0.0, theme::HIT));
-                if ui.add(search).clicked() {
+                if bar_button(ui, icon::MAGNIFYING_GLASS, None, false, true, Some(theme::muted())).on_hover_text(format!("Search commands  ({shortcut})")).clicked() {
                     self.pending.push(Action::Palette);
                 }
-                ui.add_space(6.0);
-                self.tool_button(ui, Action::Redo, false, false);
-                self.tool_button(ui, Action::Undo, false, false);
+                self.bar_action(ui, Action::Redo, "", false, false, None);
+                self.bar_action(ui, Action::Undo, "", false, false, None);
             });
         });
     }
 
+    /// One line of the tree. Returns the row's response and whether its arrow was clicked.
+    #[allow(clippy::too_many_arguments)]
+    fn tree_row(ui: &mut egui::Ui, depth: usize, open: Option<bool>, glyph: &str, name: &str, fill: Option<Color32>, dimmed: bool, interactive: bool) -> (egui::Response, bool) {
+        let (row, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), theme::ROW), if interactive { Sense::click() } else { Sense::hover() });
+        let inner = row.shrink2(egui::vec2(4.0, 0.5));
+        if let Some(fill) = fill {
+            ui.painter().rect_filled(inner, theme::RADIUS, fill);
+        } else if interactive && response.hovered() {
+            ui.painter().rect_filled(inner, theme::RADIUS, theme::hover());
+        }
+        let x = inner.left() + 6.0 + depth as f32 * 16.0;
+        let y = inner.center().y;
+        let arrow = Rect::from_center_size(Pos2::new(x + 6.0, y), egui::vec2(16.0, theme::ROW));
+        if let Some(open) = open {
+            ui.painter().text(arrow.center(), Align2::CENTER_CENTER, if open { icon::CARET_DOWN } else { icon::CARET_RIGHT }, FontId::proportional(10.0), theme::muted());
+        }
+        let ink = if dimmed { theme::faint() } else { theme::text() };
+        ui.painter().text(Pos2::new(x + 18.0, y), Align2::LEFT_CENTER, glyph, FontId::proportional(15.0), if dimmed { theme::faint() } else { theme::muted() });
+        ui.painter().text(Pos2::new(x + 40.0, y), Align2::LEFT_CENTER, name, FontId::proportional(13.0), ink);
+        let on_arrow = open.is_some() && response.clicked() && response.interact_pointer_pos().is_some_and(|p| arrow.contains(p));
+        (response, on_arrow)
+    }
+
+    /// The left panel: the origin planes, then the features in the order they
+    /// were built. A feature holds the sketch it was made from; open it with
+    /// its arrow to reach the sketch.
     fn feature_tree(&mut self, ui: &mut egui::Ui) {
         let locked = self.sketch.is_some() || self.editing.is_some();
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.label(RichText::new("PLANES").size(11.0).color(theme::FAINT).strong());
-        });
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         self.tree_hover_plane = None;
         let sketch_plane = self.sketch.as_ref().map(|s| s.plane.clone());
         for (i, (plane, name, sketch_on)) in origin_planes().into_iter().enumerate() {
-            let (row, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), theme::HIT), if locked { Sense::hover() } else { Sense::click() });
-            let inner = row.shrink2(egui::vec2(6.0, 1.0));
-            let in_use = sketch_plane.as_ref() == Some(&plane);
-            if self.selected_plane == Some(i) {
-                ui.painter().rect_filled(inner, theme::RADIUS, theme::SELECT.gamma_multiply(0.22));
-            } else if in_use {
-                ui.painter().rect_filled(inner, theme::RADIUS, theme::ACCENT.gamma_multiply(0.20));
-            } else if response.hovered() {
-                ui.painter().rect_filled(inner, theme::RADIUS, theme::HOVER);
-            }
+            let fill = if self.selected_plane == Some(i) {
+                Some(theme::accent_wash())
+            } else if sketch_plane.as_ref() == Some(&plane) {
+                Some(theme::accent_wash())
+            } else {
+                None
+            };
+            let (response, _) = Self::tree_row(ui, 0, None, icon::PARALLELOGRAM, &format!("{name} plane"), fill, false, !locked);
             if response.hovered() && !locked {
                 self.tree_hover_plane = Some(i);
             }
-            ui.painter().text(inner.left_center() + egui::vec2(10.0, 0.0), Align2::LEFT_CENTER, icon::PARALLELOGRAM, FontId::proportional(15.0), theme::MUTED);
-            ui.painter().text(inner.left_center() + egui::vec2(34.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.5), theme::TEXT);
             if response.double_clicked() {
                 self.pending.push(sketch_on);
             } else if response.clicked() {
                 self.selected_plane = if self.selected_plane == Some(i) { None } else { Some(i) };
                 self.selected = None;
+                self.selected_face = None;
+                self.scene_dirty = true;
             }
             response.on_hover_text("Click to select, double-click to sketch on it").context_menu(|ui| {
                 ui.set_min_width(200.0);
                 self.menu_item(ui, sketch_on);
             });
         }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.label(RichText::new("MODEL").size(11.0).color(theme::FAINT).strong());
-        });
         ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(2.0);
+
         let features: Vec<Feature> = self.engine.features().to_vec();
+        let sketch_of = |f: &Feature| match &f.kind {
+            FeatureKind::Extrude { sketch, .. } => Some(sketch.clone()),
+            FeatureKind::Sketch { .. } => None,
+        };
+        let absorbed: Vec<String> = features.iter().filter_map(sketch_of).collect();
+        let editing_id = self.editing.as_ref().map(|e| e.draft.id.clone()).or_else(|| self.sketch.as_ref().and_then(|s| s.feature_id.clone()));
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if features.is_empty() {
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
-                    ui.label(RichText::new("Features appear here as you build.").color(theme::FAINT).size(12.5));
+                    ui.label(RichText::new("Features appear here as you build.").color(theme::faint()).size(12.0));
                 });
             }
-            for feature in &features {
-                let selected = self.selected.as_deref() == Some(feature.id.as_str());
+            // (feature, depth, whether it has a child, shown open)
+            let mut rows: Vec<(&Feature, usize, Option<bool>)> = Vec::new();
+            for feature in features.iter().filter(|f| !absorbed.contains(&f.id)) {
+                let child = sketch_of(feature).and_then(|id| features.iter().find(|f| f.id == id));
+                // A feature opens by itself while its sketch is being edited or is selected.
+                let open = child.map(|c| self.expanded.contains(&feature.id) || editing_id.as_deref() == Some(c.id.as_str()) || self.selected.as_deref() == Some(c.id.as_str()));
+                rows.push((feature, 0, open));
+                if let (Some(child), Some(true)) = (child, open) {
+                    rows.push((child, 1, None));
+                }
+            }
+            for (feature, depth, open) in rows {
                 let glyph = match &feature.kind {
                     FeatureKind::Sketch { .. } => icon::PENCIL_SIMPLE,
                     FeatureKind::Extrude { op: Op::Cut, .. } => icon::SUBTRACT,
                     FeatureKind::Extrude { op: Op::Intersect, .. } => icon::INTERSECT,
                     FeatureKind::Extrude { .. } => icon::ARROW_FAT_LINE_UP,
                 };
-                let (row, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), theme::HIT), if locked { Sense::hover() } else { Sense::click() });
-                let inner = row.shrink2(egui::vec2(6.0, 1.0));
-                let being_edited = self.editing.as_ref().is_some_and(|e| e.draft.id == feature.id) || self.sketch.as_ref().is_some_and(|s| s.feature_id.as_deref() == Some(feature.id.as_str()));
-                if selected || being_edited {
-                    ui.painter().rect_filled(inner, theme::RADIUS, theme::ACCENT.gamma_multiply(if being_edited { 0.40 } else { 0.28 }));
-                } else if response.hovered() {
-                    ui.painter().rect_filled(inner, theme::RADIUS, theme::HOVER);
-                }
-                let color = if feature.suppressed { theme::FAINT } else { theme::TEXT };
-                ui.painter().text(inner.left_center() + egui::vec2(10.0, 0.0), Align2::LEFT_CENTER, glyph, FontId::proportional(15.0), if feature.suppressed { theme::FAINT } else { theme::MUTED });
-                ui.painter().text(inner.left_center() + egui::vec2(34.0, 0.0), Align2::LEFT_CENTER, &feature.id, FontId::proportional(13.5), color);
+                let fill = if editing_id.as_deref() == Some(feature.id.as_str()) {
+                    Some(theme::accent_wash())
+                } else if self.selected.as_deref() == Some(feature.id.as_str()) {
+                    Some(theme::accent_wash().gamma_multiply(0.75))
+                } else {
+                    None
+                };
+                let (response, on_arrow) = Self::tree_row(ui, depth, open, glyph, &feature.id, fill, feature.suppressed, !locked);
                 if feature.suppressed {
-                    ui.painter().text(inner.right_center() - egui::vec2(10.0, 0.0), Align2::RIGHT_CENTER, icon::EYE_SLASH, FontId::proportional(14.0), theme::FAINT);
+                    ui.painter().text(response.rect.right_center() - egui::vec2(12.0, 0.0), Align2::RIGHT_CENTER, icon::EYE_SLASH, FontId::proportional(13.0), theme::faint());
                 }
-                if response.clicked() {
-                    self.selected = Some(feature.id.clone());
-                    self.selected_plane = None;
-                }
-                if response.double_clicked() {
+                if on_arrow {
+                    if !self.expanded.remove(&feature.id) {
+                        self.expanded.insert(feature.id.clone());
+                    } else if self.selected.as_ref().is_some_and(|s| Some(s) == sketch_of(feature).as_ref()) {
+                        self.selected = Some(feature.id.clone()); // closing it puts the selection back on the feature
+                    }
+                } else if response.double_clicked() {
                     self.selected = Some(feature.id.clone());
                     self.pending.push(Action::EditSelected);
+                } else if response.clicked() {
+                    self.selected = Some(feature.id.clone());
+                    self.selected_plane = None;
+                    self.selected_face = None;
+                    self.scene_dirty = true;
                 }
                 response.context_menu(|ui| {
                     self.selected = Some(feature.id.clone());
@@ -870,48 +1005,86 @@ impl App {
         });
     }
 
+    /// A group in the side panel: a hairline, then its name.
     fn section(ui: &mut egui::Ui, title: &str) {
-        ui.add_space(12.0);
-        ui.label(RichText::new(title.to_uppercase()).size(11.0).color(theme::FAINT).strong());
+        ui.add_space(6.0);
+        ui.separator();
         ui.add_space(2.0);
+        ui.label(RichText::new(title).size(12.0).strong());
+        ui.add_space(2.0);
+    }
+
+    /// The top of the side panel: what is being edited, with accept and cancel
+    /// always in the same place. Returns `Some(true)` for accept.
+    fn inspector_header(ui: &mut egui::Ui, glyph: &str, title: &str, subtitle: &str, can_accept: bool, accept_tip: &str, cancel_tip: &str) -> Option<bool> {
+        let mut decision = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(glyph).size(17.0).color(theme::accent()));
+            ui.label(RichText::new(title).size(14.5).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let cancel = egui::Button::new(RichText::new(icon::X).size(15.0).color(theme::bad())).min_size(egui::vec2(30.0, theme::HIT));
+                if ui.add(cancel).on_hover_text(cancel_tip).clicked() {
+                    decision = Some(false);
+                }
+                let accept = egui::Button::new(RichText::new(icon::CHECK).size(15.0).color(theme::on_accent())).fill(theme::good()).stroke(Stroke::NONE).min_size(egui::vec2(36.0, theme::HIT));
+                if ui.add_enabled(can_accept, accept).on_hover_text(accept_tip).clicked() {
+                    decision = Some(true);
+                }
+            });
+        });
+        ui.label(RichText::new(subtitle).size(12.0).color(theme::muted()));
+        decision
     }
 
     fn sketch_inspector(&mut self, ui: &mut egui::Ui) {
         let Some(session) = &self.sketch else { return };
         let (status, color) = session.status_text();
         let count = session.selection.len();
-        ui.label(RichText::new(format!("{}  Sketch", icon::PENCIL_SIMPLE)).heading());
-        ui.add_space(4.0);
+        let place = match session.plane {
+            Plane::Xy => "Front plane",
+            Plane::Xz => "Top plane",
+            Plane::Yz => "Right plane",
+            Plane::Offset { .. } => "Offset plane",
+            Plane::Custom { .. } => "On a face",
+        };
+        let title = session.feature_id.clone().unwrap_or_else(|| "New sketch".into());
+        let finish_tip = format!("Finish the sketch  ({})", ui.ctx().format_shortcut(&Action::FinishSketch.shortcut().expect("has a shortcut")));
+        match Self::inspector_header(ui, icon::PENCIL_SIMPLE, &title, place, true, &finish_tip, "Leave without keeping the changes") {
+            Some(true) => self.pending.push(Action::FinishSketch),
+            Some(false) => self.pending.push(Action::CancelSketch),
+            None => {}
+        }
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
             let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 4.0, color);
             ui.label(RichText::new(status).color(color));
-        });
-        ui.label(RichText::new("Blue can still move. Black points and white lines are pinned down by relations and dimensions.").size(12.0).color(theme::FAINT));
+        })
+        .response
+        .on_hover_text("Blue geometry can still move. Black is pinned down by relations and dimensions.");
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if let Some(session) = self.sketch.as_mut().filter(|s| s.tool == Tool::Polygon) {
-                Self::section(ui, "Polygon");
-                ui.horizontal(|ui| {
-                    ui.label("Sides");
-                    ui.add(egui::DragValue::new(&mut session.polygon_sides).range(3..=40).speed(0.1));
-                });
+            if let Some(session) = self.sketch.as_mut().filter(|s| s.pattern.is_some() || matches!(s.tool, Tool::Polygon | Tool::Fillet)) {
+                ui.add_space(6.0);
+                ui.separator();
+                session.options_panel(ui);
             }
 
             Self::section(ui, "Add relation");
-            ui.label(RichText::new(if count == 0 { "Select lines, circles or points to relate them.".to_string() } else { format!("{count} selected") }).size(12.0).color(theme::MUTED));
-            ui.add_space(4.0);
-            egui::Grid::new("relations").num_columns(3).spacing([5.0, 5.0]).show(ui, |ui| {
+            ui.label(RichText::new(if count == 0 { "Select lines, circles or points to relate them.".to_string() } else { format!("{count} selected") }).size(12.0).color(theme::muted()));
+            ui.add_space(2.0);
+            egui::Grid::new("relations").num_columns(3).spacing([4.0, 4.0]).show(ui, |ui| {
                 for (i, relation) in RELATIONS.iter().enumerate() {
                     let action = Action::Relate(*relation);
                     let (_, name) = action.info();
-                    let width = (theme::INSPECTOR - 24.0 - 10.0) / 3.0 - 8.0;
+                    let width = (theme::INSPECTOR - 24.0 - 8.0) / 3.0 - 2.0;
                     let tip = match action.shortcut() {
                         Some(s) => format!("{name}  ({})", ui.ctx().format_shortcut(&s)),
                         None => name.to_string(),
                     };
                     let short = if *relation == Relation::Perpendicular { "Perpend." } else { name };
-                    if ui.add_enabled(self.enabled(action), egui::Button::new(RichText::new(short).size(12.5)).min_size(egui::vec2(width, theme::HIT - 2.0))).on_hover_text(tip).clicked() {
+                    if ui.add_enabled(self.enabled(action), egui::Button::new(RichText::new(short).size(12.0)).min_size(egui::vec2(width, theme::HIT - 2.0))).on_hover_text(tip).clicked() {
                         self.pending.push(action);
                     }
                     if i % 3 == 2 {
@@ -919,11 +1092,11 @@ impl App {
                     }
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 for action in [Action::Construction, Action::DeleteInSketch] {
                     let (glyph, name) = action.info();
-                    if ui.add_enabled(self.enabled(action), egui::Button::new(format!("{glyph}  {}", if action == Action::Construction { "Construction" } else { "Delete" }))).on_hover_text(name).clicked() {
+                    if ui.add_enabled(self.enabled(action), egui::Button::new(RichText::new(format!("{glyph}  {}", if action == Action::Construction { "Construction" } else { "Delete" })).size(12.0))).on_hover_text(name).clicked() {
                         self.pending.push(action);
                     }
                 }
@@ -941,16 +1114,21 @@ impl App {
         let Some(edit) = &mut self.editing else { return };
         let before = edit.draft.clone();
         let FeatureKind::Extrude { sketch, extent, op, reverse } = &mut edit.draft.kind else { return };
-        ui.label(RichText::new(format!("{}  {}", if *op == Op::Cut { icon::SUBTRACT } else { icon::ARROW_FAT_LINE_UP }, edit.draft.id)).heading());
+        let glyph = if *op == Op::Cut { icon::SUBTRACT } else { icon::ARROW_FAT_LINE_UP };
+        let what = match op {
+            Op::Add => "Extrude: adds material",
+            Op::Cut => "Extrude: removes material",
+            Op::Intersect => "Extrude: keeps what overlaps",
+        };
+        let mut decision = Self::inspector_header(ui, glyph, &edit.draft.id, what, edit.error.is_none(), "Keep the changes  (Enter)", "Discard the changes  (Esc)");
 
-        Self::section(ui, "Sketch");
+        Self::section(ui, "From");
         egui::ComboBox::from_id_salt("sketch").width(ui.available_width()).selected_text(sketch.clone()).show_ui(ui, |ui| {
             for s in &sketches {
                 ui.selectable_value(sketch, s.clone(), s);
             }
         });
-
-        Self::section(ui, "Operation");
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let width = (ui.available_width() - 8.0) / 3.0;
@@ -961,23 +1139,30 @@ impl App {
             }
         });
 
-        Self::section(ui, "Extent");
+        Self::section(ui, "Direction");
         let kind = |e: &Extent| match e {
             Extent::Blind { .. } => 0,
             Extent::Symmetric { .. } => 1,
             Extent::ThroughAll => 2,
             Extent::ThroughAllBoth => 3,
         };
-        let names = ["Blind", "Symmetric", "Through all", "Through all, both sides"];
+        let names = ["Blind", "Mid plane", "Through all", "Through all, both sides"];
         let mut choice = kind(extent);
         let distance = match extent {
             Extent::Blind { distance } | Extent::Symmetric { distance } => *distance,
             _ => 10.0,
         };
-        egui::ComboBox::from_id_salt("extent").width(ui.available_width()).selected_text(names[choice]).show_ui(ui, |ui| {
-            for (i, name) in names.iter().enumerate() {
-                ui.selectable_value(&mut choice, i, *name);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let flip = egui::Button::new(RichText::new(icon::ARROWS_DOWN_UP).size(15.0)).selected(*reverse).min_size(egui::vec2(30.0, theme::HIT));
+            if ui.add(flip).on_hover_text("Flip the direction").clicked() {
+                *reverse = !*reverse;
             }
+            egui::ComboBox::from_id_salt("extent").width(ui.available_width()).selected_text(names[choice]).show_ui(ui, |ui| {
+                for (i, name) in names.iter().enumerate() {
+                    ui.selectable_value(&mut choice, i, *name);
+                }
+            });
         });
         if choice != kind(extent) {
             *extent = match choice {
@@ -986,27 +1171,49 @@ impl App {
                 2 => Extent::ThroughAll,
                 _ => Extent::ThroughAllBoth,
             };
+            edit.focus = true;
         }
         if let Extent::Blind { distance } | Extent::Symmetric { distance } = extent {
-            ui.add_space(6.0);
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Distance").color(theme::MUTED));
+                ui.label(RichText::new("Distance").color(theme::muted()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add(egui::DragValue::new(distance).speed(0.25).range(0.001..=100_000.0).max_decimals(3).suffix(" mm").min_size(egui::vec2(110.0, theme::HIT)));
+                    let field = ui.add(
+                        egui::DragValue::new(distance)
+                            .speed(0.25)
+                            .range(0.001..=100_000.0)
+                            .custom_formatter(|v, _| crate::sketch_ui::format_value(v))
+                            .custom_parser(crate::sketch_ui::parse_value)
+                            .suffix(" mm")
+                            .update_while_editing(false)
+                            .min_size(egui::vec2(120.0, theme::HIT)),
+                    );
+                    // The distance is what you came here to type: the keyboard goes there first.
+                    if edit.focus {
+                        field.request_focus();
+                        ui.ctx().request_repaint();
+                        if field.has_focus() {
+                            edit.focus = false;
+                        }
+                    }
+                    // Enter in the box accepts the value and the feature in one go.
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        decision = Some(true);
+                    }
                 });
             });
+        } else {
+            edit.focus = false;
         }
-        ui.add_space(6.0);
-        ui.checkbox(reverse, "Reverse direction");
 
         let changed = edit.draft != before;
         if let Some(error) = &edit.error {
-            ui.add_space(12.0);
-            egui::Frame::new().fill(theme::BAD.gamma_multiply(0.12)).corner_radius(theme::RADIUS).inner_margin(10).show(ui, |ui| {
+            ui.add_space(10.0);
+            egui::Frame::new().fill(theme::bad().gamma_multiply(0.10)).stroke(Stroke::new(1.0, theme::bad().gamma_multiply(0.5))).corner_radius(theme::RADIUS).inner_margin(8).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(format!("{}  {}", icon::WARNING, error.message)).color(theme::BAD));
+                ui.label(RichText::new(format!("{}  {}", icon::WARNING, error.message)).color(theme::bad()));
                 if let Some(hint) = &error.hint {
-                    ui.label(RichText::new(hint).size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new(hint).size(12.0).color(theme::muted()));
                 }
             });
         }
@@ -1021,6 +1228,11 @@ impl App {
                 self.refresh_mesh();
             }
         }
+        if let Some(keep) = decision {
+            if !keep || self.editing.as_ref().is_some_and(|e| e.error.is_none()) {
+                self.finish_edit(keep);
+            }
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1029,26 +1241,26 @@ impl App {
             let hint = if let Some(s) = &self.sketch {
                 s.hint()
             } else if self.editing.is_some() {
-                "Adjust the values; the model updates as you type. Enter keeps the change, Esc discards it."
+                "Type a distance; the model updates as you go. Enter keeps the feature, Esc discards it."
             } else if self.plane_pick {
-                "Click a plane to sketch on it. Esc cancels."
-            } else if self.selected_plane.is_some() {
-                "Press S or the Sketch button to sketch on the selected plane."
+                "Click a plane or a flat face to sketch on it. Esc cancels."
+            } else if self.selected_plane.is_some() || self.selected_face.is_some() {
+                "Press S to sketch on it, or N to look straight at it."
             } else if self.engine.features().is_empty() {
                 "Double-click a plane to sketch on it. Drag to orbit, right-drag to pan, scroll to zoom."
             } else {
-                "Drag to orbit, right-drag to pan, scroll to zoom. Double-click a feature to edit it."
+                "Click a flat face or a plane to select it; double-click to sketch on it. Drag to orbit, right-drag to pan."
             };
-            ui.label(RichText::new(hint).size(12.0).color(theme::MUTED));
+            ui.label(RichText::new(hint).size(12.0).color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(4.0);
-                ui.label(RichText::new("mm").size(12.0).color(theme::FAINT));
+                ui.label(RichText::new("mm").size(12.0).color(theme::faint()));
                 if let Some(s) = &self.sketch {
                     let (text, color) = s.status_text();
                     ui.label(RichText::new(text).size(12.0).color(color));
                 } else if let Some(body) = self.engine.state().body {
                     let size: Vec<String> = (0..3).map(|k| crate::sketch_ui::format_value(((body.bbox_max[k] - body.bbox_min[k]) * 100.0).round() / 100.0)).collect();
-                    ui.label(RichText::new(format!("{} × {} × {}   ·   {:.2} cm³   ·   {} faces", size[0], size[1], size[2], body.volume / 1000.0, body.faces)).size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new(format!("{} × {} × {}   ·   {:.2} cm³   ·   {} faces", size[0], size[1], size[2], body.volume / 1000.0, body.faces)).size(12.0).color(theme::muted()));
                 }
             });
         });
@@ -1103,14 +1315,14 @@ impl App {
         let ppp = ui.ctx().pixels_per_point();
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
         if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
-            let texture = if self.scene_dirty || size != self.last_size { Some(scene.render(render, &self.camera, size, ppp, if sketching { 0.22 } else { 1.0 })) } else { scene.texture() };
+            let texture = if self.scene_dirty || size != self.last_size { Some(scene.render(render, &self.camera, size, ppp, if sketching { 0.22 } else { 1.0 }, [self.hover_face.filter(|_| !sketching), self.selected_face.filter(|_| !sketching)])) } else { scene.texture() };
             self.scene_dirty = false;
             self.last_size = size;
             if let Some(texture) = texture {
                 ui.painter().image(texture, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
         } else {
-            ui.painter().rect_filled(rect, 0.0, theme::VIEWPORT);
+            ui.painter().rect_filled(rect, 0.0, theme::viewport());
         }
 
         self.draw_sketch_features(ui, rect);
@@ -1121,8 +1333,41 @@ impl App {
                 self.toast(ToastKind::Bad, message, None);
             }
             self.sketch = Some(session);
-        } else {
-            self.planes(ui, rect, &response);
+        } else if self.editing.is_none() {
+            // What is under the pointer: a flat face of the body wins over a plane behind it.
+            let hit = response.hover_pos().filter(|_| !response.dragged()).and_then(|p| {
+                let (origin, dir) = self.camera.ray(p, rect);
+                self.faces.pick(origin, dir)
+            });
+            let face = hit.map(|h| h.0).filter(|f| *f != CURVED);
+            if face != self.hover_face {
+                self.hover_face = face;
+                self.scene_dirty = true;
+                ui.ctx().request_repaint();
+            }
+            let plane = self.planes(ui, rect, &response, hit.is_some());
+            let sketch_here = |app: &mut Self| match (face.and_then(|f| app.faces.sketch_plane(f)), plane) {
+                (Some(on_face), _) => app.start_sketch(None, on_face, SketchGeometry::default()),
+                (None, Some(i)) => app.pending.push(origin_planes()[i].2),
+                (None, None) => {}
+            };
+            if response.double_clicked() {
+                sketch_here(self);
+            } else if response.clicked() {
+                if self.plane_pick && (face.is_some() || plane.is_some()) {
+                    sketch_here(self);
+                } else if self.plane_pick && hit.is_some() {
+                    self.toast(ToastKind::Info, "That face is curved.", Some("A sketch needs a flat face or a plane.".into()));
+                } else {
+                    self.selected = None;
+                    self.selected_face = face;
+                    self.selected_plane = if face.is_some() { None } else { plane };
+                    self.scene_dirty = true;
+                }
+            }
+            if face.is_some() || plane.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
         }
 
         self.origin_triad(ui, rect);
@@ -1150,7 +1395,7 @@ impl App {
                 continue; // absorbed into a feature; show it only on request
             }
             let Ok(frame) = plane.frame() else { continue };
-            let stroke = Stroke::new(if selected { 2.2 } else { 1.5 }, if selected { theme::SELECT } else { theme::ACCENT.gamma_multiply(0.85) });
+            let stroke = Stroke::new(if selected { 2.2 } else { 1.5 }, if selected { theme::select() } else { theme::accent().gamma_multiply(0.85) });
             let mut outlines: Vec<Vec<[f64; 2]>> = Vec::new();
             if let Some(g) = geometry {
                 outlines.extend(g.curves.iter().filter(|c| !c.construction).map(|c| curve_outline(g, &c.kind)));
@@ -1181,7 +1426,7 @@ impl App {
                 painter.line_segment([origin, tip], Stroke::new(1.6, color.gamma_multiply(0.9)));
             }
         }
-        painter.circle_filled(origin, 2.5, theme::MUTED);
+        painter.circle_filled(origin, 2.5, theme::muted());
     }
 
     /// The orientation widget (click an axis to look along it) and view buttons.
@@ -1190,7 +1435,7 @@ impl App {
         let area = Rect::from_center_size(center, egui::vec2(92.0, 92.0));
         let response = ui.interact(area, ui.scope_id().with("view gizmo"), Sense::click());
         let painter = ui.painter_at(rect);
-        painter.circle_filled(center, 44.0, Color32::from_black_alpha(if response.hovered() { 70 } else { 36 }));
+        painter.circle_filled(center, 44.0, theme::veil(response.hovered()));
         let inverse = self.camera.rotation.inverse();
         let mut ends: Vec<(Vec3, Color32, &str, Quat)> = vec![
             (Vec3::X, theme::AXIS_X, "X", Quat::from_rotation_y(FRAC_PI_2)),
@@ -1211,9 +1456,9 @@ impl App {
             if positive {
                 painter.line_segment([center, tip], Stroke::new(2.0, color));
                 painter.circle_filled(tip, if near { 10.0 } else { 8.5 }, color);
-                painter.text(tip, Align2::CENTER_CENTER, label, FontId::proportional(10.5), theme::VIEWPORT);
+                painter.text(tip, Align2::CENTER_CENTER, label, FontId::proportional(10.5), theme::viewport());
             } else {
-                painter.circle_filled(tip, if near { 7.5 } else { 6.0 }, theme::VIEWPORT);
+                painter.circle_filled(tip, if near { 7.5 } else { 6.0 }, theme::viewport());
                 painter.circle_stroke(tip, if near { 7.5 } else { 6.0 }, Stroke::new(1.5, color.gamma_multiply(0.8)));
             }
             if near && response.clicked() {
@@ -1226,7 +1471,7 @@ impl App {
         response.on_hover_text("Click an axis to look along it");
 
         let mut y = area.bottom() + 8.0;
-        for action in [Action::Fit, Action::ViewIso, Action::ToggleProjection] {
+        for action in [Action::Fit, Action::ViewIso, Action::NormalTo, Action::ToggleProjection] {
             let slot = Rect::from_min_size(Pos2::new(rect.right() - 58.0 - theme::HIT / 2.0, y), egui::vec2(theme::HIT, theme::HIT));
             let (glyph, name) = action.info();
             let active = action == Action::ToggleProjection && !self.camera.orthographic;
@@ -1234,7 +1479,11 @@ impl App {
                 Some(s) => format!("{name}  ({})", ui.ctx().format_shortcut(&s)),
                 None => name.to_string(),
             };
-            let button = egui::Button::new(RichText::new(glyph).size(16.0)).selected(active).fill(Color32::from_black_alpha(46));
+            let button = egui::Button::new(RichText::new(glyph).size(16.0)).selected(active).fill(theme::veil(true));
+            if !self.enabled(action) {
+                y += 0.0;
+                continue;
+            }
             if ui.put(slot, button).on_hover_text(tip).clicked() {
                 self.pending.push(action);
             }
@@ -1242,76 +1491,38 @@ impl App {
         }
     }
 
-    /// Says which mode you are in and holds its confirm and cancel buttons: always top centre.
+    /// While a plane is being chosen: says so, top centre, with a way out.
     fn mode_banner(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let (title, subtitle, can_confirm) = if let Some(s) = &self.sketch {
-            let plane = match s.plane {
-                Plane::Xy => "Front plane",
-                Plane::Xz => "Top plane",
-                Plane::Yz => "Right plane",
-                _ => "Custom plane",
-            };
-            (s.feature_id.clone().unwrap_or_else(|| "New sketch".into()), plane.to_string(), true)
-        } else if let Some(e) = &self.editing {
-            (e.draft.id.clone(), "Editing".to_string(), e.error.is_none())
-        } else if self.plane_pick {
-            let mut cancel = false;
-            egui::Area::new(egui::Id::unique("mode banner")).order(egui::Order::Middle).pivot(Align2::CENTER_TOP).fixed_pos(rect.center_top() + egui::vec2(0.0, 12.0)).show(ui.ctx(), |ui| {
-                egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 6)).shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) }).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::PENCIL_SIMPLE).size(16.0).color(theme::ACCENT));
-                        ui.label(RichText::new("New sketch").strong());
-                        ui.label(RichText::new("Click a plane to sketch on").color(theme::MUTED));
-                        ui.add_space(10.0);
-                        cancel = ui.add(egui::Button::new(format!("{}  Cancel", icon::X)).fill(Color32::TRANSPARENT)).on_hover_text("Stop choosing a plane  (Esc)").clicked();
-                    });
-                });
-            });
-            if cancel {
-                self.plane_pick = false;
-            }
+        if !self.plane_pick {
             return;
-        } else {
-            return;
-        };
-        let sketching = self.sketch.is_some();
-        let mut decision = None;
+        }
+        let mut cancel = false;
         egui::Area::new(egui::Id::unique("mode banner")).order(egui::Order::Middle).pivot(Align2::CENTER_TOP).fixed_pos(rect.center_top() + egui::vec2(0.0, 12.0)).show(ui.ctx(), |ui| {
-            egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 6)).shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) }).show(ui, |ui| {
+            egui::Frame::new().fill(theme::raised()).stroke(Stroke::new(1.0, theme::border())).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(if sketching { icon::PENCIL_SIMPLE } else { icon::PENCIL_RULER }).size(16.0).color(theme::ACCENT));
-                    ui.label(RichText::new(title).strong());
-                    ui.label(RichText::new(subtitle).color(theme::MUTED));
-                    ui.add_space(10.0);
-                    if ui.add(egui::Button::new(format!("{}  Cancel", icon::X)).fill(Color32::TRANSPARENT)).on_hover_text(if sketching { "Discard this sketch session" } else { "Discard the changes  (Esc)" }).clicked() {
-                        decision = Some(false);
-                    }
-                    let confirm = egui::Button::new(RichText::new(format!("{}  {}", icon::CHECK, if sketching { "Finish" } else { "Done" })).color(Color32::WHITE)).fill(theme::ACCENT);
-                    let tip = if sketching { format!("Finish the sketch  ({})", ui.ctx().format_shortcut(&Action::FinishSketch.shortcut().expect("has a shortcut"))) } else { "Keep the changes  (Enter)".to_string() };
-                    if ui.add_enabled(can_confirm, confirm).on_hover_text(tip).clicked() {
-                        decision = Some(true);
-                    }
+                    ui.label(RichText::new(icon::PENCIL_SIMPLE).size(16.0).color(theme::accent()));
+                    ui.label(RichText::new("New sketch").strong());
+                    ui.label(RichText::new("Click a plane or a flat face").color(theme::muted()));
+                    ui.add_space(8.0);
+                    cancel = ui.add(egui::Button::new(format!("{}  Cancel", icon::X))).on_hover_text("Stop choosing  (Esc)").clicked();
                 });
             });
         });
-        match (decision, sketching) {
-            (Some(true), true) => self.pending.push(Action::FinishSketch),
-            (Some(false), true) => self.pending.push(Action::CancelSketch),
-            (Some(keep), false) => self.finish_edit(keep),
-            (None, _) => {}
+        if cancel {
+            self.plane_pick = false;
         }
     }
 
     /// First-run guidance: an empty window should say what to do, without covering the planes.
     fn welcome(&mut self, ui: &mut egui::Ui, rect: Rect) {
         egui::Area::new(egui::Id::unique("welcome")).order(egui::Order::Middle).pivot(Align2::CENTER_BOTTOM).fixed_pos(rect.center_bottom() - egui::vec2(0.0, 22.0)).show(ui.ctx(), |ui| {
-            egui::Frame::new().fill(theme::PANEL).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+            egui::Frame::new().fill(theme::panel()).stroke(Stroke::new(1.0, theme::border())).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(icon::PARALLELOGRAM).size(16.0).color(theme::ACCENT));
+                    ui.label(RichText::new(icon::PARALLELOGRAM).size(16.0).color(theme::accent()));
                     ui.label(RichText::new("Double-click a plane to start sketching").strong());
-                    ui.label(RichText::new("or select one and press S").color(theme::MUTED));
+                    ui.label(RichText::new("or select one and press S").color(theme::muted()));
                     ui.add_space(8.0);
-                    if ui.add(egui::Button::new(RichText::new(format!("{}  Open a file…", icon::FOLDER_OPEN)).color(theme::MUTED)).fill(Color32::TRANSPARENT)).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(format!("{}  Open a file…", icon::FOLDER_OPEN)).color(theme::muted())).fill(Color32::TRANSPARENT)).clicked() {
                         self.pending.push(Action::Open);
                     }
                 });
@@ -1321,15 +1532,13 @@ impl App {
 
     /// The Front, Top and Right planes. They show while the part is empty, while
     /// a plane is being chosen for a sketch, and when one is selected or pointed
-    /// at in the tree. Click selects, double-click starts a sketch.
-    fn planes(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response) {
+    /// at in the tree. `covered` means the body is in front of them at the pointer.
+    /// Returns the plane under the pointer.
+    fn planes(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response, covered: bool) -> Option<usize> {
         let visible = self.editing.is_none() && (self.plane_pick || !self.has_body() || self.selected_plane.is_some() || self.tree_hover_plane.is_some());
         if !visible {
             self.hover_plane = None;
-            if response.clicked() {
-                self.selected = None;
-            }
-            return;
+            return None;
         }
         let (center, half) = match self.scene.as_ref().and_then(|s| s.bounds) {
             Some((c, r)) => (c, r * 0.85),
@@ -1362,45 +1571,26 @@ impl App {
                 (middle - origin).dot(n) / denom
             }
         };
-        let under_pointer = response.hover_pos().and_then(|p| quads.iter().filter(|q| q.3 > 400.0 && inside(&q.2, p)).min_by(|a, b| depth(a.4, p).total_cmp(&depth(b.4, p))).map(|q| q.0));
+        let under_pointer = response.hover_pos().filter(|_| !covered).and_then(|p| quads.iter().filter(|q| q.3 > 400.0 && inside(&q.2, p)).min_by(|a, b| depth(a.4, p).total_cmp(&depth(b.4, p))).map(|q| q.0));
         self.hover_plane = self.tree_hover_plane.or(under_pointer);
 
         let painter = ui.painter_at(rect);
         for (i, name, corners, _, _) in &quads {
             let (tint, fill, width) = if self.selected_plane == Some(*i) {
-                (theme::SELECT, 38, 1.8)
+                (theme::accent(), 60, 2.0)
             } else if self.hover_plane == Some(*i) {
-                (theme::ACCENT, 44, 1.8)
+                (theme::accent(), 44, 1.8)
             } else {
-                (theme::ACCENT.gamma_multiply(0.55), 13, 1.0)
+                (theme::accent().gamma_multiply(0.55), 13, 1.0)
             };
             let wash = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), fill);
             painter.add(egui::Shape::convex_polygon(corners.clone(), wash, Stroke::new(width, tint)));
             // The name sits just inside the top-left corner, as on a drawing sheet.
             let at = corners[3] + (corners[1] - corners[3]) * 0.04;
-            painter.text(at, Align2::LEFT_TOP, *name, FontId::proportional(12.0), if width > 1.0 { tint } else { theme::MUTED });
+            painter.text(at, Align2::LEFT_TOP, *name, FontId::proportional(12.0), if width > 1.0 { tint } else { theme::muted() });
         }
 
-        if response.double_clicked() {
-            if let Some(i) = under_pointer {
-                self.pending.push(origin_planes()[i].2);
-            }
-        } else if response.clicked() {
-            match under_pointer {
-                Some(i) if self.plane_pick => self.pending.push(origin_planes()[i].2),
-                Some(i) => {
-                    self.selected_plane = Some(i);
-                    self.selected = None;
-                }
-                None => {
-                    self.selected = None;
-                    self.selected_plane = None;
-                }
-            }
-        }
-        if under_pointer.is_some() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
+        under_pointer
     }
 
     fn toasts(&mut self, ctx: &egui::Context) {
@@ -1414,18 +1604,18 @@ impl App {
         egui::Area::new(egui::Id::unique("toasts")).order(egui::Order::Foreground).pivot(Align2::CENTER_BOTTOM).fixed_pos(bottom).show(ctx, |ui| {
             for (i, toast) in self.toasts.iter().enumerate() {
                 let (color, glyph) = match toast.kind {
-                    ToastKind::Info => (theme::ACCENT, icon::INFO),
-                    ToastKind::Good => (theme::GOOD, icon::CHECK_CIRCLE),
-                    ToastKind::Bad => (theme::BAD, icon::WARNING),
+                    ToastKind::Info => (theme::accent(), icon::INFO),
+                    ToastKind::Good => (theme::good(), icon::CHECK_CIRCLE),
+                    ToastKind::Bad => (theme::bad(), icon::WARNING),
                 };
-                egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.0, color.gamma_multiply(0.6))).corner_radius(10).inner_margin(egui::Margin::symmetric(12, 8)).shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) }).show(ui, |ui| {
+                egui::Frame::new().fill(theme::raised()).stroke(Stroke::new(1.0, color.gamma_multiply(0.6))).corner_radius(10).inner_margin(egui::Margin::symmetric(12, 8)).shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) }).show(ui, |ui| {
                     ui.set_max_width(460.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(glyph).size(17.0).color(color));
                         ui.vertical(|ui| {
                             ui.label(&toast.text);
                             if let Some(detail) = &toast.detail {
-                                ui.label(RichText::new(detail).size(12.0).color(theme::MUTED));
+                                ui.label(RichText::new(detail).size(12.0).color(theme::muted()));
                             }
                         });
                         if ui.add(egui::Button::new(icon::X).fill(Color32::TRANSPARENT).small()).clicked() {
@@ -1458,7 +1648,7 @@ impl App {
         let mut close = escape;
         let top = ctx.content_rect().center_top() + egui::vec2(0.0, 96.0);
         let area = egui::Area::new(egui::Id::unique("palette")).order(egui::Order::Foreground).pivot(Align2::CENTER_TOP).fixed_pos(top).show(ctx, |ui| {
-            egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(12).inner_margin(8).shadow(egui::Shadow { offset: [0, 10], blur: 40, spread: 0, color: Color32::from_black_alpha(140) }).show(ui, |ui| {
+            egui::Frame::new().fill(theme::raised()).stroke(Stroke::new(1.0, theme::border())).corner_radius(12).inner_margin(8).shadow(egui::Shadow { offset: [0, 10], blur: 40, spread: 0, color: Color32::from_black_alpha(140) }).show(ui, |ui| {
                 ui.set_width(480.0);
                 let edit = ui.add(egui::TextEdit::singleline(&mut palette.query).hint_text("Search commands…").desired_width(f32::INFINITY).frame(egui::Frame::NONE).margin(egui::vec2(8.0, 8.0)).font(FontId::proportional(15.0)));
                 if palette.focus {
@@ -1471,25 +1661,25 @@ impl App {
                 ui.separator();
                 egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
                     if matches.is_empty() {
-                        ui.label(RichText::new("No command matches.").color(theme::MUTED));
+                        ui.label(RichText::new("No command matches.").color(theme::muted()));
                     }
                     for (i, action) in matches.iter().enumerate() {
                         let (glyph, name) = action.info();
                         let enabled = self.enabled(*action);
                         let (row, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), theme::HIT + 2.0), Sense::click());
                         if i == palette.index {
-                            ui.painter().rect_filled(row, theme::RADIUS, theme::ACCENT.gamma_multiply(0.30));
+                            ui.painter().rect_filled(row, theme::RADIUS, theme::accent().gamma_multiply(0.30));
                             if up || down {
                                 ui.scroll_to_rect(row, None);
                             }
                         } else if response.hovered() {
-                            ui.painter().rect_filled(row, theme::RADIUS, theme::HOVER);
+                            ui.painter().rect_filled(row, theme::RADIUS, theme::hover());
                         }
-                        let color = if enabled { theme::TEXT } else { theme::FAINT };
-                        ui.painter().text(row.left_center() + egui::vec2(10.0, 0.0), Align2::LEFT_CENTER, glyph, FontId::proportional(15.0), if enabled { theme::MUTED } else { theme::FAINT });
+                        let color = if enabled { theme::text() } else { theme::faint() };
+                        ui.painter().text(row.left_center() + egui::vec2(10.0, 0.0), Align2::LEFT_CENTER, glyph, FontId::proportional(15.0), if enabled { theme::muted() } else { theme::faint() });
                         ui.painter().text(row.left_center() + egui::vec2(36.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.5), color);
                         if let Some(s) = action.shortcut() {
-                            ui.painter().text(row.right_center() - egui::vec2(10.0, 0.0), Align2::RIGHT_CENTER, ui.ctx().format_shortcut(&s), FontId::proportional(12.0), theme::FAINT);
+                            ui.painter().text(row.right_center() - egui::vec2(10.0, 0.0), Align2::RIGHT_CENTER, ui.ctx().format_shortcut(&s), FontId::proportional(12.0), theme::faint());
                         }
                         if response.clicked() {
                             chosen = Some(*action);
@@ -1536,6 +1726,35 @@ impl App {
         self.fit(Some(iso_rotation()));
         match name {
             "empty" => self.tree_hover_plane = None,
+            "face" => {
+                self.selected = None;
+                self.expanded.insert("Cut1".into());
+                self.selected_face = self.faces.pick(Vec3::new(30.0, 20.0, 100.0), -Vec3::Z).map(|h| h.0);
+                self.scene_dirty = true;
+            }
+            "facesketch" => {
+                let plane = self.faces.pick(Vec3::new(30.0, 20.0, 100.0), -Vec3::Z).and_then(|h| self.faces.sketch_plane(h.0));
+                if let Some(plane) = plane {
+                    self.start_sketch(None, plane, SketchGeometry::default());
+                }
+                if let Some(s) = &mut self.sketch {
+                    s.demo_face_sketch();
+                }
+            }
+            "dim" | "pattern" => {
+                self.exec(Command::Clear);
+                self.start_sketch(None, Plane::Xy, SketchGeometry::default());
+                if let Some(s) = &mut self.sketch {
+                    s.demo_shapes();
+                    if name == "dim" {
+                        s.demo_edit_dimension();
+                    } else {
+                        s.demo_pattern();
+                    }
+                }
+                self.fit(Some(Quat::IDENTITY));
+                self.modified = false;
+            }
             "pick" => {
                 self.selected = None;
                 self.plane_pick = true;
@@ -1591,6 +1810,33 @@ fn loop_outline(l: &Loop) -> Vec<[f64; 2]> {
     }
 }
 
+/// A toolbar button: an icon above a short name, the same size as its neighbours.
+fn bar_button(ui: &mut egui::Ui, glyph: &str, label: Option<&str>, active: bool, enabled: bool, tint: Option<Color32>) -> egui::Response {
+    let size = egui::vec2(if label.is_some() { 56.0 } else { 36.0 }, 48.0);
+    let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, theme::RADIUS, theme::accent_wash());
+    } else if enabled && response.hovered() {
+        painter.rect_filled(rect, theme::RADIUS, theme::hover());
+    }
+    let ink = if !enabled { theme::faint() } else { tint.unwrap_or(if active { theme::accent() } else { theme::text() }) };
+    match label {
+        Some(label) => {
+            painter.text(rect.center_top() + egui::vec2(0.0, 17.0), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), ink);
+            painter.text(rect.center_bottom() - egui::vec2(0.0, 10.0), Align2::CENTER_CENTER, label, FontId::proportional(10.5), if enabled { theme::text() } else { theme::faint() });
+        }
+        None => drop(painter.text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), ink)),
+    }
+    response
+}
+
+/// A thin vertical rule between groups of toolbar buttons.
+fn bar_rule(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 36.0), Sense::hover());
+    ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0, theme::border()));
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -1604,12 +1850,12 @@ impl eframe::App for App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} — SprockyCAD", self.title())));
         self.shortcuts(&ctx);
 
-        let bar = egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(8, 0));
+        let bar = egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(8, 0));
         egui::Panel::top("top bar").exact_size(theme::TOP_BAR).frame(bar).show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status bar").exact_size(theme::STATUS_BAR).frame(bar).show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("feature tree").exact_size(theme::SIDE_PANEL).resizable(false).frame(egui::Frame::new().fill(theme::PANEL)).show(ui, |ui| self.feature_tree(ui));
+        egui::Panel::left("feature tree").exact_size(theme::SIDE_PANEL).resizable(false).frame(egui::Frame::new().fill(theme::panel())).show(ui, |ui| self.feature_tree(ui));
         if self.sketch.is_some() || self.editing.is_some() {
-            egui::Panel::right("inspector").exact_size(theme::INSPECTOR).resizable(false).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(12)).show(ui, |ui| {
+            egui::Panel::right("inspector").exact_size(theme::INSPECTOR).resizable(false).frame(egui::Frame::new().fill(theme::panel()).inner_margin(12)).show(ui, |ui| {
                 if self.sketch.is_some() {
                     self.sketch_inspector(ui);
                 } else {
@@ -1631,9 +1877,12 @@ impl eframe::App for App {
             self.scene_dirty = true;
             ctx.request_repaint();
             if self.frames == 8 {
+                eprintln!("keyboard focus: {}", if ctx.memory(|m| m.focused()).is_some() { "in a field" } else { "none" });
+                // Close the window once the picture is saved, so the graphics stack shuts down in order.
+                let window = ctx.clone();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
                     crate::write_png(&path, &image);
-                    std::process::exit(0);
+                    window.send_viewport_cmd(egui::ViewportCommand::Close);
                 })));
             }
         }

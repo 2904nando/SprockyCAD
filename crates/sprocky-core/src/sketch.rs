@@ -82,6 +82,8 @@ pub enum ConstraintKind {
     PointOnCircle { point: Id, circle: Id },
     Midpoint { point: Id, line: Id },
     Tangent { line: Id, circle: Id },
+    /// Points `a` and `b` mirror each other across `line`.
+    Symmetric { a: Id, b: Id, line: Id },
     Distance { a: Id, b: Id, value: f64 },
     HorizontalDistance { a: Id, b: Id, value: f64 },
     VerticalDistance { a: Id, b: Id, value: f64 },
@@ -210,6 +212,7 @@ impl SketchGeometry {
                 PointOnLine { point, line } | Midpoint { point, line } => has_point(*point) && is_line(*line),
                 PointOnCircle { point, circle } => has_point(*point) && is_round(*circle),
                 Tangent { line, circle } => is_line(*line) && is_round(*circle),
+                Symmetric { a, b, line } => has_point(*a) && has_point(*b) && a != b && is_line(*line),
                 Distance { a, b, value } | HorizontalDistance { a, b, value } | VerticalDistance { a, b, value } => has_point(*a) && has_point(*b) && a != b && value.is_finite() && *value >= 0.0,
                 PointLineDistance { point, line, value } => has_point(*point) && is_line(*line) && value.is_finite() && *value >= 0.0,
                 Radius { circle, value } | Diameter { circle, value } => is_round(*circle) && value.is_finite() && *value > 0.0,
@@ -277,6 +280,8 @@ enum Eq {
     Tangent(P, P, Round, f64),   // sign * dist(center, line) = r
     Angle(P, P, P, P, f64),      // signed angle from a-b to c-d = v (radians)
     ArcClosed(P, P, P),          // |start - c| = |end - c|
+    MidOnLine(P, P, P, P),       // the middle of p-q lies on line a-b
+    MirrorSquare(P, P, P, P),    // p-q is square to line a-b
     Pin(usize, f64),             // x[i] = v
 }
 
@@ -343,6 +348,16 @@ impl Eq {
             Eq::Angle(a, b, p, q, v) => {
                 let (d1, d2) = (sub(c.p(*b), c.p(*a)), sub(c.p(*q), c.p(*p)));
                 wrap(cross(d1, d2).atan2(dot2(d1, d2)) - v) * (len(d1) + len(d2)) * 0.5
+            }
+            Eq::MidOnLine(p, q, a, b) => {
+                let d = sub(c.p(*b), c.p(*a));
+                let (p, q) = (c.p(*p), c.p(*q));
+                let mid = [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5];
+                cross(sub(mid, c.p(*a)), d) / (len(d) + eps)
+            }
+            Eq::MirrorSquare(p, q, a, b) => {
+                let d = sub(c.p(*b), c.p(*a));
+                dot2(sub(c.p(*q), c.p(*p)), d) / (len(d) + eps)
             }
             Eq::ArcClosed(center, s, e) => dist(c.p(*center), c.p(*s)) - dist(c.p(*center), c.p(*e)),
             Eq::Pin(i, v) => c.x[*i] - v,
@@ -452,6 +467,12 @@ fn build(g: &SketchGeometry) -> (Layout, Vec<f64>, Vec<Eq>) {
                 };
                 let s = side(cross(sub(center, here.p(a)), sub(here.p(b), here.p(a))));
                 eqs.push(Eq::Tangent(a, b, r, s));
+            }
+            Symmetric { a, b, line: l } => {
+                // The line joining them is square to the mirror line, and its middle lies on it.
+                let (la, lb) = line(*l);
+                eqs.push(Eq::MirrorSquare(pt(*a), pt(*b), la, lb));
+                eqs.push(Eq::MidOnLine(pt(*a), pt(*b), la, lb));
             }
             Distance { a, b, value } => eqs.push(Eq::Dist(pt(*a), pt(*b), *value)),
             HorizontalDistance { a, b, value } => {
@@ -966,6 +987,22 @@ mod tests {
         let mut g = SketchGeometry { points: vec![pt(1, 0.0, 0.0), pt(2, -12.0, 3.0)], curves: vec![], constraints: vec![con(1, Fixed { point: 1 }), con(2, HorizontalDistance { a: 1, b: 2, value: 20.0 })] };
         solve(&mut g, None);
         assert!(near(g.point(2).unwrap()[0], -20.0));
+    }
+
+    #[test]
+    fn symmetric_points_mirror_each_other() {
+        // A slanted mirror line through the origin and a point dragged about: its twin follows.
+        let mut g = SketchGeometry {
+            points: vec![Point { id: 1, at: [10.0, 10.0] }, Point { id: 2, at: [4.0, 1.0] }, Point { id: 3, at: [0.0, 5.0] }],
+            curves: vec![Curve { id: 1, construction: true, kind: CurveKind::Line { a: ORIGIN, b: 1 } }],
+            constraints: vec![con(1, ConstraintKind::Fixed { point: 1 }), con(2, ConstraintKind::Symmetric { a: 2, b: 3, line: 1 })],
+        };
+        let report = solve(&mut g, Some((2, [6.0, 2.0])));
+        assert_eq!((report.dof, report.redundant), (2, 0));
+        let (p, q) = (g.point(2).unwrap(), g.point(3).unwrap());
+        // Mirroring across y = x swaps the coordinates.
+        assert!((p[0] - q[1]).abs() < 1e-6 && (p[1] - q[0]).abs() < 1e-6, "{p:?} {q:?}");
+        assert!((p[0] - 6.0).abs() < 0.05 && (p[1] - 2.0).abs() < 0.05, "{p:?}");
     }
 
     #[test]

@@ -14,8 +14,6 @@ use std::f64::consts::TAU;
 
 type V2 = [f64; 2];
 
-/// Points that are pinned down are drawn black with a light ring; free ones are blue.
-const LOCKED: Color32 = Color32::from_rgb(8, 9, 11);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Tool {
@@ -31,6 +29,7 @@ pub enum Tool {
     Arc3,
     Polygon,
     Slot,
+    Fillet,
     Dimension,
 }
 
@@ -38,13 +37,13 @@ impl Tool {
     /// How many clicks a shape needs before the one that finishes it.
     fn clicks_before_last(self) -> usize {
         match self {
-            Tool::Select | Tool::Dimension => 0,
+            Tool::Select | Tool::Dimension | Tool::Fillet => 0,
             Tool::Line | Tool::Centerline | Tool::Rectangle | Tool::CenterRectangle | Tool::Circle | Tool::TangentArc | Tool::Polygon => 1,
             Tool::Circle3 | Tool::Arc | Tool::Arc3 | Tool::Slot => 2,
         }
     }
     fn draws(self) -> bool {
-        !matches!(self, Tool::Select | Tool::Dimension)
+        !matches!(self, Tool::Select | Tool::Dimension | Tool::Fillet)
     }
     fn chains(self) -> bool {
         matches!(self, Tool::Line | Tool::Centerline)
@@ -68,7 +67,28 @@ pub enum Relation {
     Equal,
     Tangent,
     Midpoint,
+    Symmetric,
     Fix,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PatternKind {
+    Linear,
+    Circular,
+}
+
+/// A pattern being set up: copies of the selected curves, shown before they are added.
+pub struct Pattern {
+    pub kind: PatternKind,
+    /// How many in total, counting the original.
+    pub count: usize,
+    /// Linear: distance between copies, and the direction as an angle from the X axis.
+    pub spacing: f64,
+    pub angle: f64,
+    /// Circular: the angle the copies are spread over.
+    pub total: f64,
+    source: Vec<Id>,
+    center: Anchor,
 }
 
 pub struct DimEdit {
@@ -112,6 +132,8 @@ pub struct SketchSession {
     pub selection: Vec<Pick>,
     pub dim_edit: Option<DimEdit>,
     pub polygon_sides: usize,
+    pub fillet_radius: f64,
+    pub pattern: Option<Pattern>,
     /// Something went wrong that the user should hear about; the app shows and clears it.
     pub message: Option<String>,
     clicks: Vec<Anchor>,
@@ -240,6 +262,7 @@ fn refs(kind: &K) -> (Vec<Id>, Vec<Id>) {
         K::PointOnLine { point, line } | K::Midpoint { point, line } | K::PointLineDistance { point, line, .. } => (vec![*point], vec![*line]),
         K::PointOnCircle { point, circle } => (vec![*point], vec![*circle]),
         K::Tangent { line, circle } => (vec![], vec![*line, *circle]),
+        K::Symmetric { a, b, line } => (vec![*a, *b], vec![*line]),
         K::Radius { circle, .. } | K::Diameter { circle, .. } => (vec![], vec![*circle]),
     }
 }
@@ -255,6 +278,7 @@ fn kind_name(kind: &K) -> &'static str {
         K::EqualLength { .. } | K::EqualRadius { .. } => "Equal",
         K::Midpoint { .. } => "Midpoint",
         K::Tangent { .. } => "Tangent",
+        K::Symmetric { .. } => "Symmetric",
         K::Distance { .. } | K::PointLineDistance { .. } => "Distance",
         K::HorizontalDistance { .. } => "Horizontal distance",
         K::VerticalDistance { .. } => "Vertical distance",
@@ -317,7 +341,7 @@ fn build_shape(g: &mut SketchGeometry, tool: Tool, clicks: &[Anchor], last: Anch
     const EMPTY: Result<Option<Id>, &'static str> = Err("");
     let first = *clicks.first().ok_or("")?;
     match tool {
-        Tool::Select | Tool::Dimension => EMPTY,
+        Tool::Select | Tool::Dimension | Tool::Fillet => EMPTY,
         Tool::Line | Tool::Centerline => {
             if length(sub(last.at, first.at)) < 1e-9 || (last.id.is_some() && last.id == first.id) {
                 return EMPTY;
@@ -480,6 +504,89 @@ fn build_shape(g: &mut SketchGeometry, tool: Tool, clicks: &[Anchor], last: Anch
     }
 }
 
+/// Add the copies a pattern asks for and return the new curves. Each copy is
+/// tied to its original: same sizes, and for a linear pattern the same
+/// directions, so editing the original reshapes them all. Where the copies
+/// sit is left free, to be dimensioned like any other geometry.
+fn build_pattern(g: &mut SketchGeometry, pattern: &Pattern) -> Vec<Id> {
+    let existing = g.constraints.clone();
+    let mut added = vec![];
+    let source_points: Vec<Id> = pattern.source.iter().filter_map(|id| g.curve(*id)).flat_map(|c| curve_points(&c.kind)).collect();
+    for k in 1..pattern.count.max(1) {
+        let place = |p: V2| -> V2 {
+            match pattern.kind {
+                PatternKind::Linear => {
+                    let a = pattern.angle.to_radians();
+                    add(p, mul([a.cos(), a.sin()], pattern.spacing * k as f64))
+                }
+                PatternKind::Circular => {
+                    // A full turn is shared out evenly; a part turn has a copy at each end.
+                    let step = if pattern.total >= 360.0 - 1e-9 { 360.0 / pattern.count as f64 } else { pattern.total / (pattern.count as f64 - 1.0).max(1.0) };
+                    let (s, c) = (step * k as f64).to_radians().sin_cos();
+                    let v = sub(p, pattern.center.at);
+                    add(pattern.center.at, [v[0] * c - v[1] * s, v[0] * s + v[1] * c])
+                }
+            }
+        };
+        let mut points: std::collections::HashMap<Id, Id> = std::collections::HashMap::new();
+        let mut curves: std::collections::HashMap<Id, Id> = std::collections::HashMap::new();
+        for source in &pattern.source {
+            let Some(curve) = g.curve(*source).cloned() else { continue };
+            let mut image = |g: &mut SketchGeometry, id: Id| -> Id {
+                *points.entry(id).or_insert_with(|| {
+                    let at = g.point(id).unwrap_or([0.0, 0.0]);
+                    let moved = place(at);
+                    if length(sub(moved, at)) < 1e-9 {
+                        id // the centre of a circular pattern stays put
+                    } else {
+                        new_point(g, moved)
+                    }
+                })
+            };
+            let kind = match curve.kind {
+                CurveKind::Line { a, b } => CurveKind::Line { a: image(g, a), b: image(g, b) },
+                CurveKind::Circle { center, radius } => CurveKind::Circle { center: image(g, center), radius },
+                CurveKind::Arc { center, start, end } => CurveKind::Arc { center: image(g, center), start: image(g, start), end: image(g, end) },
+            };
+            let is_line = matches!(kind, CurveKind::Line { .. });
+            let copy = new_curve(g, kind, curve.construction);
+            curves.insert(*source, copy);
+            if is_line {
+                new_constraint(g, K::EqualLength { a: *source, b: copy });
+                if pattern.kind == PatternKind::Linear {
+                    new_constraint(g, K::Parallel { a: *source, b: copy });
+                }
+            } else {
+                new_constraint(g, K::EqualRadius { a: *source, b: copy });
+            }
+            added.push(copy);
+        }
+        // A turned copy cannot keep "horizontal" or "vertical", but relations
+        // inside the group that do not depend on direction carry over.
+        if pattern.kind == PatternKind::Circular {
+            for c in &existing {
+                let (p, cv) = refs(&c.kind);
+                if !p.iter().all(|id| source_points.contains(id)) || !cv.iter().all(|id| pattern.source.contains(id)) {
+                    continue;
+                }
+                let (pm, cm) = (|id: &Id| points.get(id).copied().unwrap_or(*id), |id: &Id| curves.get(id).copied().unwrap_or(*id));
+                let copy = match &c.kind {
+                    K::Parallel { a, b } => K::Parallel { a: cm(a), b: cm(b) },
+                    K::Perpendicular { a, b } => K::Perpendicular { a: cm(a), b: cm(b) },
+                    K::Tangent { line, circle } => K::Tangent { line: cm(line), circle: cm(circle) },
+                    K::PointOnLine { point, line } => K::PointOnLine { point: pm(point), line: cm(line) },
+                    K::PointOnCircle { point, circle } => K::PointOnCircle { point: pm(point), circle: cm(circle) },
+                    K::Midpoint { point, line } => K::Midpoint { point: pm(point), line: cm(line) },
+                    K::Coincident { a, b } => K::Coincident { a: pm(a), b: pm(b) },
+                    _ => continue,
+                };
+                new_constraint(g, copy);
+            }
+        }
+    }
+    added
+}
+
 impl SketchSession {
     pub fn new(feature_id: Option<String>, plane: Plane, geo: SketchGeometry) -> Result<Self, String> {
         let frame = plane.frame().map_err(|e| e.message)?;
@@ -494,6 +601,8 @@ impl SketchSession {
             selection: vec![],
             dim_edit: None,
             polygon_sides: 6,
+            fillet_radius: 5.0,
+            pattern: None,
             message: None,
             clicks: vec![],
             chain_start: None,
@@ -548,16 +657,19 @@ impl SketchSession {
 
     pub fn status_text(&self) -> (String, Color32) {
         match self.report.status {
-            _ if self.is_empty() => ("Empty sketch".into(), theme::MUTED),
-            Status::FullyDefined => ("Fully defined".into(), theme::GOOD),
-            Status::UnderDefined => (format!("Under defined · {} free", self.report.dof), theme::ACCENT),
-            Status::OverDefined => ("Over defined".into(), theme::BAD),
+            _ if self.is_empty() => ("Empty sketch".into(), theme::muted()),
+            Status::FullyDefined => ("Fully defined".into(), theme::good()),
+            Status::UnderDefined => (format!("Under defined · {} free", self.report.dof), theme::accent()),
+            Status::OverDefined => ("Over defined".into(), theme::bad()),
         }
     }
 
     pub fn hint(&self) -> &'static str {
         if self.dim_edit.is_some() {
             return "Type a value or a sum such as 60/2, then press Enter. Esc cancels.";
+        }
+        if self.pattern.is_some() {
+            return "Set the pattern in the panel on the right. Enter adds the copies, Esc cancels.";
         }
         match (self.tool, self.clicks.len()) {
             (Tool::Select, _) => "Click to select, drag a point or a dimension to move it. Shift-click adds to the selection.",
@@ -586,6 +698,7 @@ impl SketchSession {
             (Tool::Slot, 0) => "Click the centre of one end.",
             (Tool::Slot, 1) => "Click the centre of the other end.",
             (Tool::Slot, _) => "Click to set the width.",
+            (Tool::Fillet, _) => "Click a corner where two lines meet. The radius is in the panel on the right.",
             (Tool::Dimension, _) => match self.dim_target {
                 None => "Click a line, circle or arc to dimension it, or a point to measure from.",
                 Some(DimTarget::Point(_)) => "Click a second point, or a line to measure to.",
@@ -597,6 +710,7 @@ impl SketchSession {
 
     pub fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
+        self.pattern = None;
         self.clicks.clear();
         self.chain_start = None;
         self.dim_target = None;
@@ -610,6 +724,8 @@ impl SketchSession {
     pub fn escape(&mut self) -> bool {
         if self.dim_edit.is_some() {
             self.cancel_dim_edit();
+        } else if self.pattern.is_some() {
+            self.pattern = None;
         } else if !self.clicks.is_empty() || self.dim_target.is_some() {
             self.clicks.clear();
             self.chain_start = None;
@@ -759,6 +875,7 @@ impl SketchSession {
             Relation::Equal if n.0 == 0 && n.1 >= 2 && n.2 == 0 => r[1..].iter().map(|b| K::EqualRadius { a: r[0], b: *b }).collect(),
             Relation::Tangent if n == (1, 1, 0) => vec![K::Tangent { line: l[0], circle: r[0] }],
             Relation::Midpoint if n == (1, 0, 1) => vec![K::Midpoint { point: p[0], line: l[0] }],
+            Relation::Symmetric if n == (1, 0, 2) => vec![K::Symmetric { a: p[0], b: p[1], line: l[0] }],
             Relation::Fix if n.0 == 0 && n.1 == 0 && n.2 >= 1 => p.iter().filter(|id| **id != ORIGIN).map(|point| K::Fixed { point: *point }).collect(),
             _ => vec![],
         }
@@ -1189,8 +1306,16 @@ impl SketchSession {
         let cursor = pointer.and_then(|p| self.from_screen(p, camera, rect));
         let shift = ui.input(|i| i.modifiers.shift);
 
-        if self.dim_edit.is_none() {
+        if self.dim_edit.is_none() && self.pattern.is_none() {
             match self.tool {
+                Tool::Fillet => {
+                    if response.clicked() {
+                        match hovered {
+                            Some(Pick::Point(p)) => self.fillet_corner(p),
+                            _ => self.message = Some("Click the corner point where two lines meet.".into()),
+                        }
+                    }
+                }
                 Tool::Select => {
                     if response.drag_started_by(egui::PointerButton::Primary) {
                         let origin = ui.input(|i| i.pointer.press_origin());
@@ -1301,8 +1426,8 @@ impl SketchSession {
         if (hi[0] - lo[0]) / step > 240.0 || (hi[1] - lo[1]) / step > 240.0 {
             return;
         }
-        let grid = Stroke::new(1.0, Color32::from_white_alpha(9));
-        let major = Stroke::new(1.0, Color32::from_white_alpha(20));
+        let grid = Stroke::new(1.0, theme::grid(false));
+        let major = Stroke::new(1.0, theme::grid(true));
         for axis in 0..2 {
             let other = 1 - axis;
             let mut k = (lo[axis] / step).floor() as i64;
@@ -1349,7 +1474,7 @@ impl SketchSession {
         let galley = painter.layout_no_wrap(dim.text.clone(), FontId::proportional(13.0), text_color);
         let plate = Rect::from_center_size(at, galley.size() + egui::vec2(10.0, 4.0));
         // The plate hides the dimension line behind the value, as on a drawing.
-        painter.rect_filled(plate, 3.0, theme::VIEWPORT);
+        painter.rect_filled(plate, 3.0, theme::viewport());
         painter.galley(plate.center() - galley.size() / 2.0, galley, text_color);
         Some(plate)
     }
@@ -1385,15 +1510,15 @@ impl SketchSession {
             let selected = self.selection.contains(&pick) || picked.contains(&pick);
             let lit = lit_curves.contains(&curve.id);
             let color = if selected {
-                theme::SELECT
+                theme::select()
             } else if lit {
-                theme::GOOD
+                theme::good()
             } else if curve.construction {
-                theme::MUTED
+                theme::muted()
             } else if self.curve_is_free(curve) {
-                theme::ACCENT
+                theme::accent()
             } else {
-                theme::TEXT
+                theme::defined()
             };
             let width = if selected || lit || hovered == Some(pick) { 2.6 } else { 1.8 };
             let points: Vec<Pos2> = self.outline(&curve.kind).iter().filter_map(|p| screen(*p)).collect();
@@ -1413,13 +1538,14 @@ impl SketchSession {
             let free = self.report.free_points.contains(&point.id);
             let radius = if selected || lit || hovered == Some(pick) { 5.0 } else { 3.6 };
             let (fill, ring) = if selected {
-                (theme::SELECT, theme::VIEWPORT)
+                (theme::select(), theme::viewport())
             } else if lit {
-                (theme::GOOD, theme::VIEWPORT)
+                (theme::good(), theme::viewport())
             } else if free {
-                (theme::ACCENT, theme::VIEWPORT)
+                (theme::accent(), theme::viewport())
             } else {
-                (LOCKED, theme::TEXT)
+                // Pinned down: black, as on a drawing. On the dark theme a light ring keeps it visible.
+                (Color32::from_rgb(8, 9, 11), if theme::is_dark() { theme::text() } else { theme::viewport() })
             };
             painter.circle_filled(s, radius, fill);
             painter.circle_stroke(s, radius, Stroke::new(1.2, ring));
@@ -1427,7 +1553,7 @@ impl SketchSession {
         if let Some(o) = screen([0.0, 0.0]) {
             let pick = Pick::Point(ORIGIN);
             let highlighted = hovered == Some(pick) || self.selection.contains(&pick) || picked.contains(&pick) || lit_points.contains(&ORIGIN);
-            let color = if highlighted { theme::SELECT } else { theme::MUTED };
+            let color = if highlighted { theme::select() } else { theme::muted() };
             painter.circle_stroke(o, 5.0, Stroke::new(1.5, color));
             painter.line_segment([o - egui::vec2(8.0, 0.0), o + egui::vec2(8.0, 0.0)], Stroke::new(1.0, color));
             painter.line_segment([o - egui::vec2(0.0, 8.0), o + egui::vec2(0.0, 8.0)], Stroke::new(1.0, color));
@@ -1443,11 +1569,11 @@ impl SketchSession {
             let lit = self.highlight == Some(constraint.id) || hovered == Some(pick);
             if let Some(dim) = self.dimension_layout(&constraint.kind, constraint.label, upp * 26.0) {
                 let (line, text) = if selected {
-                    (theme::SELECT, theme::SELECT)
+                    (theme::select(), theme::select())
                 } else if lit {
-                    (theme::ACCENT, Color32::WHITE)
+                    (theme::accent(), theme::accent())
                 } else {
-                    (theme::MUTED.gamma_multiply(0.85), theme::TEXT)
+                    (theme::muted(), theme::text())
                 };
                 if let Some(plate) = self.draw_dimension(&painter, rect, camera, &dim, line, text, editing != Some(constraint.id)) {
                     labels.push((constraint.id, plate.expand(3.0)));
@@ -1460,11 +1586,11 @@ impl SketchSession {
                 *slot += 1.0;
                 let badge = Rect::from_center_size(center, egui::vec2(15.0f32.max(glyph.chars().count() as f32 * 6.0 + 6.0), 15.0));
                 let (fill, ink) = if selected {
-                    (theme::SELECT, theme::VIEWPORT)
+                    (theme::select(), theme::viewport())
                 } else if lit {
-                    (theme::GOOD, theme::VIEWPORT)
+                    (theme::good(), theme::viewport())
                 } else {
-                    (theme::GOOD.gamma_multiply(0.22), theme::GOOD)
+                    (theme::good().gamma_multiply(0.22), theme::good())
                 };
                 painter.rect_filled(badge, 4.0, fill);
                 painter.text(badge.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(10.5), ink);
@@ -1477,18 +1603,32 @@ impl SketchSession {
             if let Some(kind) = self.dim_kind(target, cursor) {
                 let label = self.dim_anchor(&kind).map(|anchor| sub(cursor, anchor));
                 if let Some(dim) = self.dimension_layout(&kind, label, upp * 26.0) {
-                    self.draw_dimension(&painter, rect, camera, &dim, theme::ACCENT, Color32::WHITE, true);
+                    self.draw_dimension(&painter, rect, camera, &dim, theme::accent(), theme::accent(), true);
                 }
+            }
+        }
+
+        // Copies a pattern would add.
+        if let Some(pattern) = &self.pattern {
+            let mut trial = self.geo.clone();
+            let first_new = trial.next_curve_id();
+            build_pattern(&mut trial, pattern);
+            for curve in trial.curves.iter().filter(|c| c.id >= first_new) {
+                let points: Vec<Pos2> = curve_outline(&trial, &curve.kind).iter().filter_map(|p| screen(*p)).collect();
+                painter.line(points, Stroke::new(1.6, theme::accent()));
+            }
+            if let (PatternKind::Circular, Some(c)) = (pattern.kind, screen(pattern.center.at)) {
+                painter.circle_stroke(c, 6.0, Stroke::new(1.5, theme::select()));
             }
         }
 
         // What the current drawing tool is about to add.
         if let (Some(pos), true) = (pointer, self.dim_edit.is_none() && self.tool.draws()) {
             if let Some((here, inferred)) = self.snap(pos, camera, rect) {
-                let preview = Stroke::new(1.5, theme::ACCENT.gamma_multiply(0.8));
+                let preview = Stroke::new(1.5, theme::accent().gamma_multiply(0.8));
                 let Some(cursor) = screen(here.at) else { return labels };
                 if here.id.is_some() {
-                    painter.circle_stroke(cursor, 7.0, Stroke::new(1.5, theme::SELECT));
+                    painter.circle_stroke(cursor, 7.0, Stroke::new(1.5, theme::select()));
                 }
                 let mut note = String::new();
                 if self.clicks.len() >= self.tool.clicks_before_last() && !self.clicks.is_empty() {
@@ -1498,7 +1638,7 @@ impl SketchSession {
                         for curve in trial.curves.iter().filter(|c| c.id >= first_new) {
                             let points: Vec<Pos2> = curve_outline(&trial, &curve.kind).iter().filter_map(|p| screen(*p)).collect();
                             if curve.construction {
-                                painter.extend(egui::Shape::dashed_line(&points, Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.6)), 7.0, 4.0));
+                                painter.extend(egui::Shape::dashed_line(&points, Stroke::new(1.0, theme::accent().gamma_multiply(0.6)), 7.0, 4.0));
                             } else {
                                 painter.line(points, preview);
                             }
@@ -1521,18 +1661,18 @@ impl SketchSession {
                     }
                 } else if let Some(last) = self.clicks.last().and_then(|a| screen(a.at)) {
                     // Not enough clicks for the shape yet: a guide from the last click.
-                    painter.extend(egui::Shape::dashed_line(&[last, cursor], Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.6)), 5.0, 4.0));
+                    painter.extend(egui::Shape::dashed_line(&[last, cursor], Stroke::new(1.0, theme::accent().gamma_multiply(0.6)), 5.0, 4.0));
                 }
                 if let Some(relation) = inferred {
                     let text = if relation == Relation::Horizontal { "Horizontal" } else { "Vertical" };
-                    painter.text(cursor + egui::vec2(14.0, -14.0), Align2::LEFT_BOTTOM, text, FontId::proportional(11.5), theme::GOOD);
+                    painter.text(cursor + egui::vec2(14.0, -14.0), Align2::LEFT_BOTTOM, text, FontId::proportional(11.5), theme::good());
                 }
                 if !note.is_empty() {
-                    painter.text(cursor + egui::vec2(14.0, 14.0), Align2::LEFT_TOP, note, FontId::proportional(11.5), theme::MUTED);
+                    painter.text(cursor + egui::vec2(14.0, 14.0), Align2::LEFT_TOP, note, FontId::proportional(11.5), theme::muted());
                 }
                 for click in &self.clicks {
                     if let Some(s) = screen(click.at) {
-                        painter.circle_filled(s, 3.2, theme::ACCENT);
+                        painter.circle_filled(s, 3.2, theme::accent());
                     }
                 }
             }
@@ -1546,11 +1686,21 @@ impl SketchSession {
         let Some((_, rect)) = self.labels.iter().find(|(id, _)| *id == edit.constraint).copied() else { return };
         let mut submit = false;
         egui::Area::new(egui::Id::unique("dimension editor")).order(egui::Order::Foreground).pivot(Align2::CENTER_CENTER).fixed_pos(rect.center()).show(ctx, |ui| {
-            egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.5, theme::ACCENT)).corner_radius(6).inner_margin(2).show(ui, |ui| {
+            egui::Frame::new().fill(theme::raised()).stroke(Stroke::new(1.5, theme::accent())).corner_radius(6).inner_margin(2).show(ui, |ui| {
                 let response = ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(76.0).frame(egui::Frame::NONE).margin(egui::vec2(6.0, 4.0)));
                 if edit.needs_focus {
+                    // The box is laid out invisibly on its first frame and cannot take focus
+                    // then, so keep asking until it has it. Start with the value selected,
+                    // so typing replaces it.
                     response.request_focus();
-                    edit.needs_focus = false;
+                    ui.ctx().request_repaint();
+                    if response.has_focus() {
+                        edit.needs_focus = false;
+                        let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+                        let end = egui::text::CCursor::new(edit.text.chars().count());
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
+                        state.store(ui.ctx(), response.id);
+                    }
                 }
                 if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     submit = true;
@@ -1665,11 +1815,224 @@ impl SketchSession {
                 (add(a, mul(d, dot(sub(c, a), d))), "T")
             }
             K::Midpoint { point, .. } => (g.point(*point)?, "M"),
+            K::Symmetric { b, .. } => (g.point(*b)?, "S"),
             K::PointOnLine { point, .. } | K::PointOnCircle { point, .. } => (g.point(*point)?, "on"),
             K::Coincident { a, .. } => (g.point(*a)?, "C"),
             K::Fixed { point } => (g.point(*point)?, "F"),
             _ => return None,
         })
+    }
+
+    // --- fillet, mirror, pattern ----------------------------------------------
+
+    /// Round the corner at `corner`, where exactly two lines must meet.
+    pub fn fillet_corner(&mut self, corner: Id) {
+        let lines: Vec<(Id, Id)> = self
+            .geo
+            .curves
+            .iter()
+            .filter_map(|c| match c.kind {
+                CurveKind::Line { a, b } if a == corner => Some((c.id, b)),
+                CurveKind::Line { a, b } if b == corner => Some((c.id, a)),
+                _ => None,
+            })
+            .collect();
+        let meeting = self.geo.curves.iter().filter(|c| curve_points(&c.kind).contains(&corner)).count();
+        if lines.len() != 2 || meeting != 2 {
+            self.message = Some("A fillet needs a corner where exactly two lines meet.".into());
+            return;
+        }
+        let r = self.fillet_radius;
+        let (Some(p), Some(a), Some(b)) = (self.geo.point(corner), self.geo.point(lines[0].1), self.geo.point(lines[1].1)) else { return };
+        let (u1, u2) = (unit(sub(a, p)), unit(sub(b, p)));
+        let theta = dot(u1, u2).clamp(-1.0, 1.0).acos();
+        if theta < 1e-3 || theta > std::f64::consts::PI - 1e-3 {
+            self.message = Some("These two lines run straight into each other, so there is no corner to round.".into());
+            return;
+        }
+        let reach = r / (theta / 2.0).tan();
+        if reach > length(sub(a, p)) - 1e-6 || reach > length(sub(b, p)) - 1e-6 {
+            self.message = Some(format!("A radius of {} is too large for this corner.", format_value(r)));
+            return;
+        }
+        let before = self.geo.clone();
+        let (t1, t2) = (add(p, mul(u1, reach)), add(p, mul(u2, reach)));
+        let c = add(p, mul(unit(add(u1, u2)), r / (theta / 2.0).sin()));
+        let g = &mut self.geo;
+        let (i1, i2, ic) = (new_point(g, t1), new_point(g, t2), new_point(g, c));
+        // Each line now stops where the arc begins.
+        for ((line, _), stop) in lines.iter().zip([i1, i2]) {
+            if let Some(CurveKind::Line { a, b }) = g.curves.iter_mut().find(|c| c.id == *line).map(|c| &mut c.kind) {
+                if *a == corner {
+                    *a = stop;
+                } else {
+                    *b = stop;
+                }
+            }
+        }
+        let (start, end) = if cross(sub(t1, c), sub(t2, c)) > 0.0 { (i1, i2) } else { (i2, i1) };
+        let arc = new_curve(g, CurveKind::Arc { center: ic, start, end }, false);
+        new_constraint(g, K::Tangent { line: lines[0].0, circle: arc });
+        new_constraint(g, K::Tangent { line: lines[1].0, circle: arc });
+        new_constraint(g, K::Radius { circle: arc, value: r });
+        // Anything that was tied to the sharp corner stays tied to where the lines would meet.
+        if corner == ORIGIN || g.constraints.iter().any(|k| refs(&k.kind).0.contains(&corner)) {
+            new_constraint(g, K::PointOnLine { point: corner, line: lines[0].0 });
+            new_constraint(g, K::PointOnLine { point: corner, line: lines[1].0 });
+        }
+        tidy(&mut self.geo);
+        self.commit(before, "That fillet conflicts with the relations already in the sketch.");
+    }
+
+    /// The line to mirror across and the curves to mirror: a selected centerline
+    /// is the mirror line; without one, the line selected last is.
+    fn mirror_parts(&self) -> Option<(Id, Vec<Id>)> {
+        let curves: Vec<Id> = self.selection.iter().filter_map(|p| if let Pick::Curve(id) = p { Some(*id) } else { None }).collect();
+        let is_line = |id: &Id| self.line_ends(*id).is_some();
+        let centerlines: Vec<Id> = curves.iter().copied().filter(|id| is_line(id) && self.geo.curve(*id).is_some_and(|c| c.construction)).collect();
+        let axis = if centerlines.len() == 1 { centerlines[0] } else { *curves.last().filter(|id| is_line(id))? };
+        let others: Vec<Id> = curves.into_iter().filter(|id| *id != axis).collect();
+        (!others.is_empty()).then_some((axis, others))
+    }
+    pub fn can_mirror(&self) -> bool {
+        self.mirror_parts().is_some()
+    }
+    /// Add mirror images of the selected curves, tied to the originals so they stay mirrored.
+    pub fn mirror_selection(&mut self) {
+        let Some((axis, sources)) = self.mirror_parts() else {
+            self.message = Some("Select what to mirror and a line to mirror across.".into());
+            return;
+        };
+        let Some((a, b)) = self.line_ends(axis) else { return };
+        let d = unit(sub(b, a));
+        let before = self.geo.clone();
+        let mut twin: std::collections::HashMap<Id, Id> = std::collections::HashMap::new();
+        let mut added = vec![];
+        for source in sources {
+            let Some(curve) = self.geo.curve(source).cloned() else { continue };
+            let mut image = |g: &mut SketchGeometry, id: Id| -> Id {
+                if let Some(t) = twin.get(&id) {
+                    return *t;
+                }
+                let v = sub(g.point(id).unwrap_or([0.0, 0.0]), a);
+                let t = if cross(v, d).abs() < 1e-9 {
+                    id // on the mirror line: it is its own image
+                } else {
+                    let t = new_point(g, add(a, sub(mul(d, 2.0 * dot(v, d)), v)));
+                    new_constraint(g, K::Symmetric { a: id, b: t, line: axis });
+                    t
+                };
+                twin.insert(id, t);
+                t
+            };
+            let g = &mut self.geo;
+            let kind = match curve.kind {
+                CurveKind::Line { a, b } => CurveKind::Line { a: image(g, a), b: image(g, b) },
+                CurveKind::Circle { center, radius } => CurveKind::Circle { center: image(g, center), radius },
+                // A mirror image turns the other way, so the ends swap.
+                CurveKind::Arc { center, start, end } => CurveKind::Arc { center: image(g, center), start: image(g, end), end: image(g, start) },
+            };
+            let round = matches!(kind, CurveKind::Circle { .. });
+            let copy = new_curve(g, kind, curve.construction);
+            if round {
+                new_constraint(g, K::EqualRadius { a: source, b: copy });
+            }
+            added.push(Pick::Curve(copy));
+        }
+        if self.commit(before, "The mirrored copy conflicts with relations already in the sketch.") {
+            self.selection = added;
+        }
+    }
+
+    pub fn can_pattern(&self) -> bool {
+        self.has_curve_selected()
+    }
+    /// Begin setting up a pattern of the selected curves. A selected point becomes the centre of a circular one.
+    pub fn start_pattern(&mut self, kind: PatternKind) {
+        let source: Vec<Id> = self.selection.iter().filter_map(|p| if let Pick::Curve(id) = p { Some(*id) } else { None }).collect();
+        if source.is_empty() {
+            self.message = Some("Select the curves to copy first.".into());
+            return;
+        }
+        let center = self.selection.iter().find_map(|p| if let Pick::Point(id) = p { self.geo.point(*id).map(|at| Anchor { id: Some(*id), at }) } else { None }).unwrap_or(Anchor { id: Some(ORIGIN), at: [0.0, 0.0] });
+        // A first guess at the spacing: one and a half times the width of what is copied.
+        let xs: Vec<f64> = source.iter().filter_map(|id| self.geo.curve(*id)).flat_map(|c| curve_outline(&self.geo, &c.kind)).map(|p| p[0]).collect();
+        let width = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max) - xs.iter().copied().fold(f64::INFINITY, f64::min);
+        let spacing = if width.is_finite() && width > 1e-6 { (width * 1.5).ceil() } else { 20.0 };
+        self.tool = Tool::Select;
+        self.clicks.clear();
+        self.dim_target = None;
+        self.pattern = Some(Pattern { kind, count: if kind == PatternKind::Linear { 3 } else { 6 }, spacing, angle: 0.0, total: 360.0, source, center });
+    }
+    pub fn apply_pattern(&mut self) {
+        let Some(pattern) = self.pattern.take() else { return };
+        let before = self.geo.clone();
+        let added = build_pattern(&mut self.geo, &pattern);
+        if self.commit(before, "The copies conflict with relations already in the sketch.") {
+            self.selection = added.into_iter().map(Pick::Curve).collect();
+        }
+    }
+
+    /// Settings for the tool in use, shown at the top of the side panel. Returns whether there were any.
+    pub fn options_panel(&mut self, ui: &mut egui::Ui) -> bool {
+        let number = |ui: &mut egui::Ui, label: &str, value: &mut f64, suffix: &str, range: std::ops::RangeInclusive<f64>| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).color(theme::muted()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(egui::DragValue::new(value).speed(0.25).range(range).custom_formatter(|v, _| format_value(v)).custom_parser(parse_value).suffix(suffix).min_size(egui::vec2(96.0, theme::HIT)));
+                });
+            });
+        };
+        let whole = |ui: &mut egui::Ui, label: &str, value: &mut usize, range: std::ops::RangeInclusive<usize>| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).color(theme::muted()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(egui::DragValue::new(value).speed(0.08).range(range).min_size(egui::vec2(96.0, theme::HIT)));
+                });
+            });
+        };
+        let mut decision = None;
+        if let Some(pattern) = &mut self.pattern {
+            ui.label(RichText::new(if pattern.kind == PatternKind::Linear { "Linear pattern" } else { "Circular pattern" }).strong());
+            ui.add_space(2.0);
+            whole(ui, "Count, with the original", &mut pattern.count, 2..=200);
+            match pattern.kind {
+                PatternKind::Linear => {
+                    number(ui, "Spacing", &mut pattern.spacing, " mm", 0.001..=1.0e6);
+                    number(ui, "Direction", &mut pattern.angle, "°", -360.0..=360.0);
+                }
+                PatternKind::Circular => {
+                    number(ui, "Spread over", &mut pattern.total, "°", 1.0..=360.0);
+                    ui.label(RichText::new(if pattern.center.id == Some(ORIGIN) { "Around the origin. Select a point as well to turn around it instead." } else { "Around the selected point." }).size(11.5).color(theme::faint()));
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new(format!("{}  Add copies", icon::CHECK)).color(theme::on_accent())).fill(theme::accent())).on_hover_text("Add the copies  (Enter)").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("Cancel").on_hover_text("Esc").clicked() {
+                    decision = Some(false);
+                }
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !ui.ctx().egui_wants_keyboard_input() {
+                decision = Some(true);
+            }
+        } else if self.tool == Tool::Polygon {
+            ui.label(RichText::new("Polygon").strong());
+            whole(ui, "Sides", &mut self.polygon_sides, 3..=40);
+        } else if self.tool == Tool::Fillet {
+            ui.label(RichText::new("Fillet").strong());
+            number(ui, "Radius", &mut self.fillet_radius, " mm", 0.001..=1.0e6);
+        } else {
+            return false;
+        }
+        match decision {
+            Some(true) => self.apply_pattern(),
+            Some(false) => self.pattern = None,
+            None => {}
+        }
+        true
     }
 
     // --- side panel ----------------------------------------------------------
@@ -1702,7 +2065,7 @@ impl SketchSession {
         if has_entities {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(if filtered { "Showing the selection only" } else { "Showing the whole sketch" }).size(12.0).color(theme::MUTED));
+                ui.label(RichText::new(if filtered { "Showing the selection only" } else { "Showing the whole sketch" }).size(12.0).color(theme::muted()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(egui::Button::new(RichText::new(if filtered { "Show all" } else { "Selection only" }).size(12.0)).fill(Color32::TRANSPARENT)).clicked() {
                         self.show_all = !self.show_all;
@@ -1715,13 +2078,13 @@ impl SketchSession {
         let mut select = None;
         let header = |ui: &mut egui::Ui, title: &str, count: usize| {
             ui.add_space(12.0);
-            ui.label(RichText::new(format!("{title}  {count}")).size(11.0).color(theme::FAINT).strong());
+            ui.label(RichText::new(format!("{title}  {count}")).size(11.0).color(theme::faint()).strong());
             ui.add_space(2.0);
         };
 
         header(ui, "DIMENSIONS", dimensions.len());
         if dimensions.is_empty() {
-            ui.label(RichText::new(if filtered { "None on the selection." } else { "None yet. Press D and click a line or circle." }).size(12.0).color(theme::FAINT));
+            ui.label(RichText::new(if filtered { "None on the selection." } else { "None yet. Press D and click a line or circle." }).size(12.0).color(theme::faint()));
         }
         for c in dimensions {
             let (p, cv) = refs(&c.kind);
@@ -1742,12 +2105,12 @@ impl SketchSession {
                     ui.set_min_height(theme::HIT);
                     ui.add_space(6.0);
                     let name = ui.add(egui::Label::new(RichText::new(title).size(13.0)).selectable(false).sense(Sense::click()));
-                    let detail = ui.add(egui::Label::new(RichText::new(about.join(" · ")).size(12.0).color(theme::FAINT)).selectable(false).truncate().sense(Sense::click()));
+                    let detail = ui.add(egui::Label::new(RichText::new(about.join(" · ")).size(12.0).color(theme::faint())).selectable(false).truncate().sense(Sense::click()));
                     if name.clicked() || detail.clicked() {
                         select = Some(c.id);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new(icon::X).size(12.0).color(theme::MUTED)).fill(Color32::TRANSPARENT)).on_hover_text("Remove this dimension").clicked() {
+                        if ui.add(egui::Button::new(RichText::new(icon::X).size(12.0).color(theme::muted())).frame(false)).on_hover_text("Remove this dimension").clicked() {
                             remove = Some(c.id);
                         }
                         let mut value = c.kind.value().unwrap_or(0.0);
@@ -1767,13 +2130,13 @@ impl SketchSession {
                 self.highlight = Some(c.id);
             }
             if selected || hovered {
-                ui.painter().set(background, egui::Shape::rect_filled(row.rect, theme::RADIUS, if selected { theme::SELECT.gamma_multiply(0.18) } else { theme::HOVER }));
+                ui.painter().set(background, egui::Shape::rect_filled(row.rect, theme::RADIUS, if selected { theme::select().gamma_multiply(0.18) } else { theme::hover() }));
             }
         }
 
         header(ui, "RELATIONS", relations.len());
         if relations.is_empty() {
-            ui.label(RichText::new(if filtered { "None on the selection." } else { "None yet. Select geometry, then add one above." }).size(12.0).color(theme::FAINT));
+            ui.label(RichText::new(if filtered { "None on the selection." } else { "None yet. Select geometry, then add one above." }).size(12.0).color(theme::faint()));
         }
         for c in relations {
             let (p, cv) = refs(&c.kind);
@@ -1786,15 +2149,15 @@ impl SketchSession {
                     ui.add_space(6.0);
                     let glyph = self.relation_badge(&c.kind).map(|b| b.1).unwrap_or("·");
                     let (badge, _) = ui.allocate_exact_size(egui::vec2(22.0, 16.0), Sense::hover());
-                    ui.painter().rect_filled(badge, 4.0, theme::GOOD.gamma_multiply(0.22));
-                    ui.painter().text(badge.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(10.5), theme::GOOD);
+                    ui.painter().rect_filled(badge, 4.0, theme::good().gamma_multiply(0.22));
+                    ui.painter().text(badge.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(10.5), theme::good());
                     let name = ui.add(egui::Label::new(RichText::new(kind_name(&c.kind)).size(13.0)).selectable(false).sense(Sense::click()));
-                    let detail = ui.add(egui::Label::new(RichText::new(about.join(" · ")).size(12.0).color(theme::FAINT)).selectable(false).truncate().sense(Sense::click()));
+                    let detail = ui.add(egui::Label::new(RichText::new(about.join(" · ")).size(12.0).color(theme::faint())).selectable(false).truncate().sense(Sense::click()));
                     if name.clicked() || detail.clicked() {
                         select = Some(c.id);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new(icon::X).size(12.0).color(theme::MUTED)).fill(Color32::TRANSPARENT)).on_hover_text("Remove this relation").clicked() {
+                        if ui.add(egui::Button::new(RichText::new(icon::X).size(12.0).color(theme::muted())).frame(false)).on_hover_text("Remove this relation").clicked() {
                             remove = Some(c.id);
                         }
                     });
@@ -1805,7 +2168,7 @@ impl SketchSession {
                 self.highlight = Some(c.id);
             }
             if selected || hovered {
-                ui.painter().set(background, egui::Shape::rect_filled(row.rect, theme::RADIUS, if selected { theme::SELECT.gamma_multiply(0.18) } else { theme::HOVER }));
+                ui.painter().set(background, egui::Shape::rect_filled(row.rect, theme::RADIUS, if selected { theme::select().gamma_multiply(0.18) } else { theme::hover() }));
             }
         }
 
@@ -1819,6 +2182,39 @@ impl SketchSession {
         if let Some(id) = remove {
             self.delete_constraint(id);
         }
+    }
+
+    pub fn demo_edit_dimension(&mut self) {
+        if let Some(id) = self.geo.constraints.iter().find(|c| c.kind.value().is_some()).map(|c| c.id) {
+            self.edit_dimension(id);
+        }
+    }
+    pub fn demo_pattern(&mut self) {
+        let circle = self.geo.curves.iter().find(|c| matches!(c.kind, CurveKind::Circle { .. }) && !c.construction).map(|c| c.id);
+        self.selection = circle.into_iter().map(Pick::Curve).collect();
+        self.start_pattern(PatternKind::Circular);
+    }
+    /// A filleted rectangle with a mirrored hole, for screenshots of a sketch on a face.
+    pub fn demo_face_sketch(&mut self) {
+        let at = |x: f64, y: f64| Anchor { id: None, at: [x, y] };
+        self.set_tool(Tool::Rectangle);
+        self.click_at(at(8.0, 8.0), None);
+        self.click_at(at(52.0, 32.0), None);
+        let corner = self.geo.points[2].id;
+        self.fillet_radius = 6.0;
+        self.fillet_corner(corner);
+        self.set_tool(Tool::Centerline);
+        self.click_at(at(30.0, 4.0), None);
+        self.click_at(at(30.0, 36.0), Some(Relation::Vertical));
+        let axis = self.geo.curves.last().map(|c| c.id);
+        self.set_tool(Tool::Circle);
+        self.click_at(at(18.0, 20.0), None);
+        self.click_at(at(22.0, 20.0), None);
+        let circle = self.geo.curves.last().map(|c| c.id);
+        self.set_tool(Tool::Select);
+        self.selection = circle.into_iter().chain(axis).map(Pick::Curve).collect();
+        self.mirror_selection();
+        self.selection.clear();
     }
 
     /// A sketch that uses every kind of shape, for screenshots.
@@ -2114,6 +2510,142 @@ mod tests {
         s.delete_selection();
         assert_eq!(s.geo.curves.len(), 4);
         assert_eq!(s.geo.points.len(), 3);
+    }
+
+    #[test]
+    fn fillet_rounds_a_corner_and_keeps_the_outline_closed() {
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Rectangle, &[ORIGIN_CLICK, at(50.0, 30.0)]);
+        let corner = s.geo.points.iter().find(|p| p.at == [50.0, 30.0]).unwrap().id;
+        s.fillet_radius = 8.0;
+        s.fillet_corner(corner);
+        assert!(s.message.is_none(), "{:?}", s.message);
+        assert_eq!(s.geo.curves.len(), 5);
+        let arc = s.geo.curves.last().unwrap().id;
+        assert!((s.geo.radius(arc).unwrap() - 8.0).abs() < 1e-6);
+        let CurveKind::Arc { center, .. } = s.geo.curves.last().unwrap().kind else { panic!() };
+        let c = s.geo.point(center).unwrap();
+        assert!((c[0] - 42.0).abs() < 1e-6 && (c[1] - 22.0).abs() < 1e-6, "{c:?}");
+        assert_eq!(profile_count(&s), 1);
+        assert_eq!((s.report.dof, s.report.redundant), (2, 0), "still just width and height");
+        // Stretching the rectangle keeps the arc tangent and its radius.
+        let far = s.geo.points.iter().find(|p| (p.at[0] - 50.0).abs() < 1e-6 && p.at[1].abs() < 1e-6).unwrap().id;
+        s.report = sketch::solve(&mut s.geo, Some((far, [70.0, 0.0])));
+        let c = s.geo.point(center).unwrap();
+        assert!((s.geo.radius(arc).unwrap() - 8.0).abs() < 1e-6 && (c[0] - 62.0).abs() < 0.2, "{c:?}");
+
+        // Too big a radius, or a point that is not a corner, is refused with a reason.
+        s.fillet_radius = 500.0;
+        let other = s.geo.points.iter().find(|p| p.at[0].abs() < 0.5 && (p.at[1] - 30.0).abs() < 0.5).unwrap().id;
+        s.fillet_corner(other);
+        assert!(s.message.take().unwrap().contains("too large"));
+        s.fillet_corner(center);
+        assert!(s.message.take().is_some());
+        assert_eq!(s.geo.curves.len(), 5);
+    }
+
+    #[test]
+    fn mirror_makes_copies_that_follow_the_original() {
+        let (mut s, _, _) = session();
+        s.set_tool(Tool::Centerline);
+        s.click_at(ORIGIN_CLICK, None);
+        s.click_at(at(0.0, 40.0), Some(Relation::Vertical));
+        let axis = s.geo.curves[0].id;
+        draw(&mut s, Tool::Circle, &[at(15.0, 10.0), at(19.0, 10.0)]);
+        draw(&mut s, Tool::Arc3, &[at(10.0, 25.0), at(20.0, 25.0), at(15.0, 30.0)]);
+        let (circle, arc) = (s.geo.curves[1].id, s.geo.curves[2].id);
+        s.set_tool(Tool::Select);
+        s.selection = vec![Pick::Curve(circle)];
+        assert!(!s.can_mirror(), "nothing to mirror across yet");
+        s.selection = vec![Pick::Curve(axis), Pick::Curve(circle), Pick::Curve(arc)];
+        assert!(s.can_mirror());
+        let dof = s.report.dof;
+        s.mirror_selection();
+        assert!(s.message.is_none(), "{:?}", s.message);
+        assert_eq!(s.geo.curves.len(), 5);
+        assert_eq!(s.report.dof, dof, "the copies add no freedom of their own");
+        let CurveKind::Circle { center: twin, .. } = s.geo.curves[3].kind else { panic!() };
+        assert_eq!(s.geo.point(twin).unwrap(), [-15.0, 10.0]);
+        // The mirrored arc bulges the same way up.
+        let top = s.outline(&s.geo.curves[4].kind).iter().map(|p| p[1]).fold(f64::MIN, f64::max);
+        assert!((top - 30.0).abs() < 1e-6, "{top}");
+        // Move the original circle; its twin follows, and resizing one resizes both.
+        let CurveKind::Circle { center, .. } = s.geo.curves[1].kind else { panic!() };
+        s.report = sketch::solve(&mut s.geo, Some((center, [22.0, 14.0])));
+        let (p, q) = (s.geo.point(center).unwrap(), s.geo.point(twin).unwrap());
+        assert!((p[0] + q[0]).abs() < 1e-6 && (p[1] - q[1]).abs() < 1e-6 && (p[0] - 22.0).abs() < 0.2, "{p:?} {q:?}");
+        s.set_tool(Tool::Dimension);
+        s.dimension_click(Some(Pick::Curve(circle)), [30.0, 30.0]);
+        s.dimension_click(None, [30.0, 30.0]);
+        s.dim_edit.as_mut().unwrap().text = "12".into();
+        s.apply_dim_edit();
+        assert!((s.geo.radius(s.geo.curves[3].id).unwrap() - 6.0).abs() < 1e-6);
+        s.undo();
+        s.undo();
+        assert_eq!(s.geo.curves.len(), 3, "the mirror is one undo step");
+    }
+
+    #[test]
+    fn patterns_copy_the_selection() {
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Rectangle, &[at(10.0, 0.0), at(20.0, 6.0)]);
+        s.set_tool(Tool::Select);
+        s.selection = s.geo.curves.iter().map(|c| Pick::Curve(c.id)).collect();
+        s.start_pattern(PatternKind::Linear);
+        let p = s.pattern.as_mut().unwrap();
+        assert_eq!((p.count, p.spacing), (3, 15.0));
+        p.count = 4;
+        p.spacing = 25.0;
+        p.angle = 90.0;
+        s.apply_pattern();
+        assert!(s.message.is_none() && s.pattern.is_none());
+        assert_eq!(s.geo.curves.len(), 16);
+        assert_eq!(profile_count(&s), 4);
+        let top = s.geo.points.iter().map(|p| p.at[1]).fold(f64::MIN, f64::max);
+        assert!((top - 81.0).abs() < 1e-6, "{top}");
+        // Copies keep the size of the original: widen it and they widen too.
+        s.set_tool(Tool::Dimension);
+        let bottom = s.geo.curves[0].id;
+        s.dimension_click(Some(Pick::Curve(bottom)), [15.0, -5.0]);
+        s.dimension_click(None, [15.0, -5.0]);
+        s.dim_edit.as_mut().unwrap().text = "14".into();
+        s.apply_dim_edit();
+        let last = s.geo.curves[12].id;
+        let (a, b) = s.line_ends(last).unwrap();
+        assert!((length(sub(a, b)) - 14.0).abs() < 1e-6);
+        s.undo();
+        s.undo();
+        assert_eq!(s.geo.curves.len(), 4, "the pattern is one undo step");
+
+        // Circular: six holes around the origin.
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Circle, &[at(20.0, 0.0), at(23.0, 0.0)]);
+        s.set_tool(Tool::Select);
+        s.selection = vec![Pick::Curve(s.geo.curves[0].id)];
+        s.start_pattern(PatternKind::Circular);
+        s.apply_pattern();
+        assert_eq!(s.geo.curves.len(), 6);
+        let centres: Vec<V2> = s.geo.curves.iter().map(|c| s.geo.point(curve_points(&c.kind)[0]).unwrap()).collect();
+        assert!(centres.iter().all(|c| (length(*c) - 20.0).abs() < 1e-6));
+        assert!((centres[3][0] + 20.0).abs() < 1e-6 && centres[3][1].abs() < 1e-6, "the fourth sits opposite the first");
+        assert_eq!(profile_count(&s), 6);
+        // A part turn puts a copy at each end.
+        s.selection = vec![Pick::Curve(s.geo.curves[0].id)];
+        s.start_pattern(PatternKind::Circular);
+        let p = s.pattern.as_mut().unwrap();
+        p.count = 3;
+        p.total = 90.0;
+        assert!(s.escape() && s.pattern.is_none(), "Esc backs out without adding anything");
+        assert_eq!(s.geo.curves.len(), 6);
+    }
+
+    #[test]
+    fn the_face_demo_builds() {
+        let (mut s, _, _) = session();
+        s.demo_face_sketch();
+        assert!(s.message.is_none(), "{:?}", s.message);
+        assert_eq!(sketch::profiles(&s.finished_geometry()).unwrap().len(), 1, "a plate with two mirrored holes");
+        assert!(s.geo.constraints.iter().any(|c| matches!(c.kind, K::Symmetric { .. })));
     }
 
     #[test]

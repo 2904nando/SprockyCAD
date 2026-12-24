@@ -173,9 +173,13 @@ impl Camera {
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     view: [[f32; 4]; 4],
-    /// width, height, edge width in pixels, unused
+    /// width, height, edge width in pixels, edge opacity
     viewport: [f32; 4],
     base_color: [f32; 4],
+    /// x: face under the pointer, y: selected face (-1 for none)
+    highlight: [f32; 4],
+    hover_color: [f32; 4],
+    select_color: [f32; 4],
 }
 
 #[repr(C)]
@@ -183,6 +187,8 @@ struct Uniforms {
 struct MeshVertex {
     position: [f32; 3],
     normal: [f32; 3],
+    /// Which face the triangle belongs to, for highlighting.
+    face: f32,
 }
 
 /// One corner of the quad that a line segment is widened into.
@@ -202,19 +208,24 @@ struct Uniforms {
     view: mat4x4<f32>,
     viewport: vec4<f32>,
     base_color: vec4<f32>,
+    highlight: vec4<f32>,
+    hover_color: vec4<f32>,
+    select_color: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
 struct MeshOut {
     @builtin(position) position: vec4<f32>,
     @location(0) normal: vec3<f32>,
+    @location(1) @interpolate(flat) face: f32,
 };
 
 @vertex
-fn vs_mesh(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>) -> MeshOut {
+fn vs_mesh(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) face: f32) -> MeshOut {
     var out: MeshOut;
     out.position = u.view_proj * vec4<f32>(position, 1.0);
     out.normal = (u.view * vec4<f32>(normal, 0.0)).xyz;
+    out.face = face;
     return out;
 }
 
@@ -225,7 +236,13 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     // A key light from the upper left plus a headlight, so no face ever goes black.
     let key = normalize(vec3<f32>(-0.35, 0.55, 0.75));
     let shade = 0.52 * max(dot(n, key), 0.0) + 0.30 * max(n.z, 0.0) + 0.30;
-    return vec4<f32>(u.base_color.rgb * shade, 1.0);
+    var color = u.base_color.rgb;
+    if (abs(in.face - u.highlight.y) < 0.5) {
+        color = mix(color, u.select_color.rgb, u.select_color.a);
+    } else if (abs(in.face - u.highlight.x) < 0.5) {
+        color = mix(color, u.hover_color.rgb, u.hover_color.a);
+    }
+    return vec4<f32>(color * shade, 1.0);
 }
 
 struct LineOut {
@@ -255,9 +272,16 @@ fn vs_line(@location(0) a: vec3<f32>, @location(1) b: vec3<f32>, @location(2) co
 
 @fragment
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
-    return in.color;
+    return vec4<f32>(in.color.rgb, in.color.a * u.viewport.w);
 }
 "#;
+
+/// A theme colour as the shader wants it: rgb scaled so shading lands near the colour, and how strongly to mix it in.
+fn tint(c: egui::Color32, strength: f32) -> [f32; 4] {
+    // Lifted toward white so a tinted face stays light enough to read edges and sketches on.
+    let lift = |v: u8| (v as f32 / 255.0) * 0.6 + 0.5;
+    [lift(c.r()), lift(c.g()), lift(c.b()), strength]
+}
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -278,7 +302,7 @@ pub struct SceneRenderer {
     line_bind: wgpu::BindGroup,
     targets: Option<Targets>,
     texture_id: Option<egui::TextureId>,
-    mesh: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    mesh: Option<(wgpu::Buffer, u32)>,
     edges: Option<(wgpu::Buffer, u32)>,
     /// Centre and radius of a sphere around the body, for "zoom to fit".
     pub bounds: Option<(Vec3, f32)>,
@@ -300,7 +324,7 @@ impl SceneRenderer {
         let mesh_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<MeshVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32],
         };
         let line_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<LineVertex>() as u64,
@@ -358,22 +382,28 @@ impl SceneRenderer {
     }
 
     /// Replace the body being shown (or clear it).
-    pub fn set_mesh(&mut self, device: &wgpu::Device, mesh: Option<&RenderMesh>) {
+    /// `faces` gives a face number for each triangle.
+    pub fn set_mesh(&mut self, device: &wgpu::Device, mesh: Option<&RenderMesh>, faces: &[u32]) {
         use wgpu::util::DeviceExt;
         self.mesh = None;
         self.edges = None;
         self.bounds = None;
         let Some(mesh) = mesh.filter(|m| !m.indices.is_empty()) else { return };
 
-        let vertices: Vec<MeshVertex> = mesh.positions.iter().zip(&mesh.normals).map(|(p, n)| MeshVertex { position: *p, normal: *n }).collect();
+        // One vertex per triangle corner, so each triangle can carry its own face number.
+        let vertices: Vec<MeshVertex> = mesh
+            .indices
+            .iter()
+            .enumerate()
+            .map(|(k, i)| MeshVertex { position: mesh.positions[*i as usize], normal: mesh.normals[*i as usize], face: faces.get(k / 3).map_or(-2.0, |f| *f as f32) })
+            .collect();
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh vertices"), contents: bytemuck::cast_slice(&vertices), usage: wgpu::BufferUsages::VERTEX });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh indices"), contents: bytemuck::cast_slice(&mesh.indices), usage: wgpu::BufferUsages::INDEX });
-        self.mesh = Some((vertex_buffer, index_buffer, mesh.indices.len() as u32));
+        self.mesh = Some((vertex_buffer, vertices.len() as u32));
 
         let mut lines = Vec::with_capacity(mesh.edges.len() * 3);
         for pair in mesh.edges.chunks_exact(2) {
             for corner in [[-1.0, 0.0], [1.0, 0.0], [1.0, 1.0], [-1.0, 0.0], [1.0, 1.0], [-1.0, 1.0]] {
-                lines.push(LineVertex { a: pair[0], b: pair[1], corner, color: crate::theme::EDGE });
+                lines.push(LineVertex { a: pair[0], b: pair[1], corner, color: crate::theme::edge() });
             }
         }
         if !lines.is_empty() {
@@ -427,7 +457,8 @@ impl SceneRenderer {
     /// Draw the scene. Returns the image to show.
     /// `presence` fades the body toward the background (1 = normal); sketch mode
     /// uses it so the sketch reads clearly on top.
-    pub fn render(&mut self, render: &egui_wgpu::RenderState, camera: &Camera, size: [u32; 2], pixels_per_point: f32, presence: f32) -> egui::TextureId {
+    /// `faces` are the face under the pointer and the selected face, to tint.
+    pub fn render(&mut self, render: &egui_wgpu::RenderState, camera: &Camera, size: [u32; 2], pixels_per_point: f32, presence: f32, faces: [Option<u32>; 2]) -> egui::TextureId {
         let size = [size[0].max(1), size[1].max(1)];
         self.ensure_targets(render, size);
         let targets = self.targets.as_ref().expect("targets were just created");
@@ -436,15 +467,19 @@ impl SceneRenderer {
         let uniforms = Uniforms {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
             view: camera.view().to_cols_array_2d(),
-            viewport: [size[0] as f32, size[1] as f32, 1.4 * pixels_per_point, 0.0],
+            // Body edges fade with the body, so they are not mistaken for sketch lines.
+            viewport: [size[0] as f32, size[1] as f32, 1.4 * pixels_per_point, if presence < 1.0 { 0.28 } else { 1.0 }],
             base_color: [0.0; 4],
+            highlight: [faces[0].map_or(-1.0, |f| f as f32), faces[1].map_or(-1.0, |f| f as f32), 0.0, 0.0],
+            hover_color: tint(crate::theme::accent(), 0.22),
+            select_color: tint(crate::theme::accent(), 0.50),
         };
-        let bg = crate::theme::VIEWPORT;
+        let bg = crate::theme::viewport();
         let mut uniforms = uniforms;
         for k in 0..3 {
-            // The shader multiplies by a shade of at most ~1.1, so fade toward a slightly lifted background.
-            let floor = [bg.r(), bg.g(), bg.b()][k] as f32 / 255.0 * 1.6;
-            uniforms.base_color[k] = floor + (crate::theme::BODY[k] - floor) * presence;
+            // Faded, the body sits just off the background: a little lighter on the dark theme, a little darker on the light one.
+            let floor = [bg.r(), bg.g(), bg.b()][k] as f32 / 255.0 * if crate::theme::is_dark() { 1.18 } else { 1.0 };
+            uniforms.base_color[k] = floor + (crate::theme::body()[k] - floor) * presence;
         }
         render.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
 
@@ -466,12 +501,11 @@ impl SceneRenderer {
                 }),
                 ..Default::default()
             });
-            if let Some((vertices, indices, count)) = &self.mesh {
+            if let Some((vertices, count)) = &self.mesh {
                 pass.set_pipeline(&self.mesh_pipeline);
                 pass.set_bind_group(0, &self.mesh_bind, &[]);
                 pass.set_vertex_buffer(0, vertices.slice(..));
-                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..*count, 0, 0..1);
+                pass.draw(0..*count, 0..1);
             }
             if let Some((buffer, count)) = &self.edges {
                 pass.set_pipeline(&self.line_pipeline);

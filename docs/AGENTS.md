@@ -106,7 +106,8 @@ points to satisfy them, and the closed regions become the profiles.
 - Relations: `coincident`, `fixed`, `horizontal`, `vertical`,
   `horizontal_points`, `vertical_points`, `parallel`, `perpendicular`,
   `equal_length`, `equal_radius`, `point_on_line`, `point_on_circle`,
-  `midpoint`, `tangent`.
+  `midpoint`, `tangent`, `symmetric` (points `a` and `b` mirror each other
+  across `line`).
 - Dimensions (each has a `value`, in mm or degrees): `distance`,
   `horizontal_distance`, `vertical_distance`, `point_line_distance`, `radius`,
   `diameter`, `angle`.
