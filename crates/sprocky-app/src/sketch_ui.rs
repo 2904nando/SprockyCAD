@@ -5,20 +5,50 @@
 
 use crate::theme;
 use crate::viewport::Camera;
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Response, Stroke};
+use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, Response, RichText, Sense, Stroke};
+use egui_phosphor::regular as icon;
 use glam::Vec3;
 use sprocky_core::sketch::{self, Constraint, ConstraintKind as K, Curve, CurveKind, Id, Point, SketchGeometry, SolveReport, Status, ORIGIN};
 use sprocky_core::{Frame, Plane};
+use std::f64::consts::TAU;
 
 type V2 = [f64; 2];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Points that are pinned down are drawn black with a light ring; free ones are blue.
+const LOCKED: Color32 = Color32::from_rgb(8, 9, 11);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Tool {
     Select,
     Line,
+    Centerline,
     Rectangle,
+    CenterRectangle,
     Circle,
+    Circle3,
+    Arc,
+    TangentArc,
+    Arc3,
+    Polygon,
+    Slot,
     Dimension,
+}
+
+impl Tool {
+    /// How many clicks a shape needs before the one that finishes it.
+    fn clicks_before_last(self) -> usize {
+        match self {
+            Tool::Select | Tool::Dimension => 0,
+            Tool::Line | Tool::Centerline | Tool::Rectangle | Tool::CenterRectangle | Tool::Circle | Tool::TangentArc | Tool::Polygon => 1,
+            Tool::Circle3 | Tool::Arc | Tool::Arc3 | Tool::Slot => 2,
+        }
+    }
+    fn draws(self) -> bool {
+        !matches!(self, Tool::Select | Tool::Dimension)
+    }
+    fn chains(self) -> bool {
+        matches!(self, Tool::Line | Tool::Centerline)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,16 +78,27 @@ pub struct DimEdit {
     needs_focus: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Anchor {
-    id: Option<Id>,
-    at: V2,
+/// A click of a drawing tool: where it landed, and the existing point it snapped to.
+#[derive(Clone, Copy, Debug)]
+pub struct Anchor {
+    pub id: Option<Id>,
+    pub at: V2,
 }
 
-struct Drag {
-    point: Id,
-    before: SketchGeometry,
-    moved: bool,
+/// What the dimension tool has picked so far.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DimTarget {
+    Point(Id),
+    Line(Id),
+    Points(Id, Id),
+    PointLine(Id, Id),
+    Lines(Id, Id),
+    Round(Id),
+}
+
+enum Drag {
+    Point { id: Id, before: SketchGeometry, moved: bool },
+    Label { id: Id, before: SketchGeometry, moved: bool },
 }
 
 pub struct SketchSession {
@@ -70,12 +111,17 @@ pub struct SketchSession {
     pub tool: Tool,
     pub selection: Vec<Pick>,
     pub dim_edit: Option<DimEdit>,
+    pub polygon_sides: usize,
     /// Something went wrong that the user should hear about; the app shows and clears it.
     pub message: Option<String>,
-    anchor: Option<Anchor>,
+    clicks: Vec<Anchor>,
     chain_start: Option<Id>,
     drag: Option<Drag>,
-    dim_pick: Option<Id>,
+    dim_target: Option<DimTarget>,
+    /// The constraint under the pointer in the side panel, lit up in the view.
+    highlight: Option<Id>,
+    show_all: bool,
+    panel_edit: Option<(Id, SketchGeometry)>,
     undo: Vec<SketchGeometry>,
     redo: Vec<SketchGeometry>,
     labels: Vec<(Id, Rect)>,
@@ -90,6 +136,15 @@ fn add(a: V2, b: V2) -> V2 {
 fn mul(a: V2, k: f64) -> V2 {
     [a[0] * k, a[1] * k]
 }
+fn dot(a: V2, b: V2) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+fn cross(a: V2, b: V2) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+fn perp(a: V2) -> V2 {
+    [-a[1], a[0]]
+}
 fn length(a: V2) -> f64 {
     (a[0] * a[0] + a[1] * a[1]).sqrt()
 }
@@ -101,16 +156,78 @@ fn unit(a: V2) -> V2 {
         mul(a, 1.0 / l)
     }
 }
+fn angle_of(a: V2) -> f64 {
+    a[1].atan2(a[0])
+}
+
+/// The centre of the circle through three points, if they are not in a line.
+fn circumcenter(a: V2, b: V2, c: V2) -> Option<V2> {
+    let d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+    if d.abs() < 1e-9 {
+        return None;
+    }
+    let (sa, sb, sc) = (dot(a, a), dot(b, b), dot(c, c));
+    Some([(sa * (b[1] - c[1]) + sb * (c[1] - a[1]) + sc * (a[1] - b[1])) / d, (sa * (c[0] - b[0]) + sb * (a[0] - c[0]) + sc * (b[0] - a[0])) / d])
+}
 
 /// Show a length without noise: up to three decimals, no trailing zeros.
 pub fn format_value(v: f64) -> String {
     let s = format!("{v:.3}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
+    let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { &s };
     if s.is_empty() || s == "-0" {
         "0".into()
     } else {
         s.into()
     }
+}
+
+/// Read a typed value. Plain arithmetic works, so "25.4*2" or "(60-8)/2" are fine.
+pub fn parse_value(text: &str) -> Option<f64> {
+    let s: Vec<char> = text.replace(',', ".").chars().filter(|c| !c.is_whitespace()).collect();
+    fn expr(s: &[char], i: &mut usize) -> Option<f64> {
+        let mut v = term(s, i)?;
+        while *i < s.len() && (s[*i] == '+' || s[*i] == '-') {
+            let op = s[*i];
+            *i += 1;
+            let r = term(s, i)?;
+            v = if op == '+' { v + r } else { v - r };
+        }
+        Some(v)
+    }
+    fn term(s: &[char], i: &mut usize) -> Option<f64> {
+        let mut v = factor(s, i)?;
+        while *i < s.len() && (s[*i] == '*' || s[*i] == '/') {
+            let op = s[*i];
+            *i += 1;
+            let r = factor(s, i)?;
+            v = if op == '*' { v * r } else { v / r };
+        }
+        Some(v)
+    }
+    fn factor(s: &[char], i: &mut usize) -> Option<f64> {
+        match s.get(*i)? {
+            '-' => {
+                *i += 1;
+                Some(-factor(s, i)?)
+            }
+            '(' => {
+                *i += 1;
+                let v = expr(s, i)?;
+                (s.get(*i) == Some(&')')).then(|| *i += 1)?;
+                Some(v)
+            }
+            _ => {
+                let start = *i;
+                while *i < s.len() && (s[*i].is_ascii_digit() || s[*i] == '.') {
+                    *i += 1;
+                }
+                s[start..*i].iter().collect::<String>().parse().ok()
+            }
+        }
+    }
+    let mut i = 0;
+    let v = expr(&s, &mut i)?;
+    (i == s.len() && v.is_finite()).then_some(v)
 }
 
 /// The points and curves a constraint refers to.
@@ -127,6 +244,26 @@ fn refs(kind: &K) -> (Vec<Id>, Vec<Id>) {
     }
 }
 
+fn kind_name(kind: &K) -> &'static str {
+    match kind {
+        K::Coincident { .. } | K::PointOnLine { .. } | K::PointOnCircle { .. } => "Coincident",
+        K::Fixed { .. } => "Fixed",
+        K::Horizontal { .. } | K::HorizontalPoints { .. } => "Horizontal",
+        K::Vertical { .. } | K::VerticalPoints { .. } => "Vertical",
+        K::Parallel { .. } => "Parallel",
+        K::Perpendicular { .. } => "Perpendicular",
+        K::EqualLength { .. } | K::EqualRadius { .. } => "Equal",
+        K::Midpoint { .. } => "Midpoint",
+        K::Tangent { .. } => "Tangent",
+        K::Distance { .. } | K::PointLineDistance { .. } => "Distance",
+        K::HorizontalDistance { .. } => "Horizontal distance",
+        K::VerticalDistance { .. } => "Vertical distance",
+        K::Radius { .. } => "Radius",
+        K::Diameter { .. } => "Diameter",
+        K::Angle { .. } => "Angle",
+    }
+}
+
 fn curve_points(kind: &CurveKind) -> Vec<Id> {
     match kind {
         CurveKind::Line { a, b } => vec![*a, *b],
@@ -136,15 +273,22 @@ fn curve_points(kind: &CurveKind) -> Vec<Id> {
 }
 
 /// Drop constraints that lost what they referred to, and points nothing uses.
+/// A point survives without a curve only while a constraint ties it to
+/// something that is still there (the centre of a centre rectangle, say).
 fn tidy(g: &mut SketchGeometry) {
-    let used: Vec<Id> = g.curves.iter().flat_map(|c| curve_points(&c.kind)).collect();
-    g.points.retain(|p| used.contains(&p.id));
-    let points: Vec<Id> = g.points.iter().map(|p| p.id).chain([ORIGIN]).collect();
     let curves: Vec<Id> = g.curves.iter().map(|c| c.id).collect();
-    g.constraints.retain(|c| {
-        let (p, cv) = refs(&c.kind);
-        p.iter().all(|id| points.contains(id)) && cv.iter().all(|id| curves.contains(id))
-    });
+    g.constraints.retain(|c| refs(&c.kind).1.iter().all(|id| curves.contains(id)));
+    let on_curve: Vec<Id> = g.curves.iter().flat_map(|c| curve_points(&c.kind)).collect();
+    let mut keep = on_curve.clone();
+    for c in &g.constraints {
+        let (points, curves) = refs(&c.kind);
+        if !curves.is_empty() || points.iter().any(|p| on_curve.contains(p)) {
+            keep.extend(points);
+        }
+    }
+    g.points.retain(|p| keep.contains(&p.id));
+    let points: Vec<Id> = g.points.iter().map(|p| p.id).chain([ORIGIN]).collect();
+    g.constraints.retain(|c| refs(&c.kind).0.iter().all(|id| points.contains(id)));
 }
 
 fn new_point(g: &mut SketchGeometry, at: V2) -> Id {
@@ -152,15 +296,188 @@ fn new_point(g: &mut SketchGeometry, at: V2) -> Id {
     g.points.push(Point { id, at });
     id
 }
-fn new_curve(g: &mut SketchGeometry, kind: CurveKind) -> Id {
+fn new_curve(g: &mut SketchGeometry, kind: CurveKind, construction: bool) -> Id {
     let id = g.next_curve_id();
-    g.curves.push(Curve { id, construction: false, kind });
+    g.curves.push(Curve { id, construction, kind });
     id
 }
 fn new_constraint(g: &mut SketchGeometry, kind: K) -> Id {
     let id = g.next_constraint_id();
-    g.constraints.push(Constraint { id, kind });
+    g.constraints.push(Constraint { id, kind, label: None });
     id
+}
+fn pid(g: &mut SketchGeometry, a: Anchor) -> Id {
+    a.id.unwrap_or_else(|| new_point(g, a.at))
+}
+
+/// Add what `tool` draws to `g`: `clicks` came first, `last` finishes the shape.
+/// Returns the point a chain continues from. `Err("")` means the shape has no
+/// size yet; any other error is worth telling the user.
+fn build_shape(g: &mut SketchGeometry, tool: Tool, clicks: &[Anchor], last: Anchor, inferred: Option<Relation>, sides: usize) -> Result<Option<Id>, &'static str> {
+    const EMPTY: Result<Option<Id>, &'static str> = Err("");
+    let first = *clicks.first().ok_or("")?;
+    match tool {
+        Tool::Select | Tool::Dimension => EMPTY,
+        Tool::Line | Tool::Centerline => {
+            if length(sub(last.at, first.at)) < 1e-9 || (last.id.is_some() && last.id == first.id) {
+                return EMPTY;
+            }
+            let (a, b) = (pid(g, first), pid(g, last));
+            let line = new_curve(g, CurveKind::Line { a, b }, tool == Tool::Centerline);
+            match inferred {
+                Some(Relation::Horizontal) => drop(new_constraint(g, K::Horizontal { line })),
+                Some(Relation::Vertical) => drop(new_constraint(g, K::Vertical { line })),
+                _ => {}
+            }
+            Ok(Some(b))
+        }
+        Tool::Rectangle | Tool::CenterRectangle => {
+            let centered = tool == Tool::CenterRectangle;
+            // For a centre rectangle the first click is the middle, so the far corner is mirrored through it.
+            let far = if centered { sub(mul(first.at, 2.0), last.at) } else { first.at };
+            if (last.at[0] - far[0]).abs() < 1e-9 || (last.at[1] - far[1]).abs() < 1e-9 {
+                return EMPTY;
+            }
+            let p1 = if centered { new_point(g, far) } else { pid(g, first) };
+            let p2 = new_point(g, [last.at[0], far[1]]);
+            let p3 = pid(g, last);
+            let p4 = new_point(g, [far[0], last.at[1]]);
+            for (i, (a, b)) in [(p1, p2), (p2, p3), (p3, p4), (p4, p1)].into_iter().enumerate() {
+                let line = new_curve(g, CurveKind::Line { a, b }, false);
+                new_constraint(g, if i % 2 == 0 { K::Horizontal { line } } else { K::Vertical { line } });
+            }
+            if centered {
+                let center = pid(g, first);
+                let diagonal = new_curve(g, CurveKind::Line { a: p1, b: p3 }, true);
+                new_curve(g, CurveKind::Line { a: p2, b: p4 }, true);
+                new_constraint(g, K::Midpoint { point: center, line: diagonal });
+            }
+            Ok(None)
+        }
+        Tool::Circle => {
+            let radius = length(sub(last.at, first.at));
+            if radius < 1e-9 {
+                return EMPTY;
+            }
+            let center = pid(g, first);
+            new_curve(g, CurveKind::Circle { center, radius }, false);
+            Ok(None)
+        }
+        Tool::Circle3 => {
+            let Some(c) = circumcenter(first.at, clicks[1].at, last.at) else { return EMPTY };
+            let center = new_point(g, c);
+            new_curve(g, CurveKind::Circle { center, radius: length(sub(first.at, c)) }, false);
+            Ok(None)
+        }
+        Tool::Arc => {
+            let (c, s) = (first.at, clicks[1].at);
+            let r = length(sub(s, c));
+            if r < 1e-9 || length(sub(last.at, c)) < 1e-9 {
+                return EMPTY;
+            }
+            let e = add(c, mul(unit(sub(last.at, c)), r));
+            if length(sub(e, s)) < 1e-9 {
+                return EMPTY;
+            }
+            let center = pid(g, first);
+            let start = pid(g, clicks[1]);
+            let end = last.id.unwrap_or_else(|| new_point(g, e));
+            // Arcs run counter-clockwise, so the shorter way round decides which end is which.
+            let (start, end) = if cross(sub(s, c), sub(e, c)) > 0.0 { (start, end) } else { (end, start) };
+            new_curve(g, CurveKind::Arc { center, start, end }, false);
+            Ok(None)
+        }
+        Tool::Arc3 => {
+            let (s, e, via) = (first.at, clicks[1].at, last.at);
+            let Some(c) = circumcenter(s, e, via) else { return EMPTY };
+            let turn = |p: V2| (angle_of(sub(p, c)) - angle_of(sub(s, c))).rem_euclid(TAU);
+            let center = new_point(g, c);
+            let (a, b) = (pid(g, first), pid(g, clicks[1]));
+            let (start, end) = if turn(via) < turn(e) { (a, b) } else { (b, a) };
+            new_curve(g, CurveKind::Arc { center, start, end }, false);
+            Ok(None)
+        }
+        Tool::TangentArc => {
+            let from = first.id.ok_or("Start a tangent arc from the end of a line.")?;
+            let line = g.curves.iter().find_map(|c| match c.kind {
+                CurveKind::Line { a, b } if a == from => Some((c.id, b)),
+                CurveKind::Line { a, b } if b == from => Some((c.id, a)),
+                _ => None,
+            });
+            let (line, other) = line.ok_or("Start a tangent arc from the end of a line.")?;
+            let p = first.at;
+            let d = unit(sub(p, g.point(other).ok_or("")?));
+            let w = sub(last.at, p);
+            let n = perp(d);
+            let denom = 2.0 * dot(n, w);
+            if denom.abs() < 1e-9 || length(w) < 1e-9 {
+                return EMPTY;
+            }
+            let center = new_point(g, add(p, mul(n, dot(w, w) / denom)));
+            let end = pid(g, last);
+            let (start, end) = if cross(d, w) > 0.0 { (from, end) } else { (end, from) };
+            let arc = new_curve(g, CurveKind::Arc { center, start, end }, false);
+            new_constraint(g, K::Tangent { line, circle: arc });
+            Ok(None)
+        }
+        Tool::Polygon => {
+            let r = length(sub(last.at, first.at));
+            if r < 1e-9 {
+                return EMPTY;
+            }
+            let sides = sides.clamp(3, 40);
+            let center = pid(g, first);
+            let ring = new_curve(g, CurveKind::Circle { center, radius: r }, true);
+            let a0 = angle_of(sub(last.at, first.at));
+            let corners: Vec<Id> = (0..sides)
+                .map(|k| {
+                    let a = a0 + k as f64 * TAU / sides as f64;
+                    if k == 0 {
+                        pid(g, last)
+                    } else {
+                        new_point(g, add(first.at, [r * a.cos(), r * a.sin()]))
+                    }
+                })
+                .collect();
+            let mut first_side = None;
+            for k in 0..sides {
+                let side = new_curve(g, CurveKind::Line { a: corners[k], b: corners[(k + 1) % sides] }, false);
+                new_constraint(g, K::PointOnCircle { point: corners[k], circle: ring });
+                match first_side {
+                    None => first_side = Some(side),
+                    Some(f) => drop(new_constraint(g, K::EqualLength { a: f, b: side })),
+                }
+            }
+            Ok(None)
+        }
+        Tool::Slot => {
+            let (a, b) = (first.at, clicks[1].at);
+            if length(sub(b, a)) < 1e-9 {
+                return EMPTY;
+            }
+            let d = unit(sub(b, a));
+            let n = perp(d);
+            let r = dot(sub(last.at, a), n).abs();
+            if r < 1e-9 {
+                return EMPTY;
+            }
+            let (ca, cb) = (pid(g, first), pid(g, clicks[1]));
+            let a1 = new_point(g, add(a, mul(n, r)));
+            let a2 = new_point(g, sub(a, mul(n, r)));
+            let b1 = new_point(g, add(b, mul(n, r)));
+            let b2 = new_point(g, sub(b, mul(n, r)));
+            new_curve(g, CurveKind::Line { a: ca, b: cb }, true);
+            let side1 = new_curve(g, CurveKind::Line { a: a1, b: b1 }, false);
+            let side2 = new_curve(g, CurveKind::Line { a: a2, b: b2 }, false);
+            let cap_a = new_curve(g, CurveKind::Arc { center: ca, start: a1, end: a2 }, false);
+            let cap_b = new_curve(g, CurveKind::Arc { center: cb, start: b2, end: b1 }, false);
+            for (line, circle) in [(side1, cap_a), (side1, cap_b), (side2, cap_a), (side2, cap_b)] {
+                new_constraint(g, K::Tangent { line, circle });
+            }
+            new_constraint(g, K::EqualRadius { a: cap_a, b: cap_b });
+            Ok(None)
+        }
+    }
 }
 
 impl SketchSession {
@@ -176,11 +493,15 @@ impl SketchSession {
             tool: Tool::Line,
             selection: vec![],
             dim_edit: None,
+            polygon_sides: 6,
             message: None,
-            anchor: None,
+            clicks: vec![],
             chain_start: None,
             drag: None,
-            dim_pick: None,
+            dim_target: None,
+            highlight: None,
+            show_all: false,
+            panel_edit: None,
             undo: vec![],
             redo: vec![],
             labels: vec![],
@@ -205,22 +526,19 @@ impl SketchSession {
 
     /// A sphere around the sketch in model space, for framing the camera.
     pub fn bounds(&self) -> (Vec3, f32) {
-        let pts: Vec<V2> = self.geo.points.iter().map(|p| p.at).chain([[0.0, 0.0]]).collect();
-        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-        for p in &pts {
+        let (mut lo, mut hi) = ([0.0f64; 2], [0.0f64; 2]);
+        let mut grow = |p: V2| {
             for k in 0..2 {
                 lo[k] = lo[k].min(p[k]);
                 hi[k] = hi[k].max(p[k]);
             }
+        };
+        for p in &self.geo.points {
+            grow(p.at);
         }
         for c in &self.geo.curves {
-            if let CurveKind::Circle { center, radius } = c.kind {
-                if let Some(ctr) = self.geo.point(center) {
-                    for k in 0..2 {
-                        lo[k] = lo[k].min(ctr[k] - radius);
-                        hi[k] = hi[k].max(ctr[k] + radius);
-                    }
-                }
+            for p in curve_outline(&self.geo, &c.kind) {
+                grow(p);
             }
         }
         let center = self.to_world([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0]);
@@ -239,26 +557,49 @@ impl SketchSession {
 
     pub fn hint(&self) -> &'static str {
         if self.dim_edit.is_some() {
-            return "Type a value, then press Enter. Esc cancels.";
+            return "Type a value or a sum such as 60/2, then press Enter. Esc cancels.";
         }
-        match (self.tool, self.anchor.is_some()) {
-            (Tool::Select, _) => "Click to select, drag a point to move it. Shift-click adds to the selection.",
-            (Tool::Line, false) => "Click to start a line.",
-            (Tool::Line, true) => "Click the next point. Double-click or Esc ends the chain.",
-            (Tool::Rectangle, false) => "Click the first corner.",
-            (Tool::Rectangle, true) => "Click the opposite corner.",
-            (Tool::Circle, false) => "Click the centre.",
-            (Tool::Circle, true) => "Click to set the radius.",
-            (Tool::Dimension, _) if self.dim_pick.is_some() => "Click a second point, or a line to measure from.",
-            (Tool::Dimension, _) => "Click a line or circle to dimension it, or a point to start a distance.",
+        match (self.tool, self.clicks.len()) {
+            (Tool::Select, _) => "Click to select, drag a point or a dimension to move it. Shift-click adds to the selection.",
+            (Tool::Line, 0) => "Click to start a line.",
+            (Tool::Centerline, 0) => "Click to start a centerline. Centerlines guide the sketch and are never extruded.",
+            (Tool::Line | Tool::Centerline, _) => "Click the next point. Double-click or Esc ends the chain.",
+            (Tool::Rectangle, 0) => "Click the first corner.",
+            (Tool::Rectangle, _) => "Click the opposite corner.",
+            (Tool::CenterRectangle, 0) => "Click the centre of the rectangle.",
+            (Tool::CenterRectangle, _) => "Click a corner.",
+            (Tool::Circle, 0) => "Click the centre.",
+            (Tool::Circle, _) => "Click to set the radius.",
+            (Tool::Circle3, 0) => "Click a first point on the circle.",
+            (Tool::Circle3, 1) => "Click a second point on the circle.",
+            (Tool::Circle3, _) => "Click a third point on the circle.",
+            (Tool::Arc, 0) => "Click the centre of the arc.",
+            (Tool::Arc, 1) => "Click where the arc starts.",
+            (Tool::Arc, _) => "Click where the arc ends.",
+            (Tool::TangentArc, 0) => "Click the end of a line to continue from.",
+            (Tool::TangentArc, _) => "Click where the arc ends.",
+            (Tool::Arc3, 0) => "Click where the arc starts.",
+            (Tool::Arc3, 1) => "Click where the arc ends.",
+            (Tool::Arc3, _) => "Click a point the arc passes through.",
+            (Tool::Polygon, 0) => "Click the centre. The number of sides is in the panel on the right.",
+            (Tool::Polygon, _) => "Click a corner.",
+            (Tool::Slot, 0) => "Click the centre of one end.",
+            (Tool::Slot, 1) => "Click the centre of the other end.",
+            (Tool::Slot, _) => "Click to set the width.",
+            (Tool::Dimension, _) => match self.dim_target {
+                None => "Click a line, circle or arc to dimension it, or a point to measure from.",
+                Some(DimTarget::Point(_)) => "Click a second point, or a line to measure to.",
+                Some(DimTarget::Line(_)) => "Move the pointer to place the dimension, then click. Click a second line for an angle.",
+                Some(_) => "Move the pointer to place the dimension, then click.",
+            },
         }
     }
 
     pub fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
-        self.anchor = None;
+        self.clicks.clear();
         self.chain_start = None;
-        self.dim_pick = None;
+        self.dim_target = None;
         self.cancel_dim_edit();
         if tool != Tool::Select {
             self.selection.clear();
@@ -269,10 +610,10 @@ impl SketchSession {
     pub fn escape(&mut self) -> bool {
         if self.dim_edit.is_some() {
             self.cancel_dim_edit();
-        } else if self.anchor.is_some() || self.dim_pick.is_some() {
-            self.anchor = None;
+        } else if !self.clicks.is_empty() || self.dim_target.is_some() {
+            self.clicks.clear();
             self.chain_start = None;
-            self.dim_pick = None;
+            self.dim_target = None;
         } else if self.tool != Tool::Select {
             self.tool = Tool::Select;
         } else if !self.selection.is_empty() {
@@ -289,6 +630,7 @@ impl SketchSession {
 
     /// Keep a change if the sketch still solves; otherwise put everything back and say why.
     fn commit(&mut self, before: SketchGeometry, problem: &str) -> bool {
+        self.flush_panel_edit();
         if self.geo.validate().is_err() {
             self.geo = before;
             self.resolve();
@@ -298,7 +640,9 @@ impl SketchSession {
         if self.report.status == Status::OverDefined {
             self.geo = before;
             self.resolve();
-            self.message = Some(problem.into());
+            if !problem.is_empty() {
+                self.message = Some(problem.into());
+            }
             return false;
         }
         self.undo.push(before);
@@ -310,26 +654,29 @@ impl SketchSession {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        !self.undo.is_empty() || self.panel_edit.is_some()
     }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
     pub fn undo(&mut self) {
+        self.flush_panel_edit();
         if let Some(g) = self.undo.pop() {
             self.redo.push(std::mem::replace(&mut self.geo, g));
             self.after_history();
         }
     }
     pub fn redo(&mut self) {
+        self.flush_panel_edit();
         if let Some(g) = self.redo.pop() {
             self.undo.push(std::mem::replace(&mut self.geo, g));
             self.after_history();
         }
     }
     fn after_history(&mut self) {
-        self.anchor = None;
+        self.clicks.clear();
         self.chain_start = None;
+        self.dim_target = None;
         self.dim_edit = None;
         self.selection.clear();
         self.resolve();
@@ -344,9 +691,20 @@ impl SketchSession {
             match pick {
                 Pick::Curve(id) => self.geo.curves.retain(|c| c.id != id),
                 Pick::Constraint(id) => self.geo.constraints.retain(|c| c.id != id),
-                Pick::Point(id) => self.geo.curves.retain(|c| !curve_points(&c.kind).contains(&id)),
+                Pick::Point(id) => {
+                    self.geo.curves.retain(|c| !curve_points(&c.kind).contains(&id));
+                    self.geo.constraints.retain(|c| !refs(&c.kind).0.contains(&id));
+                }
             }
         }
+        tidy(&mut self.geo);
+        self.commit(before, "");
+    }
+
+    fn delete_constraint(&mut self, id: Id) {
+        let before = self.geo.clone();
+        self.geo.constraints.retain(|c| c.id != id);
+        self.selection.retain(|p| *p != Pick::Constraint(id));
         tidy(&mut self.geo);
         self.commit(before, "");
     }
@@ -397,8 +755,8 @@ impl SketchSession {
             Relation::Coincident if n == (0, 1, 1) => vec![K::PointOnCircle { point: p[0], circle: r[0] }],
             Relation::Parallel if n == (2, 0, 0) => vec![K::Parallel { a: l[0], b: l[1] }],
             Relation::Perpendicular if n == (2, 0, 0) => vec![K::Perpendicular { a: l[0], b: l[1] }],
-            Relation::Equal if n == (2, 0, 0) => vec![K::EqualLength { a: l[0], b: l[1] }],
-            Relation::Equal if n == (0, 2, 0) => vec![K::EqualRadius { a: r[0], b: r[1] }],
+            Relation::Equal if n.0 >= 2 && n.1 == 0 && n.2 == 0 => l[1..].iter().map(|b| K::EqualLength { a: l[0], b: *b }).collect(),
+            Relation::Equal if n.0 == 0 && n.1 >= 2 && n.2 == 0 => r[1..].iter().map(|b| K::EqualRadius { a: r[0], b: *b }).collect(),
             Relation::Tangent if n == (1, 1, 0) => vec![K::Tangent { line: l[0], circle: r[0] }],
             Relation::Midpoint if n == (1, 0, 1) => vec![K::Midpoint { point: p[0], line: l[0] }],
             Relation::Fix if n.0 == 0 && n.1 == 0 && n.2 >= 1 => p.iter().filter(|id| **id != ORIGIN).map(|point| K::Fixed { point: *point }).collect(),
@@ -454,27 +812,49 @@ impl SketchSession {
     fn outline(&self, kind: &CurveKind) -> Vec<V2> {
         curve_outline(&self.geo, kind)
     }
+
+    fn line_ends(&self, line: Id) -> Option<(V2, V2)> {
+        let CurveKind::Line { a, b } = self.geo.curve(line)?.kind else { return None };
+        Some((self.geo.point(a)?, self.geo.point(b)?))
+    }
+
+    fn name_of(&self, pick: Pick) -> String {
+        match pick {
+            Pick::Point(ORIGIN) => "Origin".into(),
+            Pick::Point(id) => format!("Point {id}"),
+            Pick::Curve(id) => match self.geo.curve(id).map(|c| &c.kind) {
+                Some(CurveKind::Line { .. }) => format!("Line {id}"),
+                Some(CurveKind::Circle { .. }) => format!("Circle {id}"),
+                Some(CurveKind::Arc { .. }) => format!("Arc {id}"),
+                None => format!("Curve {id}"),
+            },
+            Pick::Constraint(id) => format!("Relation {id}"),
+        }
+    }
 }
 
 /// A curve as a polyline in sketch coordinates.
 pub fn curve_outline(g: &SketchGeometry, kind: &CurveKind) -> Vec<V2> {
-    {
-        match kind {
-            CurveKind::Line { a, b } => g.point(*a).zip(g.point(*b)).map(|(a, b)| vec![a, b]).unwrap_or_default(),
-            CurveKind::Circle { center, radius } => g.point(*center).map(|c| (0..=72).map(|k| (k as f64 / 72.0 * std::f64::consts::TAU).sin_cos()).map(|(s, co)| [c[0] + radius * co, c[1] + radius * s]).collect()).unwrap_or_default(),
-            CurveKind::Arc { center, start, end } => {
-                let (Some(c), Some(s), Some(e)) = (g.point(*center), g.point(*start), g.point(*end)) else { return vec![] };
-                let a0 = (s[1] - c[1]).atan2(s[0] - c[0]);
-                let mut a1 = (e[1] - c[1]).atan2(e[0] - c[0]);
-                if a1 <= a0 {
-                    a1 += std::f64::consts::TAU;
-                }
-                let r = length(sub(s, c));
-                (0..=48).map(|k| a0 + (a1 - a0) * k as f64 / 48.0).map(|a| [c[0] + r * a.cos(), c[1] + r * a.sin()]).collect()
+    match kind {
+        CurveKind::Line { a, b } => g.point(*a).zip(g.point(*b)).map(|(a, b)| vec![a, b]).unwrap_or_default(),
+        CurveKind::Circle { center, radius } => g.point(*center).map(|c| (0..=72).map(|k| (k as f64 / 72.0 * TAU).sin_cos()).map(|(s, co)| [c[0] + radius * co, c[1] + radius * s]).collect()).unwrap_or_default(),
+        CurveKind::Arc { center, start, end } => {
+            let (Some(c), Some(s), Some(e)) = (g.point(*center), g.point(*start), g.point(*end)) else { return vec![] };
+            let a0 = angle_of(sub(s, c));
+            let mut a1 = angle_of(sub(e, c));
+            if a1 <= a0 {
+                a1 += TAU;
             }
+            let r = length(sub(s, c));
+            (0..=48).map(|k| a0 + (a1 - a0) * k as f64 / 48.0).map(|a| [c[0] + r * a.cos(), c[1] + r * a.sin()]).collect()
         }
     }
+}
 
+fn distance_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let t = if ab.length_sq() < 1e-6 { 0.0 } else { ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) };
+    (a + ab * t).distance(p)
 }
 
 impl SketchSession {
@@ -511,16 +891,16 @@ impl SketchSession {
     }
 
     /// Where a click lands for a drawing tool: an existing point if one is close,
-    /// otherwise the cursor, pulled level or upright with the anchor when nearly so.
-    fn snap(&self, pos: Pos2, camera: &Camera, rect: Rect) -> Option<(Option<Id>, V2, Option<Relation>)> {
+    /// otherwise the cursor, pulled level or upright with the last click when nearly so.
+    fn snap(&self, pos: Pos2, camera: &Camera, rect: Rect) -> Option<(Anchor, Option<Relation>)> {
         for (id, at) in self.geo.points.iter().map(|p| (p.id, p.at)).chain([(ORIGIN, [0.0, 0.0])]) {
             if self.to_screen(at, camera, rect).is_some_and(|s| s.distance(pos) < 9.0) {
-                return Some((Some(id), at, None));
+                return Some((Anchor { id: Some(id), at }, None));
             }
         }
         let mut at = self.from_screen(pos, camera, rect)?;
         let mut inferred = None;
-        if let (Tool::Line, Some(anchor)) = (self.tool, self.anchor) {
+        if let (true, Some(anchor)) = (self.tool.chains(), self.clicks.last()) {
             if let Some(a) = self.to_screen(anchor.at, camera, rect) {
                 let (dx, dy) = ((pos.x - a.x).abs(), (pos.y - a.y).abs());
                 if dy < 7.0 && dx > 14.0 {
@@ -532,78 +912,158 @@ impl SketchSession {
                 }
             }
         }
-        Some((None, at, inferred))
+        Some((Anchor { id: None, at }, inferred))
     }
 
-    // --- interaction ---------------------------------------------------------
+    // --- drawing tools -------------------------------------------------------
 
     fn place(&mut self, pos: Pos2, camera: &Camera, rect: Rect) {
-        let Some((snap_id, at, inferred)) = self.snap(pos, camera, rect) else { return };
-        let Some(anchor) = self.anchor else {
-            self.anchor = Some(Anchor { id: snap_id, at });
-            return;
-        };
-        let too_close = self.to_screen(anchor.at, camera, rect).is_some_and(|a| a.distance(pos) < 3.0);
-        let before = self.geo.clone();
-        match self.tool {
-            Tool::Line => {
-                if too_close || snap_id.is_some() && snap_id == anchor.id {
-                    self.anchor = None;
+        let Some((here, inferred)) = self.snap(pos, camera, rect) else { return };
+        // A click on top of the previous one ends a chain and is otherwise ignored.
+        if let Some(last) = self.clicks.last() {
+            if self.to_screen(last.at, camera, rect).is_some_and(|a| a.distance(pos) < 3.0) {
+                if self.tool.chains() {
+                    self.clicks.clear();
                     self.chain_start = None;
+                }
+                return;
+            }
+        }
+        self.click_at(here, inferred);
+    }
+
+    /// One click of the current drawing tool, in sketch coordinates.
+    pub fn click_at(&mut self, here: Anchor, inferred: Option<Relation>) {
+        if !self.tool.draws() {
+            return;
+        }
+        if self.clicks.len() < self.tool.clicks_before_last() {
+            if self.tool == Tool::TangentArc {
+                let ends_line = here.id.is_some_and(|id| self.geo.curves.iter().any(|c| matches!(c.kind, CurveKind::Line { a, b } if a == id || b == id)));
+                if !ends_line {
+                    self.message = Some("Start a tangent arc from the end of a line.".into());
                     return;
                 }
-                let a = anchor.id.unwrap_or_else(|| new_point(&mut self.geo, anchor.at));
-                let b = snap_id.unwrap_or_else(|| new_point(&mut self.geo, at));
-                let line = new_curve(&mut self.geo, CurveKind::Line { a, b });
-                match inferred {
-                    Some(Relation::Horizontal) => drop(new_constraint(&mut self.geo, K::Horizontal { line })),
-                    Some(Relation::Vertical) => drop(new_constraint(&mut self.geo, K::Vertical { line })),
-                    _ => {}
+            }
+            self.clicks.push(here);
+            return;
+        }
+        let before = self.geo.clone();
+        match build_shape(&mut self.geo, self.tool, &self.clicks, here, inferred, self.polygon_sides) {
+            Err(problem) => {
+                self.geo = before;
+                if !problem.is_empty() {
+                    self.message = Some(problem.into());
+                } else if self.tool.chains() {
+                    self.clicks.clear();
+                    self.chain_start = None;
                 }
-                if self.commit(before, "") {
-                    let closed = self.chain_start == Some(b);
-                    self.chain_start = self.chain_start.or(Some(a));
-                    self.anchor = if closed { None } else { self.geo.point(b).map(|at| Anchor { id: Some(b), at }) };
-                    if closed {
-                        self.chain_start = None;
+            }
+            Ok(end) => {
+                let start = self.clicks[0];
+                let committed = self.commit(before, "That shape conflicts with the relations already in the sketch.");
+                self.clicks.clear();
+                match (committed && self.tool.chains(), end) {
+                    (true, Some(end)) if self.chain_start != Some(end) => {
+                        // Keep drawing from where the last line ended, until the outline closes.
+                        self.chain_start = self.chain_start.or(start.id).or_else(|| self.geo.curves.last().and_then(|c| curve_points(&c.kind).first().copied()));
+                        if let Some(at) = self.geo.point(end) {
+                            self.clicks.push(Anchor { id: Some(end), at });
+                        }
                     }
+                    _ => self.chain_start = None,
                 }
             }
-            Tool::Rectangle => {
-                if (at[0] - anchor.at[0]).abs() < 1e-6 || (at[1] - anchor.at[1]).abs() < 1e-6 || too_close {
-                    return;
-                }
-                let g = &mut self.geo;
-                let p1 = anchor.id.unwrap_or_else(|| new_point(g, anchor.at));
-                let p2 = new_point(g, [at[0], anchor.at[1]]);
-                let p3 = snap_id.unwrap_or_else(|| new_point(g, at));
-                let p4 = new_point(g, [anchor.at[0], at[1]]);
-                for (i, (a, b)) in [(p1, p2), (p2, p3), (p3, p4), (p4, p1)].into_iter().enumerate() {
-                    let line = new_curve(g, CurveKind::Line { a, b });
-                    new_constraint(g, if i % 2 == 0 { K::Horizontal { line } } else { K::Vertical { line } });
-                }
-                self.commit(before, "");
-                self.anchor = None;
-            }
-            Tool::Circle => {
-                let radius = length(sub(at, anchor.at));
-                if radius < 1e-6 || too_close {
-                    return;
-                }
-                let center = anchor.id.unwrap_or_else(|| new_point(&mut self.geo, anchor.at));
-                new_curve(&mut self.geo, CurveKind::Circle { center, radius });
-                self.commit(before, "");
-                self.anchor = None;
-            }
-            Tool::Select | Tool::Dimension => {}
         }
     }
 
-    fn add_dimension(&mut self, kind: K) {
+    // --- dimensions ----------------------------------------------------------
+
+    /// The middle of what a dimension measures. Its label is stored relative to this.
+    fn dim_anchor(&self, kind: &K) -> Option<V2> {
+        let g = &self.geo;
+        Some(match kind {
+            K::Distance { a, b, .. } | K::HorizontalDistance { a, b, .. } | K::VerticalDistance { a, b, .. } => mul(add(g.point(*a)?, g.point(*b)?), 0.5),
+            K::PointLineDistance { point, line, .. } => {
+                let p = g.point(*point)?;
+                let (a, b) = self.line_ends(*line)?;
+                let d = unit(sub(b, a));
+                let foot = add(a, mul(d, dot(sub(p, a), d)));
+                mul(add(p, foot), 0.5)
+            }
+            K::Radius { circle, .. } | K::Diameter { circle, .. } => match g.curve(*circle)?.kind {
+                CurveKind::Circle { center, .. } | CurveKind::Arc { center, .. } => g.point(center)?,
+                CurveKind::Line { .. } => return None,
+            },
+            K::Angle { a, b, .. } => {
+                let ((a1, a2), (b1, b2)) = (self.line_ends(*a)?, self.line_ends(*b)?);
+                let (d1, d2) = (sub(a2, a1), sub(b2, b1));
+                let denom = cross(d1, d2);
+                if denom.abs() < 1e-9 {
+                    a1
+                } else {
+                    add(a1, mul(d1, cross(sub(b1, a1), d2) / denom))
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// The constraint the dimension tool would add for what is picked, given where the pointer is.
+    /// Between two points the pointer chooses: above or below gives a horizontal
+    /// dimension, beside gives a vertical one, anywhere else measures straight across.
+    fn dim_kind(&self, target: DimTarget, cursor: V2) -> Option<K> {
+        let g = &self.geo;
+        let between = |a: Id, b: Id| -> Option<K> {
+            let (pa, pb) = (g.point(a)?, g.point(b)?);
+            let (dx, dy) = ((pb[0] - pa[0]).abs(), (pb[1] - pa[1]).abs());
+            let inside = |k: usize| cursor[k] > pa[k].min(pb[k]) && cursor[k] < pa[k].max(pb[k]);
+            let straight = K::Distance { a, b, value: length(sub(pb, pa)) };
+            Some(if dx < 1e-9 || dy < 1e-9 {
+                straight
+            } else if inside(0) && !inside(1) {
+                K::HorizontalDistance { a, b, value: dx }
+            } else if inside(1) && !inside(0) {
+                K::VerticalDistance { a, b, value: dy }
+            } else {
+                straight
+            })
+        };
+        match target {
+            DimTarget::Point(_) => None,
+            DimTarget::Line(line) => match g.curve(line)?.kind {
+                CurveKind::Line { a, b } => between(a, b),
+                _ => None,
+            },
+            DimTarget::Points(a, b) => between(a, b),
+            DimTarget::PointLine(point, line) => {
+                let (a, b) = self.line_ends(line)?;
+                let value = (cross(sub(g.point(point)?, a), unit(sub(b, a)))).abs();
+                (value > 1e-9).then_some(K::PointLineDistance { point, line, value })
+            }
+            DimTarget::Lines(a, b) => {
+                let ((a1, a2), (b1, b2)) = (self.line_ends(a)?, self.line_ends(b)?);
+                let (d1, d2) = (sub(a2, a1), sub(b2, b1));
+                let value = cross(d1, d2).atan2(dot(d1, d2)).abs().to_degrees();
+                (value > 1e-6).then_some(K::Angle { a, b, value })
+            }
+            DimTarget::Round(circle) => match g.curve(circle)?.kind {
+                CurveKind::Circle { radius, .. } => Some(K::Diameter { circle, value: radius * 2.0 }),
+                CurveKind::Arc { .. } => Some(K::Radius { circle, value: g.radius(circle)? }),
+                CurveKind::Line { .. } => None,
+            },
+        }
+    }
+
+    fn add_dimension(&mut self, kind: K, label_at: Option<V2>) {
         let before = self.geo.clone();
         let redundant = self.report.redundant;
+        let label = label_at.zip(self.dim_anchor(&kind)).map(|(at, anchor)| sub(at, anchor));
         let id = new_constraint(&mut self.geo, kind);
-        self.dim_pick = None;
+        if let Some(c) = self.geo.constraints.last_mut() {
+            c.label = label;
+        }
+        self.dim_target = None;
         if self.commit(before, "That dimension conflicts with the ones already there.") {
             if self.report.redundant > redundant {
                 // Already determined by other constraints: a second driving value would only fight them.
@@ -617,35 +1077,38 @@ impl SketchSession {
         }
     }
 
-    fn dimension_click(&mut self, pick: Option<Pick>) {
-        let g = &self.geo;
-        match pick {
-            Some(Pick::Curve(id)) => match (g.curve(id).map(|c| c.kind.clone()), self.dim_pick) {
-                (Some(CurveKind::Line { .. }), Some(point)) => {
-                    let value = point_line_distance(g, point, id).unwrap_or(0.0);
-                    self.add_dimension(K::PointLineDistance { point, line: id, value });
+    /// One click of the dimension tool. Picking builds up what to measure; a
+    /// click that adds nothing new places the dimension where the pointer is.
+    pub fn dimension_click(&mut self, pick: Option<Pick>, cursor: V2) {
+        let is_line = |id: Id| matches!(self.geo.curve(id).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+        let next = match (self.dim_target, pick) {
+            (None, Some(Pick::Constraint(id))) => {
+                self.edit_dimension(id);
+                return;
+            }
+            (None, Some(Pick::Curve(id))) => Some(if is_line(id) { DimTarget::Line(id) } else { DimTarget::Round(id) }),
+            (None, Some(Pick::Point(id))) => Some(DimTarget::Point(id)),
+            (None, None) => None,
+            (Some(DimTarget::Point(p)), Some(Pick::Point(q))) if p != q => Some(DimTarget::Points(p, q)),
+            (Some(DimTarget::Point(p)), Some(Pick::Curve(l))) if is_line(l) => Some(DimTarget::PointLine(p, l)),
+            (Some(DimTarget::Point(_)), _) => None,
+            (Some(DimTarget::Line(l)), Some(Pick::Curve(m))) if m != l && is_line(m) => {
+                let parallel = self.line_ends(l).zip(self.line_ends(m)).is_some_and(|((a1, a2), (b1, b2))| cross(unit(sub(a2, a1)), unit(sub(b2, b1))).abs() < 1e-6);
+                match (parallel, self.geo.curve(m).map(|c| c.kind.clone())) {
+                    (true, Some(CurveKind::Line { a, .. })) => Some(DimTarget::PointLine(a, l)),
+                    _ => Some(DimTarget::Lines(l, m)),
                 }
-                (Some(CurveKind::Line { a, b }), None) => {
-                    let value = g.point(a).zip(g.point(b)).map(|(a, b)| length(sub(a, b))).unwrap_or(0.0);
-                    self.add_dimension(K::Distance { a, b, value });
+            }
+            (Some(DimTarget::Line(l)), Some(Pick::Point(p))) if self.geo.curve(l).is_some_and(|c| !curve_points(&c.kind).contains(&p)) => Some(DimTarget::PointLine(p, l)),
+            (Some(target), _) => {
+                match self.dim_kind(target, cursor) {
+                    Some(kind) => self.add_dimension(kind, Some(cursor)),
+                    None => self.dim_target = None,
                 }
-                (Some(CurveKind::Circle { radius, .. }), _) => self.add_dimension(K::Diameter { circle: id, value: radius * 2.0 }),
-                (Some(CurveKind::Arc { .. }), _) => {
-                    let value = g.radius(id).unwrap_or(1.0);
-                    self.add_dimension(K::Radius { circle: id, value });
-                }
-                (None, _) => {}
-            },
-            Some(Pick::Point(id)) => match self.dim_pick {
-                Some(first) if first != id => {
-                    let value = g.point(first).zip(g.point(id)).map(|(a, b)| length(sub(a, b))).unwrap_or(0.0);
-                    self.add_dimension(K::Distance { a: first, b: id, value });
-                }
-                _ => self.dim_pick = Some(id),
-            },
-            Some(Pick::Constraint(id)) => self.edit_dimension(id),
-            None => self.dim_pick = None,
-        }
+                return;
+            }
+        };
+        self.dim_target = next;
     }
 
     fn edit_dimension(&mut self, id: Id) {
@@ -654,10 +1117,9 @@ impl SketchSession {
         }
     }
 
-    fn apply_dim_edit(&mut self) {
+    pub fn apply_dim_edit(&mut self) {
         let Some(edit) = self.dim_edit.take() else { return };
-        let parsed = edit.text.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
-        let Some(value) = parsed else {
+        let Some(value) = parse_value(&edit.text).filter(|v| *v > 0.0) else {
             self.message = Some("Enter a number greater than zero.".into());
             self.dim_edit = Some(DimEdit { needs_focus: true, ..edit });
             return;
@@ -691,10 +1153,40 @@ impl SketchSession {
         }
     }
 
+    /// A value changed in the side panel: apply it live, and remember where we started for undo.
+    fn panel_set_value(&mut self, id: Id, value: f64) {
+        if self.panel_edit.as_ref().map(|e| e.0) != Some(id) {
+            self.flush_panel_edit();
+            self.panel_edit = Some((id, self.geo.clone()));
+        }
+        let mut trial = self.geo.clone();
+        if let Some(c) = trial.constraints.iter_mut().find(|c| c.id == id) {
+            c.kind.set_value(value);
+        }
+        let report = sketch::solve(&mut trial, None);
+        if report.status == Status::OverDefined {
+            self.message = Some("That value cannot be reached with the other constraints, so it was not changed.".into());
+        } else {
+            self.geo = trial;
+            self.report = report;
+        }
+    }
+    fn flush_panel_edit(&mut self) {
+        if let Some((_, before)) = self.panel_edit.take() {
+            if before != self.geo {
+                self.undo.push(before);
+                self.redo.clear();
+            }
+        }
+    }
+
+    // --- input ---------------------------------------------------------------
+
     /// Handle input and draw the sketch over the viewport.
     pub fn ui(&mut self, ui: &mut egui::Ui, rect: Rect, response: &Response, camera: &Camera) {
         let pointer = response.hover_pos();
         let hovered = pointer.and_then(|p| self.hit_test(p, camera, rect));
+        let cursor = pointer.and_then(|p| self.from_screen(p, camera, rect));
         let shift = ui.input(|i| i.modifiers.shift);
 
         if self.dim_edit.is_none() {
@@ -702,32 +1194,46 @@ impl SketchSession {
                 Tool::Select => {
                     if response.drag_started_by(egui::PointerButton::Primary) {
                         let origin = ui.input(|i| i.pointer.press_origin());
-                        if let Some(Pick::Point(id)) = origin.and_then(|p| self.hit_test(p, camera, rect)).filter(|p| *p != Pick::Point(ORIGIN)) {
-                            self.drag = Some(Drag { point: id, before: self.geo.clone(), moved: false });
+                        match origin.and_then(|p| self.hit_test(p, camera, rect)) {
+                            Some(Pick::Point(id)) if id != ORIGIN => self.drag = Some(Drag::Point { id, before: self.geo.clone(), moved: false }),
+                            Some(Pick::Constraint(id)) if self.geo.constraints.iter().any(|c| c.id == id && c.kind.value().is_some()) => self.drag = Some(Drag::Label { id, before: self.geo.clone(), moved: false }),
+                            _ => {}
                         }
                     }
-                    if let (Some(point), Some(pos)) = (self.drag.as_ref().map(|d| d.point), pointer) {
-                        if response.dragged_by(egui::PointerButton::Primary) {
-                            if let Some(target) = self.from_screen(pos, camera, rect) {
+                    if let (true, Some(target)) = (response.dragged_by(egui::PointerButton::Primary), cursor) {
+                        match &mut self.drag {
+                            Some(Drag::Point { id, moved, .. }) => {
                                 let mut trial = self.geo.clone();
-                                let report = sketch::solve(&mut trial, Some((point, target)));
+                                let report = sketch::solve(&mut trial, Some((*id, target)));
                                 if report.status != Status::OverDefined {
+                                    *moved = true;
                                     self.geo = trial;
                                     self.report = report;
-                                    if let Some(drag) = &mut self.drag {
-                                        drag.moved = true;
-                                    }
                                 }
                             }
+                            Some(Drag::Label { id, moved, .. }) => {
+                                let id = *id;
+                                *moved = true;
+                                let anchor = self.geo.constraints.iter().find(|c| c.id == id).and_then(|c| self.dim_anchor(&c.kind));
+                                if let (Some(anchor), Some(c)) = (anchor, self.geo.constraints.iter_mut().find(|c| c.id == id)) {
+                                    c.label = Some(sub(target, anchor));
+                                }
+                            }
+                            None => {}
                         }
                     }
                     if response.drag_stopped() {
-                        if let Some(drag) = self.drag.take() {
-                            if drag.moved {
+                        match self.drag.take() {
+                            Some(Drag::Point { before, moved: true, .. }) => {
                                 self.resolve();
-                                self.undo.push(drag.before);
+                                self.undo.push(before);
                                 self.redo.clear();
                             }
+                            Some(Drag::Label { before, moved: true, .. }) => {
+                                self.undo.push(before);
+                                self.redo.clear();
+                            }
+                            _ => {}
                         }
                     }
                     if response.double_clicked() {
@@ -748,9 +1254,19 @@ impl SketchSession {
                         }
                     }
                 }
-                Tool::Line | Tool::Rectangle | Tool::Circle => {
-                    if response.double_clicked() && self.tool == Tool::Line {
-                        self.anchor = None;
+                Tool::Dimension => {
+                    if response.clicked() {
+                        if let Some(cursor) = cursor {
+                            self.dimension_click(hovered, cursor);
+                        }
+                    }
+                    if response.secondary_clicked() {
+                        self.dim_target = None;
+                    }
+                }
+                _ => {
+                    if response.double_clicked() && self.tool.chains() {
+                        self.clicks.clear();
                         self.chain_start = None;
                     } else if response.clicked() {
                         if let Some(pos) = pointer {
@@ -758,13 +1274,8 @@ impl SketchSession {
                         }
                     }
                     if response.secondary_clicked() {
-                        self.anchor = None;
+                        self.clicks.clear();
                         self.chain_start = None;
-                    }
-                }
-                Tool::Dimension => {
-                    if response.clicked() {
-                        self.dimension_click(hovered);
                     }
                 }
             }
@@ -773,48 +1284,110 @@ impl SketchSession {
         self.labels = self.draw(ui, rect, camera, pointer, hovered);
     }
 
+    // --- drawing -------------------------------------------------------------
+
+    fn draw_grid(&self, painter: &egui::Painter, rect: Rect, camera: &Camera, upp: f64) {
+        let screen = |p: V2| self.to_screen(p, camera, rect);
+        // A spacing that lands near 48 points on screen, from the 1-2-5 series.
+        let raw = upp * 48.0;
+        let decade = 10f64.powf(raw.log10().floor());
+        let step = [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * decade).find(|s| *s >= raw).unwrap_or(decade * 10.0);
+        let corners: Vec<V2> = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()].into_iter().filter_map(|c| self.from_screen(c, camera, rect)).collect();
+        if corners.len() != 4 {
+            return;
+        }
+        let lo = [corners.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min), corners.iter().map(|c| c[1]).fold(f64::INFINITY, f64::min)];
+        let hi = [corners.iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max), corners.iter().map(|c| c[1]).fold(f64::NEG_INFINITY, f64::max)];
+        if (hi[0] - lo[0]) / step > 240.0 || (hi[1] - lo[1]) / step > 240.0 {
+            return;
+        }
+        let grid = Stroke::new(1.0, Color32::from_white_alpha(9));
+        let major = Stroke::new(1.0, Color32::from_white_alpha(20));
+        for axis in 0..2 {
+            let other = 1 - axis;
+            let mut k = (lo[axis] / step).floor() as i64;
+            while (k as f64) * step <= hi[axis] {
+                let v = k as f64 * step;
+                let (mut a, mut b) = ([0.0; 2], [0.0; 2]);
+                (a[axis], a[other], b[axis], b[other]) = (v, lo[other], v, hi[other]);
+                if let (Some(a), Some(b)) = (screen(a), screen(b)) {
+                    let axis_color = if axis == 0 { theme::AXIS_Y } else { theme::AXIS_X };
+                    painter.line_segment([a, b], if k == 0 { Stroke::new(1.0, axis_color.gamma_multiply(0.55)) } else if k % 5 == 0 { major } else { grid });
+                }
+                k += 1;
+            }
+        }
+    }
+
+    /// Draws one dimension and returns the rectangle of its value, for clicking.
+    fn draw_dimension(&self, painter: &egui::Painter, rect: Rect, camera: &Camera, dim: &DimensionLayout, color: Color32, text_color: Color32, show_text: bool) -> Option<Rect> {
+        let screen = |p: V2| self.to_screen(p, camera, rect);
+        let stroke = Stroke::new(1.0, color);
+        for [a, b] in &dim.extension {
+            let (Some(a), Some(b)) = (screen(*a), screen(*b)) else { continue };
+            let d = b - a;
+            if d.length() > 1.0 {
+                let d = d.normalized();
+                painter.line_segment([a + d * 4.0, b + d * 6.0], stroke);
+            }
+        }
+        let line: Vec<Pos2> = dim.line.iter().filter_map(|p| screen(*p)).collect();
+        painter.line(line, stroke);
+        for (tip, direction) in &dim.arrows {
+            let (Some(tip_s), Some(ahead)) = (screen(*tip), screen(add(*tip, *direction))) else { continue };
+            if (ahead - tip_s).length() < 1e-3 {
+                continue;
+            }
+            let d = (ahead - tip_s).normalized();
+            let n = egui::vec2(-d.y, d.x);
+            painter.add(egui::Shape::convex_polygon(vec![tip_s, tip_s - d * 9.0 + n * 3.0, tip_s - d * 9.0 - n * 3.0], color, Stroke::NONE));
+        }
+        let at = screen(dim.label)?;
+        if !show_text {
+            return Some(Rect::from_center_size(at, egui::vec2(84.0, 26.0)));
+        }
+        let galley = painter.layout_no_wrap(dim.text.clone(), FontId::proportional(13.0), text_color);
+        let plate = Rect::from_center_size(at, galley.size() + egui::vec2(10.0, 4.0));
+        // The plate hides the dimension line behind the value, as on a drawing.
+        painter.rect_filled(plate, 3.0, theme::VIEWPORT);
+        painter.galley(plate.center() - galley.size() / 2.0, galley, text_color);
+        Some(plate)
+    }
+
     /// Draws the sketch and returns where each dimension and relation label ended up, for clicking.
     fn draw(&self, ui: &mut egui::Ui, rect: Rect, camera: &Camera, pointer: Option<Pos2>, hovered: Option<Pick>) -> Vec<(Id, Rect)> {
         let painter = ui.painter_at(rect);
         let upp = camera.units_per_point(rect) as f64;
         let screen = |p: V2| self.to_screen(p, camera, rect);
+        self.draw_grid(&painter, rect, camera, upp);
 
-        // Grid: a spacing that lands near 48 points on screen, from the 1-2-5 series.
-        let raw = upp * 48.0;
-        let decade = 10f64.powf(raw.log10().floor());
-        let step = [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * decade).find(|s| *s >= raw).unwrap_or(decade * 10.0);
-        let corners: Vec<V2> = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()].into_iter().filter_map(|c| self.from_screen(c, camera, rect)).collect();
-        if corners.len() == 4 {
-            let lo = [corners.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min), corners.iter().map(|c| c[1]).fold(f64::INFINITY, f64::min)];
-            let hi = [corners.iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max), corners.iter().map(|c| c[1]).fold(f64::NEG_INFINITY, f64::max)];
-            if (hi[0] - lo[0]) / step < 240.0 && (hi[1] - lo[1]) / step < 240.0 {
-                let grid = Stroke::new(1.0, Color32::from_white_alpha(9));
-                let major = Stroke::new(1.0, Color32::from_white_alpha(20));
-                let mut k = (lo[0] / step).floor() as i64;
-                while (k as f64) * step <= hi[0] {
-                    let x = k as f64 * step;
-                    if let (Some(a), Some(b)) = (screen([x, lo[1]]), screen([x, hi[1]])) {
-                        painter.line_segment([a, b], if k == 0 { Stroke::new(1.0, theme::AXIS_Y.gamma_multiply(0.55)) } else if k % 5 == 0 { major } else { grid });
-                    }
-                    k += 1;
-                }
-                let mut k = (lo[1] / step).floor() as i64;
-                while (k as f64) * step <= hi[1] {
-                    let y = k as f64 * step;
-                    if let (Some(a), Some(b)) = (screen([lo[0], y]), screen([hi[0], y])) {
-                        painter.line_segment([a, b], if k == 0 { Stroke::new(1.0, theme::AXIS_X.gamma_multiply(0.55)) } else if k % 5 == 0 { major } else { grid });
-                    }
-                    k += 1;
-                }
+        // Whatever a selected or pointed-at relation refers to lights up with it.
+        let (mut lit_points, mut lit_curves) = (vec![], vec![]);
+        for c in &self.geo.constraints {
+            if self.highlight == Some(c.id) || hovered == Some(Pick::Constraint(c.id)) || self.selection.contains(&Pick::Constraint(c.id)) {
+                let (p, cv) = refs(&c.kind);
+                lit_points.extend(p);
+                lit_curves.extend(cv);
             }
         }
+        let picked: Vec<Pick> = match self.dim_target {
+            Some(DimTarget::Point(p)) => vec![Pick::Point(p)],
+            Some(DimTarget::Points(a, b)) => vec![Pick::Point(a), Pick::Point(b)],
+            Some(DimTarget::Line(l) | DimTarget::Round(l)) => vec![Pick::Curve(l)],
+            Some(DimTarget::PointLine(p, l)) => vec![Pick::Point(p), Pick::Curve(l)],
+            Some(DimTarget::Lines(a, b)) => vec![Pick::Curve(a), Pick::Curve(b)],
+            None => vec![],
+        };
 
         // Curves: blue can still move, white is pinned down, amber is selected.
         for curve in &self.geo.curves {
             let pick = Pick::Curve(curve.id);
-            let selected = self.selection.contains(&pick);
+            let selected = self.selection.contains(&pick) || picked.contains(&pick);
+            let lit = lit_curves.contains(&curve.id);
             let color = if selected {
                 theme::SELECT
+            } else if lit {
+                theme::GOOD
             } else if curve.construction {
                 theme::MUTED
             } else if self.curve_is_free(curve) {
@@ -822,58 +1395,62 @@ impl SketchSession {
             } else {
                 theme::TEXT
             };
-            let width = if selected || hovered == Some(pick) { 2.6 } else { 1.8 };
+            let width = if selected || lit || hovered == Some(pick) { 2.6 } else { 1.8 };
             let points: Vec<Pos2> = self.outline(&curve.kind).iter().filter_map(|p| screen(*p)).collect();
             if curve.construction {
-                painter.extend(egui::Shape::dashed_line(&points, Stroke::new(1.3, color), 6.0, 4.0));
+                painter.extend(egui::Shape::dashed_line(&points, Stroke::new(if selected || lit { 1.8 } else { 1.2 }, color), 7.0, 4.0));
             } else {
                 painter.line(points, Stroke::new(width, color));
             }
         }
 
-        // Points.
+        // Points: black is pinned down, blue can still move.
         for point in &self.geo.points {
             let Some(s) = screen(point.at) else { continue };
             let pick = Pick::Point(point.id);
-            let selected = self.selection.contains(&pick) || self.dim_pick == Some(point.id);
+            let selected = self.selection.contains(&pick) || picked.contains(&pick);
+            let lit = lit_points.contains(&point.id);
             let free = self.report.free_points.contains(&point.id);
-            let color = if selected { theme::SELECT } else if free { theme::ACCENT } else { theme::TEXT };
-            let radius = if selected || hovered == Some(pick) { 4.8 } else { 3.2 };
-            painter.circle_filled(s, radius, color);
-            painter.circle_stroke(s, radius, Stroke::new(1.0, theme::VIEWPORT));
+            let radius = if selected || lit || hovered == Some(pick) { 5.0 } else { 3.6 };
+            let (fill, ring) = if selected {
+                (theme::SELECT, theme::VIEWPORT)
+            } else if lit {
+                (theme::GOOD, theme::VIEWPORT)
+            } else if free {
+                (theme::ACCENT, theme::VIEWPORT)
+            } else {
+                (LOCKED, theme::TEXT)
+            };
+            painter.circle_filled(s, radius, fill);
+            painter.circle_stroke(s, radius, Stroke::new(1.2, ring));
         }
         if let Some(o) = screen([0.0, 0.0]) {
-            let highlighted = hovered == Some(Pick::Point(ORIGIN)) || self.selection.contains(&Pick::Point(ORIGIN)) || self.dim_pick == Some(ORIGIN);
+            let pick = Pick::Point(ORIGIN);
+            let highlighted = hovered == Some(pick) || self.selection.contains(&pick) || picked.contains(&pick) || lit_points.contains(&ORIGIN);
             let color = if highlighted { theme::SELECT } else { theme::MUTED };
             painter.circle_stroke(o, 5.0, Stroke::new(1.5, color));
             painter.line_segment([o - egui::vec2(8.0, 0.0), o + egui::vec2(8.0, 0.0)], Stroke::new(1.0, color));
             painter.line_segment([o - egui::vec2(0.0, 8.0), o + egui::vec2(0.0, 8.0)], Stroke::new(1.0, color));
         }
 
-        // Relations (small badges) and dimensions (value pills).
+        // Relations (small badges) and dimensions.
         let mut stacked: std::collections::HashMap<(i32, i32), f32> = std::collections::HashMap::new();
         let mut labels = Vec::new();
         let editing = self.dim_edit.as_ref().map(|e| e.constraint);
         for constraint in &self.geo.constraints {
-            let selected = self.selection.contains(&Pick::Constraint(constraint.id));
-            if let Some(dim) = self.dimension_layout(&constraint.kind, upp * 24.0) {
-                let stroke = Stroke::new(1.0, if selected { theme::SELECT } else { theme::MUTED.gamma_multiply(0.8) });
-                for [a, b] in &dim.lines {
-                    if let (Some(a), Some(b)) = (screen(*a), screen(*b)) {
-                        painter.line_segment([a, b], stroke);
-                    }
-                }
-                if let Some(at) = screen(dim.label) {
-                    if editing != Some(constraint.id) {
-                        let galley = painter.layout_no_wrap(dim.text.clone(), FontId::proportional(12.5), theme::TEXT);
-                        let pill = Rect::from_center_size(at, galley.size() + egui::vec2(12.0, 6.0));
-                        painter.rect_filled(pill, 5.0, theme::RAISED);
-                        painter.rect_stroke(pill, 5.0, Stroke::new(1.0, if selected { theme::SELECT } else { theme::BORDER }), egui::StrokeKind::Inside);
-                        painter.galley(pill.center() - galley.size() / 2.0, galley, theme::TEXT);
-                        labels.push((constraint.id, pill));
-                    } else {
-                        labels.push((constraint.id, Rect::from_center_size(at, egui::vec2(84.0, 26.0))));
-                    }
+            let pick = Pick::Constraint(constraint.id);
+            let selected = self.selection.contains(&pick);
+            let lit = self.highlight == Some(constraint.id) || hovered == Some(pick);
+            if let Some(dim) = self.dimension_layout(&constraint.kind, constraint.label, upp * 26.0) {
+                let (line, text) = if selected {
+                    (theme::SELECT, theme::SELECT)
+                } else if lit {
+                    (theme::ACCENT, Color32::WHITE)
+                } else {
+                    (theme::MUTED.gamma_multiply(0.85), theme::TEXT)
+                };
+                if let Some(plate) = self.draw_dimension(&painter, rect, camera, &dim, line, text, editing != Some(constraint.id)) {
+                    labels.push((constraint.id, plate.expand(3.0)));
                 }
             } else if let Some((anchor, glyph)) = self.relation_badge(&constraint.kind) {
                 let Some(base) = screen(anchor) else { continue };
@@ -882,47 +1459,81 @@ impl SketchSession {
                 let center = base + egui::vec2(13.0 + *slot * 17.0, -13.0);
                 *slot += 1.0;
                 let badge = Rect::from_center_size(center, egui::vec2(15.0f32.max(glyph.chars().count() as f32 * 6.0 + 6.0), 15.0));
-                painter.rect_filled(badge, 4.0, if selected { theme::SELECT } else { theme::GOOD.gamma_multiply(0.22) });
-                painter.text(badge.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(10.5), if selected { theme::VIEWPORT } else { theme::GOOD });
+                let (fill, ink) = if selected {
+                    (theme::SELECT, theme::VIEWPORT)
+                } else if lit {
+                    (theme::GOOD, theme::VIEWPORT)
+                } else {
+                    (theme::GOOD.gamma_multiply(0.22), theme::GOOD)
+                };
+                painter.rect_filled(badge, 4.0, fill);
+                painter.text(badge.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(10.5), ink);
                 labels.push((constraint.id, badge));
             }
         }
 
-        // What the current tool is about to do.
-        if let (Some(pos), true) = (pointer, self.dim_edit.is_none() && self.tool != Tool::Select && self.tool != Tool::Dimension) {
-            if let Some((snap_id, at, inferred)) = self.snap(pos, camera, rect) {
-                let preview = Stroke::new(1.5, theme::ACCENT.gamma_multiply(0.75));
-                let Some(cursor) = screen(at) else { return labels };
-                if snap_id.is_some() {
+        // The dimension about to be placed follows the pointer.
+        if let (Tool::Dimension, Some(target), Some(cursor), true) = (self.tool, self.dim_target, pointer.and_then(|p| self.from_screen(p, camera, rect)), self.dim_edit.is_none()) {
+            if let Some(kind) = self.dim_kind(target, cursor) {
+                let label = self.dim_anchor(&kind).map(|anchor| sub(cursor, anchor));
+                if let Some(dim) = self.dimension_layout(&kind, label, upp * 26.0) {
+                    self.draw_dimension(&painter, rect, camera, &dim, theme::ACCENT, Color32::WHITE, true);
+                }
+            }
+        }
+
+        // What the current drawing tool is about to add.
+        if let (Some(pos), true) = (pointer, self.dim_edit.is_none() && self.tool.draws()) {
+            if let Some((here, inferred)) = self.snap(pos, camera, rect) {
+                let preview = Stroke::new(1.5, theme::ACCENT.gamma_multiply(0.8));
+                let Some(cursor) = screen(here.at) else { return labels };
+                if here.id.is_some() {
                     painter.circle_stroke(cursor, 7.0, Stroke::new(1.5, theme::SELECT));
                 }
-                if let Some(anchor) = self.anchor {
-                    let Some(start) = screen(anchor.at) else { return labels };
-                    match self.tool {
-                        Tool::Line => {
-                            painter.line_segment([start, cursor], preview);
-                            if let Some(relation) = inferred {
-                                let text = if relation == Relation::Horizontal { "Horizontal" } else { "Vertical" };
-                                painter.text(cursor + egui::vec2(14.0, -14.0), Align2::LEFT_BOTTOM, text, FontId::proportional(11.5), theme::GOOD);
+                let mut note = String::new();
+                if self.clicks.len() >= self.tool.clicks_before_last() && !self.clicks.is_empty() {
+                    let mut trial = self.geo.clone();
+                    let first_new = trial.next_curve_id();
+                    if build_shape(&mut trial, self.tool, &self.clicks, here, inferred, self.polygon_sides).is_ok() {
+                        for curve in trial.curves.iter().filter(|c| c.id >= first_new) {
+                            let points: Vec<Pos2> = curve_outline(&trial, &curve.kind).iter().filter_map(|p| screen(*p)).collect();
+                            if curve.construction {
+                                painter.extend(egui::Shape::dashed_line(&points, Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.6)), 7.0, 4.0));
+                            } else {
+                                painter.line(points, preview);
                             }
-                            let len = length(sub(at, anchor.at));
-                            painter.text(start.lerp(cursor, 0.5) + egui::vec2(10.0, 12.0), Align2::LEFT_TOP, format_value((len * 100.0).round() / 100.0), FontId::proportional(11.5), theme::MUTED);
                         }
-                        Tool::Rectangle => {
-                            let pts: Vec<Pos2> = [anchor.at, [at[0], anchor.at[1]], at, [anchor.at[0], at[1]], anchor.at].into_iter().filter_map(screen).collect();
-                            painter.line(pts, preview);
-                            let size = format!("{} × {}", format_value(((at[0] - anchor.at[0]).abs() * 100.0).round() / 100.0), format_value(((at[1] - anchor.at[1]).abs() * 100.0).round() / 100.0));
-                            painter.text(cursor + egui::vec2(14.0, 14.0), Align2::LEFT_TOP, size, FontId::proportional(11.5), theme::MUTED);
-                        }
-                        Tool::Circle => {
-                            let r = length(sub(at, anchor.at));
-                            let pts: Vec<Pos2> = (0..=72).map(|k| (k as f64 / 72.0 * std::f64::consts::TAU).sin_cos()).filter_map(|(s, c)| screen([anchor.at[0] + r * c, anchor.at[1] + r * s])).collect();
-                            painter.line(pts, preview);
-                            painter.text(cursor + egui::vec2(14.0, 14.0), Align2::LEFT_TOP, format!("Ø {}", format_value((r * 200.0).round() / 100.0)), FontId::proportional(11.5), theme::MUTED);
-                        }
-                        _ => {}
+                        let round2 = |v: f64| format_value((v * 100.0).round() / 100.0);
+                        let from = self.clicks[0].at;
+                        note = match self.tool {
+                            Tool::Line | Tool::Centerline => round2(length(sub(here.at, from))),
+                            Tool::Rectangle => format!("{} × {}", round2((here.at[0] - from[0]).abs()), round2((here.at[1] - from[1]).abs())),
+                            Tool::CenterRectangle => format!("{} × {}", round2((here.at[0] - from[0]).abs() * 2.0), round2((here.at[1] - from[1]).abs() * 2.0)),
+                            Tool::Circle => format!("Ø {}", round2(length(sub(here.at, from)) * 2.0)),
+                            Tool::Polygon => format!("Ø {}", round2(length(sub(here.at, from)) * 2.0)),
+                            Tool::Arc => format!("R {}", round2(length(sub(self.clicks[1].at, from)))),
+                            Tool::Slot => {
+                                let n = perp(unit(sub(self.clicks[1].at, from)));
+                                format!("{} wide", round2(dot(sub(here.at, from), n).abs() * 2.0))
+                            }
+                            _ => trial.curves.iter().filter(|c| c.id >= first_new).find_map(|c| trial.radius(c.id)).map(|r| format!("R {}", round2(r))).unwrap_or_default(),
+                        };
                     }
-                    painter.circle_filled(start, 3.2, theme::ACCENT);
+                } else if let Some(last) = self.clicks.last().and_then(|a| screen(a.at)) {
+                    // Not enough clicks for the shape yet: a guide from the last click.
+                    painter.extend(egui::Shape::dashed_line(&[last, cursor], Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.6)), 5.0, 4.0));
+                }
+                if let Some(relation) = inferred {
+                    let text = if relation == Relation::Horizontal { "Horizontal" } else { "Vertical" };
+                    painter.text(cursor + egui::vec2(14.0, -14.0), Align2::LEFT_BOTTOM, text, FontId::proportional(11.5), theme::GOOD);
+                }
+                if !note.is_empty() {
+                    painter.text(cursor + egui::vec2(14.0, 14.0), Align2::LEFT_TOP, note, FontId::proportional(11.5), theme::MUTED);
+                }
+                for click in &self.clicks {
+                    if let Some(s) = screen(click.at) {
+                        painter.circle_filled(s, 3.2, theme::ACCENT);
+                    }
                 }
             }
         }
@@ -934,7 +1545,7 @@ impl SketchSession {
         let Some(edit) = &mut self.dim_edit else { return };
         let Some((_, rect)) = self.labels.iter().find(|(id, _)| *id == edit.constraint).copied() else { return };
         let mut submit = false;
-        egui::Area::new(egui::Id::unique("dimension editor")).order(egui::Order::Foreground).fixed_pos(rect.left_top()).show(ctx, |ui| {
+        egui::Area::new(egui::Id::unique("dimension editor")).order(egui::Order::Foreground).pivot(Align2::CENTER_CENTER).fixed_pos(rect.center()).show(ctx, |ui| {
             egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.5, theme::ACCENT)).corner_radius(6).inner_margin(2).show(ui, |ui| {
                 let response = ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(76.0).frame(egui::Frame::NONE).margin(egui::vec2(6.0, 4.0)));
                 if edit.needs_focus {
@@ -951,54 +1562,76 @@ impl SketchSession {
         }
     }
 
-    /// Where to draw a dimension: its lines, where its value sits, and the value text.
-    fn dimension_layout(&self, kind: &K, offset: f64) -> Option<DimensionLayout> {
+    /// How to draw a dimension. `label` is the stored offset of its value from the
+    /// middle of what it measures; without one a sensible place is chosen.
+    fn dimension_layout(&self, kind: &K, label: Option<V2>, gap: f64) -> Option<DimensionLayout> {
         let g = &self.geo;
-        let perp = |d: V2| [-d[1], d[0]];
+        let anchor = self.dim_anchor(kind)?;
+        let at = label.map(|l| add(anchor, l));
+        // A straight dimension between two points, measured along `u`.
+        let linear = |pa: V2, pb: V2, u: V2, at: V2, text: String| {
+            let (ta, tb) = (dot(sub(pa, at), u), dot(sub(pb, at), u));
+            let (qa, qb) = (add(at, mul(u, ta)), add(at, mul(u, tb)));
+            let (lo, hi) = (ta.min(tb).min(0.0), ta.max(tb).max(0.0));
+            let out = if ta < tb { -1.0 } else { 1.0 };
+            DimensionLayout { extension: vec![[pa, qa], [pb, qb]], line: vec![add(at, mul(u, lo)), add(at, mul(u, hi))], arrows: vec![(qa, mul(u, out)), (qb, mul(u, -out))], label: at, text }
+        };
         match kind {
             K::Distance { a, b, value } => {
                 let (pa, pb) = (g.point(*a)?, g.point(*b)?);
-                let n = mul(perp(unit(sub(pb, pa))), offset);
-                let (qa, qb) = (add(pa, n), add(pb, n));
-                Some(DimensionLayout { lines: vec![[pa, add(pa, mul(n, 1.15))], [pb, add(pb, mul(n, 1.15))], [qa, qb]], label: mul(add(qa, qb), 0.5), text: format_value(*value) })
+                let u = unit(sub(pb, pa));
+                Some(linear(pa, pb, u, at.unwrap_or_else(|| add(anchor, mul(perp(u), gap))), format_value(*value)))
             }
             K::HorizontalDistance { a, b, value } => {
                 let (pa, pb) = (g.point(*a)?, g.point(*b)?);
-                let y = pa[1].max(pb[1]) + offset;
-                Some(DimensionLayout { lines: vec![[pa, [pa[0], y]], [pb, [pb[0], y]], [[pa[0], y], [pb[0], y]]], label: [(pa[0] + pb[0]) / 2.0, y], text: format_value(*value) })
+                Some(linear(pa, pb, [1.0, 0.0], at.unwrap_or([anchor[0], pa[1].max(pb[1]) + gap]), format_value(*value)))
             }
             K::VerticalDistance { a, b, value } => {
                 let (pa, pb) = (g.point(*a)?, g.point(*b)?);
-                let x = pa[0].max(pb[0]) + offset;
-                Some(DimensionLayout { lines: vec![[pa, [x, pa[1]]], [pb, [x, pb[1]]], [[x, pa[1]], [x, pb[1]]]], label: [x, (pa[1] + pb[1]) / 2.0], text: format_value(*value) })
+                Some(linear(pa, pb, [0.0, 1.0], at.unwrap_or([pa[0].max(pb[0]) + gap, anchor[1]]), format_value(*value)))
             }
             K::PointLineDistance { point, line, value } => {
                 let p = g.point(*point)?;
-                let CurveKind::Line { a, b } = g.curve(*line)?.kind else { return None };
-                let (pa, pb) = (g.point(a)?, g.point(b)?);
-                let d = unit(sub(pb, pa));
-                let t = (p[0] - pa[0]) * d[0] + (p[1] - pa[1]) * d[1];
-                let foot = add(pa, mul(d, t));
-                Some(DimensionLayout { lines: vec![[p, foot]], label: mul(add(p, foot), 0.5), text: format_value(*value) })
+                let (a, b) = self.line_ends(*line)?;
+                let d = unit(sub(b, a));
+                let foot = add(a, mul(d, dot(sub(p, a), d)));
+                let u = if length(sub(foot, p)) < 1e-9 { perp(d) } else { unit(sub(foot, p)) };
+                Some(linear(p, foot, u, at.unwrap_or(anchor), format_value(*value)))
             }
             K::Radius { circle, value } | K::Diameter { circle, value } => {
-                let center = match g.curve(*circle)?.kind {
-                    CurveKind::Circle { center, .. } | CurveKind::Arc { center, .. } => g.point(center)?,
-                    CurveKind::Line { .. } => return None,
-                };
                 let r = g.radius(*circle)?;
-                let dir = [std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2];
-                let rim = add(center, mul(dir, r));
+                let at = at.unwrap_or_else(|| add(anchor, mul([std::f64::consts::FRAC_1_SQRT_2; 2], r + gap * 0.9)));
+                let dir = unit(sub(at, anchor));
+                let rim = add(anchor, mul(dir, r));
                 let diameter = matches!(kind, K::Diameter { .. });
-                let from = if diameter { sub(center, mul(dir, r)) } else { center };
-                let label = add(rim, mul(dir, offset * 0.9));
-                Some(DimensionLayout { lines: vec![[from, label]], label, text: format!("{} {}", if diameter { "Ø" } else { "R" }, format_value(*value)) })
+                let far = sub(anchor, mul(dir, r));
+                let reach = length(sub(at, anchor));
+                let mut line = vec![if diameter { far } else { anchor }, if reach > r { at } else { rim }];
+                let mut arrows = vec![(rim, if reach > r { mul(dir, -1.0) } else { dir })];
+                if diameter {
+                    arrows.push((far, if reach > r { dir } else { mul(dir, -1.0) }));
+                    if reach > r {
+                        line[0] = sub(far, mul(dir, gap * 0.5));
+                    }
+                }
+                Some(DimensionLayout { extension: vec![], line, arrows, label: at, text: format!("{}{}", if diameter { "Ø" } else { "R" }, format_value(*value)) })
             }
             K::Angle { a, b, value } => {
-                let CurveKind::Line { a: a1, b: a2 } = g.curve(*a)?.kind else { return None };
-                let CurveKind::Line { a: b1, b: b2 } = g.curve(*b)?.kind else { return None };
-                let (p, d1, d2) = (g.point(a1)?, unit(sub(g.point(a2)?, g.point(a1)?)), unit(sub(g.point(b2)?, g.point(b1)?)));
-                Some(DimensionLayout { lines: vec![], label: add(p, mul(unit(add(d1, d2)), offset * 2.0)), text: format!("{}°", format_value(*value)) })
+                let ((a1, a2), (b1, b2)) = (self.line_ends(*a)?, self.line_ends(*b)?);
+                let (mut d1, mut d2) = (unit(sub(a2, a1)), unit(sub(b2, b1)));
+                let at = at.unwrap_or_else(|| add(anchor, mul(unit(add(d1, d2)), gap * 2.5)));
+                // The same angle sits in the opposite corner too; use whichever the value is nearer.
+                if dot(sub(at, anchor), add(d1, d2)) < 0.0 {
+                    (d1, d2) = (mul(d1, -1.0), mul(d2, -1.0));
+                }
+                let radius = length(sub(at, anchor)).max(gap * 0.5);
+                let sweep = cross(d1, d2).atan2(dot(d1, d2));
+                let start = angle_of(d1);
+                let on_arc = |t: f64| add(anchor, [radius * (start + sweep * t).cos(), radius * (start + sweep * t).sin()]);
+                let line: Vec<V2> = (0..=32).map(|k| on_arc(k as f64 / 32.0)).collect();
+                let turn = if sweep < 0.0 { -1.0 } else { 1.0 };
+                let arrows = vec![(on_arc(0.0), mul(perp(d1), -turn)), (on_arc(1.0), mul(perp(d2), turn))];
+                Some(DimensionLayout { extension: vec![], line, arrows, label: at, text: format!("{}°", format_value(*value)) })
             }
             _ => None,
         }
@@ -1007,12 +1640,8 @@ impl SketchSession {
     /// Where a relation's badge sits and what it says.
     fn relation_badge(&self, kind: &K) -> Option<(V2, &'static str)> {
         let g = &self.geo;
-        let mid = |line: Id| -> Option<V2> {
-            let CurveKind::Line { a, b } = g.curve(line)?.kind else { return None };
-            // A third of the way along: the middle belongs to the line's dimension.
-            let (a, b) = (g.point(a)?, g.point(b)?);
-            Some(add(a, mul(sub(b, a), 0.3)))
-        };
+        // A third of the way along: the middle belongs to the line's dimension.
+        let mid = |line: Id| -> Option<V2> { self.line_ends(line).map(|(a, b)| add(a, mul(sub(b, a), 0.3))) };
         Some(match kind {
             K::Horizontal { line } => (mid(*line)?, "H"),
             K::Vertical { line } => (mid(*line)?, "V"),
@@ -1020,12 +1649,21 @@ impl SketchSession {
             K::VerticalPoints { a, .. } => (g.point(*a)?, "V"),
             K::Parallel { a, .. } => (mid(*a)?, "//"),
             K::Perpendicular { a, .. } => (mid(*a)?, "90°"),
-            K::EqualLength { a, .. } => (mid(*a)?, "="),
+            K::EqualLength { b, .. } => (mid(*b)?, "="),
             K::EqualRadius { a, .. } => match g.curve(*a)?.kind {
                 CurveKind::Circle { center, .. } | CurveKind::Arc { center, .. } => (g.point(center)?, "="),
                 CurveKind::Line { .. } => return None,
             },
-            K::Tangent { line, .. } => (mid(*line)?, "T"),
+            K::Tangent { line, circle } => {
+                // Where the line touches: the foot of the centre on the line.
+                let (a, b) = self.line_ends(*line)?;
+                let c = match g.curve(*circle)?.kind {
+                    CurveKind::Circle { center, .. } | CurveKind::Arc { center, .. } => g.point(center)?,
+                    CurveKind::Line { .. } => return None,
+                };
+                let d = unit(sub(b, a));
+                (add(a, mul(d, dot(sub(c, a), d))), "T")
+            }
             K::Midpoint { point, .. } => (g.point(*point)?, "M"),
             K::PointOnLine { point, .. } | K::PointOnCircle { point, .. } => (g.point(*point)?, "on"),
             K::Coincident { a, .. } => (g.point(*a)?, "C"),
@@ -1033,26 +1671,197 @@ impl SketchSession {
             _ => return None,
         })
     }
+
+    // --- side panel ----------------------------------------------------------
+
+    /// Every dimension and relation in the sketch, or only those of the
+    /// selection: point at one to see it, change a value, or remove it.
+    pub fn constraints_panel(&mut self, ui: &mut egui::Ui) {
+        self.highlight = None;
+        let (lines, rounds, mut points) = self.selected_kinds();
+        let curves: Vec<Id> = lines.into_iter().chain(rounds).collect();
+        for id in &curves {
+            if let Some(c) = self.geo.curve(*id) {
+                points.extend(curve_points(&c.kind));
+            }
+        }
+        let has_entities = !curves.is_empty() || !points.is_empty();
+        let filtered = has_entities && !self.show_all;
+        let rows: Vec<Constraint> = self
+            .geo
+            .constraints
+            .iter()
+            .filter(|c| {
+                let (p, cv) = refs(&c.kind);
+                !filtered || p.iter().any(|id| points.contains(id)) || cv.iter().any(|id| curves.contains(id))
+            })
+            .cloned()
+            .collect();
+        let (dimensions, relations): (Vec<&Constraint>, Vec<&Constraint>) = rows.iter().partition(|c| c.kind.value().is_some());
+
+        if has_entities {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(if filtered { "Showing the selection only" } else { "Showing the whole sketch" }).size(12.0).color(theme::MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new(if filtered { "Show all" } else { "Selection only" }).size(12.0)).fill(Color32::TRANSPARENT)).clicked() {
+                        self.show_all = !self.show_all;
+                    }
+                });
+            });
+        }
+
+        let mut remove = None;
+        let mut select = None;
+        let header = |ui: &mut egui::Ui, title: &str, count: usize| {
+            ui.add_space(12.0);
+            ui.label(RichText::new(format!("{title}  {count}")).size(11.0).color(theme::FAINT).strong());
+            ui.add_space(2.0);
+        };
+
+        header(ui, "DIMENSIONS", dimensions.len());
+        if dimensions.is_empty() {
+            ui.label(RichText::new(if filtered { "None on the selection." } else { "None yet. Press D and click a line or circle." }).size(12.0).color(theme::FAINT));
+        }
+        for c in dimensions {
+            let (p, cv) = refs(&c.kind);
+            // A dimension between the two ends of a line is that line's length.
+            let whole_line = (p.len() == 2).then(|| self.geo.curves.iter().find(|l| matches!(l.kind, CurveKind::Line { a, b } if (a, b) == (p[0], p[1]) || (b, a) == (p[0], p[1])))).flatten();
+            let about: Vec<String> = match whole_line {
+                Some(line) => vec![self.name_of(Pick::Curve(line.id))],
+                None => cv.iter().map(|id| self.name_of(Pick::Curve(*id))).chain(p.iter().map(|id| self.name_of(Pick::Point(*id)))).collect(),
+            };
+            let title = match (&c.kind, whole_line) {
+                (K::Distance { .. }, Some(_)) => "Length",
+                (kind, _) => kind_name(kind),
+            };
+            let selected = self.selection.contains(&Pick::Constraint(c.id));
+            let background = ui.painter().add(egui::Shape::Noop);
+            let row = ui
+                .horizontal(|ui| {
+                    ui.set_min_height(theme::HIT);
+                    ui.add_space(6.0);
+                    let name = ui.add(egui::Label::new(RichText::new(title).size(13.0)).selectable(false).sense(Sense::click()));
+                    let detail = ui.add(egui::Label::new(RichText::new(about.join(" · ")).size(12.0).color(theme::FAINT)).selectable(false).truncate().sense(Sense::click()));
+                    if name.clicked() || detail.clicked() {
+                        select = Some(c.id);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new(icon::X).size(12.0).color(theme::MUTED)).fill(Color32::TRANSPARENT)).on_hover_text("Remove this dimension").clicked() {
+                            remove = Some(c.id);
+                        }
+                        let mut value = c.kind.value().unwrap_or(0.0);
+                        let angle = matches!(c.kind, K::Angle { .. });
+                        let field = ui.add(egui::DragValue::new(&mut value).speed(0.25).range(0.001..=if angle { 359.999 } else { 1.0e6 }).custom_formatter(|v, _| format_value(v)).custom_parser(parse_value).suffix(if angle { "°" } else { "" }).update_while_editing(false));
+                        if field.changed() {
+                            self.panel_set_value(c.id, value);
+                        }
+                        if field.drag_stopped() || field.lost_focus() {
+                            self.flush_panel_edit();
+                        }
+                    });
+                })
+                .response;
+            let hovered = ui.rect_contains_pointer(row.rect);
+            if hovered {
+                self.highlight = Some(c.id);
+            }
+            if selected || hovered {
+                ui.painter().set(background, egui::Shape::rect_filled(row.rect, theme::RADIUS, if selected { theme::SELECT.gamma_multiply(0.18) } else { theme::HOVER }));
+            }
+        }
+
+        header(ui, "RELATIONS", relations.len());
+        if relations.is_empty() {
+            ui.label(RichText::new(if filtered { "None on the selection." } else { "None yet. Select geometry, then add one above." }).size(12.0).color(theme::FAINT));
+        }
+        for c in relations {
+            let (p, cv) = refs(&c.kind);
+            let about: Vec<String> = cv.iter().map(|id| self.name_of(Pick::Curve(*id))).chain(p.iter().map(|id| self.name_of(Pick::Point(*id)))).collect();
+            let selected = self.selection.contains(&Pick::Constraint(c.id));
+            let background = ui.painter().add(egui::Shape::Noop);
+            let row = ui
+                .horizontal(|ui| {
+                    ui.set_min_height(theme::HIT - 2.0);
+                    ui.add_space(6.0);
+                    let glyph = self.relation_badge(&c.kind).map(|b| b.1).unwrap_or("·");
+                    let (badge, _) = ui.allocate_exact_size(egui::vec2(22.0, 16.0), Sense::hover());
+                    ui.painter().rect_filled(badge, 4.0, theme::GOOD.gamma_multiply(0.22));
+                    ui.painter().text(badge.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(10.5), theme::GOOD);
+                    let name = ui.add(egui::Label::new(RichText::new(kind_name(&c.kind)).size(13.0)).selectable(false).sense(Sense::click()));
+                    let detail = ui.add(egui::Label::new(RichText::new(about.join(" · ")).size(12.0).color(theme::FAINT)).selectable(false).truncate().sense(Sense::click()));
+                    if name.clicked() || detail.clicked() {
+                        select = Some(c.id);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new(icon::X).size(12.0).color(theme::MUTED)).fill(Color32::TRANSPARENT)).on_hover_text("Remove this relation").clicked() {
+                            remove = Some(c.id);
+                        }
+                    });
+                })
+                .response;
+            let hovered = ui.rect_contains_pointer(row.rect);
+            if hovered {
+                self.highlight = Some(c.id);
+            }
+            if selected || hovered {
+                ui.painter().set(background, egui::Shape::rect_filled(row.rect, theme::RADIUS, if selected { theme::SELECT.gamma_multiply(0.18) } else { theme::HOVER }));
+            }
+        }
+
+        if let Some(id) = select {
+            self.tool = Tool::Select;
+            self.clicks.clear();
+            self.dim_target = None;
+            self.selection = vec![Pick::Constraint(id)];
+            self.show_all = true;
+        }
+        if let Some(id) = remove {
+            self.delete_constraint(id);
+        }
+    }
+
+    /// A sketch that uses every kind of shape, for screenshots.
+    pub fn demo_shapes(&mut self) {
+        let at = |x: f64, y: f64| Anchor { id: None, at: [x, y] };
+        let origin = Anchor { id: Some(ORIGIN), at: [0.0, 0.0] };
+        fn draw(s: &mut SketchSession, tool: Tool, clicks: &[Anchor]) {
+            s.set_tool(tool);
+            for c in clicks {
+                s.click_at(*c, None);
+            }
+        }
+        draw(self, Tool::CenterRectangle, &[origin, at(60.0, 40.0)]);
+        draw(self, Tool::Slot, &[at(-38.0, 22.0), at(-12.0, 22.0), at(-25.0, 29.0)]);
+        draw(self, Tool::Polygon, &[at(32.0, 12.0), at(46.0, 12.0)]);
+        draw(self, Tool::Circle, &[at(-30.0, -16.0), at(-20.0, -16.0)]);
+        draw(self, Tool::Arc3, &[at(10.0, -28.0), at(44.0, -28.0), at(27.0, -12.0)]);
+        let ends = [self.geo.points.iter().rev().nth(1).map(|p| p.id), self.geo.points.last().map(|p| p.id)];
+        draw(self, Tool::Line, &[Anchor { id: ends[0], at: [10.0, -28.0] }, Anchor { id: ends[1], at: [44.0, -28.0] }]);
+        self.set_tool(Tool::Dimension);
+        let width = self.geo.curves.first().map(|c| c.id);
+        let circle = self.geo.curves.iter().find(|c| matches!(c.kind, CurveKind::Circle { .. }) && !c.construction).map(|c| c.id);
+        for (pick, cursor, value) in [(width.map(Pick::Curve), [0.0, 54.0], "120"), (self.geo.curves.get(1).map(|c| Pick::Curve(c.id)), [76.0, 0.0], "80"), (circle.map(Pick::Curve), [-10.0, -2.0], "20")] {
+            self.dimension_click(pick, cursor);
+            self.dimension_click(None, cursor);
+            if let Some(edit) = &mut self.dim_edit {
+                edit.text = value.into();
+            }
+            self.apply_dim_edit();
+        }
+        self.set_tool(Tool::Select);
+    }
 }
 
 struct DimensionLayout {
-    lines: Vec<[V2; 2]>,
+    /// From the geometry out to the dimension line.
+    extension: Vec<[V2; 2]>,
+    /// The dimension line itself (an arc for angles).
+    line: Vec<V2>,
+    /// Arrowheads: where the tip is and which way it points.
+    arrows: Vec<(V2, V2)>,
     label: V2,
     text: String,
-}
-
-fn point_line_distance(g: &SketchGeometry, point: Id, line: Id) -> Option<f64> {
-    let p = g.point(point)?;
-    let CurveKind::Line { a, b } = g.curve(line)?.kind else { return None };
-    let (pa, pb) = (g.point(a)?, g.point(b)?);
-    let d = unit(sub(pb, pa));
-    Some(((p[0] - pa[0]) * d[1] - (p[1] - pa[1]) * d[0]).abs())
-}
-
-fn distance_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
-    let ab = b - a;
-    let t = if ab.length_sq() < 1e-6 { 0.0 } else { ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) };
-    p.distance(a + ab * t)
 }
 
 #[cfg(test)]
@@ -1067,15 +1876,43 @@ mod tests {
         camera.distance = 300.0;
         (s, camera, Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)))
     }
-    fn at(s: &SketchSession, camera: &Camera, rect: Rect, p: V2) -> Pos2 {
+    fn screen(s: &SketchSession, camera: &Camera, rect: Rect, p: V2) -> Pos2 {
         s.to_screen(p, camera, rect).unwrap()
+    }
+    fn at(x: f64, y: f64) -> Anchor {
+        Anchor { id: None, at: [x, y] }
+    }
+    const ORIGIN_CLICK: Anchor = Anchor { id: Some(ORIGIN), at: [0.0, 0.0] };
+    fn draw(s: &mut SketchSession, tool: Tool, clicks: &[Anchor]) {
+        s.set_tool(tool);
+        for c in clicks {
+            s.click_at(*c, None);
+        }
+        assert!(s.message.is_none(), "{:?}", s.message);
+    }
+    fn profile_count(s: &SketchSession) -> usize {
+        sketch::profiles(&s.finished_geometry()).unwrap().len()
     }
 
     #[test]
     fn screen_and_sketch_coordinates_round_trip() {
         let (s, camera, rect) = session();
-        let p = s.from_screen(at(&s, &camera, rect, [12.5, -7.25]), &camera, rect).unwrap();
+        let p = s.from_screen(screen(&s, &camera, rect, [12.5, -7.25]), &camera, rect).unwrap();
         assert!((p[0] - 12.5).abs() < 1e-3 && (p[1] + 7.25).abs() < 1e-3, "{p:?}");
+    }
+
+    #[test]
+    fn typed_values_can_be_sums() {
+        assert_eq!(parse_value("60"), Some(60.0));
+        assert_eq!(parse_value(" 12,5 "), Some(12.5));
+        assert_eq!(parse_value("(60-8)/2"), Some(26.0));
+        assert_eq!(parse_value("25.4*2"), Some(50.8));
+        assert_eq!(parse_value("-3+10"), Some(7.0));
+        assert_eq!(parse_value("12mm"), None);
+        assert_eq!(parse_value("1/0"), None);
+        assert_eq!(parse_value(""), None);
+        assert_eq!(format_value(120.0), "120");
+        assert_eq!(format_value(12.50), "12.5");
     }
 
     #[test]
@@ -1084,72 +1921,210 @@ mod tests {
         s.set_tool(Tool::Line);
         // Start on the origin, go right (nearly level), up, and back to the start.
         for p in [[0.0, 0.0], [40.0, 0.4], [40.3, 30.0], [0.0, 0.0]] {
-            let pos = at(&s, &camera, rect, p);
+            let pos = screen(&s, &camera, rect, p);
             s.place(pos, &camera, rect);
         }
         assert_eq!(s.geo.curves.len(), 3);
         assert_eq!(s.geo.points.len(), 2, "the origin is reused, not duplicated");
-        // The nearly-level and nearly-upright segments were snapped and constrained.
         assert!(s.geo.constraints.iter().any(|c| matches!(c.kind, K::Horizontal { .. })));
         assert!(s.geo.constraints.iter().any(|c| matches!(c.kind, K::Vertical { .. })));
-        assert!(s.anchor.is_none(), "closing the outline ends the chain");
-        assert_eq!(sketch::profiles(&s.finished_geometry()).unwrap().len(), 1);
-        // Undo removes the last segment.
+        assert!(s.clicks.is_empty(), "closing the outline ends the chain");
+        assert_eq!(profile_count(&s), 1);
         s.undo();
         assert_eq!(s.geo.curves.len(), 2);
     }
 
     #[test]
-    fn rectangle_circle_dimension_and_relations() {
-        let (mut s, camera, rect) = session();
-        s.set_tool(Tool::Rectangle);
-        for p in [[0.0, 0.0], [50.0, 30.0]] {
-            let pos = at(&s, &camera, rect, p);
-            s.place(pos, &camera, rect);
+    fn every_shape_tool_makes_a_closed_profile() {
+        // (tool, clicks, curves it adds, degrees of freedom left)
+        let cases: Vec<(Tool, Vec<Anchor>, usize, usize)> = vec![
+            (Tool::Rectangle, vec![ORIGIN_CLICK, at(50.0, 30.0)], 4, 2),
+            (Tool::CenterRectangle, vec![ORIGIN_CLICK, at(30.0, 20.0)], 6, 2),
+            (Tool::Circle, vec![at(10.0, 10.0), at(15.0, 10.0)], 1, 3),
+            (Tool::Circle3, vec![at(10.0, 0.0), at(0.0, 10.0), at(-10.0, 0.0)], 1, 3),
+            (Tool::Polygon, vec![at(5.0, 5.0), at(25.0, 5.0)], 7, 4),
+            (Tool::Slot, vec![at(0.0, 10.0), at(40.0, 10.0), at(20.0, 16.0)], 5, 5),
+        ];
+        for (tool, clicks, curves, dof) in cases {
+            let (mut s, _, _) = session();
+            draw(&mut s, tool, &clicks);
+            assert_eq!(s.geo.curves.len(), curves, "{tool:?}");
+            assert_eq!(s.report.dof, dof, "{tool:?}");
+            assert_eq!(s.report.redundant, 0, "{tool:?}");
+            assert_eq!(profile_count(&s), 1, "{tool:?}");
+            assert!(s.clicks.is_empty(), "{tool:?}");
+            s.undo();
+            assert!(s.is_empty(), "{tool:?} is one undo step");
         }
-        assert_eq!((s.geo.curves.len(), s.geo.constraints.len()), (4, 4));
-        assert_eq!(s.report.dof, 2, "pinned to the origin; only width and height are free");
+    }
 
-        s.set_tool(Tool::Circle);
-        for p in [[20.0, 15.0], [26.0, 15.0]] {
-            let pos = at(&s, &camera, rect, p);
-            s.place(pos, &camera, rect);
-        }
-        let circle = s.geo.curves.last().unwrap().id;
-        assert!((s.geo.radius(circle).unwrap() - 6.0).abs() < 1e-2);
+    #[test]
+    fn circle_through_three_points_and_centre_rectangle_are_where_they_should_be() {
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Circle3, &[at(10.0, 0.0), at(0.0, 10.0), at(-10.0, 0.0)]);
+        let CurveKind::Circle { center, radius } = s.geo.curves[0].kind else { panic!() };
+        let c = s.geo.point(center).unwrap();
+        assert!(length(c) < 1e-9 && (radius - 10.0).abs() < 1e-9);
 
-        // Dimension the bottom line to 60: click it, type the value.
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::CenterRectangle, &[ORIGIN_CLICK, at(30.0, 20.0)]);
+        let xs: Vec<f64> = s.geo.points.iter().map(|p| p.at[0]).collect();
+        assert!(xs.iter().any(|x| (x - 30.0).abs() < 1e-6) && xs.iter().any(|x| (x + 30.0).abs() < 1e-6));
+        // Dimensioning one side keeps the rectangle centred on the origin.
         s.set_tool(Tool::Dimension);
-        let hit = s.hit_test(at(&s, &camera, rect, [25.0, 0.0]), &camera, rect);
+        let top = s.geo.curves.iter().find(|c| !c.construction && s.line_ends(c.id).is_some_and(|(a, b)| a[1] > 0.0 && b[1] > 0.0)).unwrap().id;
+        s.dimension_click(Some(Pick::Curve(top)), [0.0, 30.0]);
+        s.dimension_click(None, [0.0, 30.0]);
+        s.dim_edit.as_mut().unwrap().text = "100".into();
+        s.apply_dim_edit();
+        let (a, b) = s.line_ends(top).unwrap();
+        assert!((a[0] + b[0]).abs() < 1e-6 && (a[0] - b[0]).abs() > 99.9, "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn arcs_close_an_outline() {
+        let (mut s, _, _) = session();
+        // A half disc: a three-point arc over a line.
+        draw(&mut s, Tool::Arc3, &[at(-10.0, 0.0), at(10.0, 0.0), at(0.0, 10.0)]);
+        let CurveKind::Arc { center, start, end } = s.geo.curves[0].kind else { panic!() };
+        assert!(length(s.geo.point(center).unwrap()) < 1e-9);
+        // Counter-clockwise through the top means it starts on the right.
+        assert!(s.geo.point(start).unwrap()[0] > 0.0);
+        let chord = [Anchor { id: Some(start), at: s.geo.point(start).unwrap() }, Anchor { id: Some(end), at: s.geo.point(end).unwrap() }];
+        draw(&mut s, Tool::Line, &chord);
+        assert_eq!(profile_count(&s), 1);
+
+        // Centre, start, end: the short way round.
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Arc, &[ORIGIN_CLICK, at(10.0, 0.0), at(0.0, 7.0)]);
+        let outline = s.outline(&s.geo.curves[0].kind);
+        assert!(outline.iter().all(|p| p[0] > -1e-9 && p[1] > -1e-9 && (length(*p) - 10.0).abs() < 1e-6), "a quarter turn in the first quadrant");
+
+        // A tangent arc leaves the line without a corner.
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Line, &[ORIGIN_CLICK, at(20.0, 0.0)]);
+        s.set_tool(Tool::TangentArc);
+        s.click_at(at(5.0, 5.0), None);
+        assert!(s.message.take().is_some() && s.clicks.is_empty(), "it has to start on a line end");
+        let end = s.geo.points[0].id;
+        draw(&mut s, Tool::TangentArc, &[Anchor { id: Some(end), at: [20.0, 0.0] }, at(30.0, 10.0)]);
+        let CurveKind::Arc { center, .. } = s.geo.curves[1].kind else { panic!() };
+        let c = s.geo.point(center).unwrap();
+        assert!((c[0] - 20.0).abs() < 1e-6 && (c[1] - 10.0).abs() < 1e-6, "{c:?}");
+        assert!(s.geo.constraints.iter().any(|k| matches!(k.kind, K::Tangent { .. })));
+        assert_eq!((s.report.dof, s.report.redundant), (4, 0), "the line's end, and where the arc ends");
+    }
+
+    #[test]
+    fn the_pointer_chooses_the_kind_of_dimension() {
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Line, &[ORIGIN_CLICK, at(40.0, 30.0)]);
+        let line = s.geo.curves[0].id;
+        let kind = |s: &SketchSession, cursor| s.dim_kind(DimTarget::Line(line), cursor).unwrap();
+        assert!(matches!(kind(&s, [20.0, 50.0]), K::HorizontalDistance { value, .. } if (value - 40.0).abs() < 1e-9));
+        assert!(matches!(kind(&s, [60.0, 15.0]), K::VerticalDistance { value, .. } if (value - 30.0).abs() < 1e-9));
+        assert!(matches!(kind(&s, [50.0, 45.0]), K::Distance { value, .. } if (value - 50.0).abs() < 1e-9));
+
+        // Place it, and the value stays where it was put.
+        s.set_tool(Tool::Dimension);
+        s.dimension_click(Some(Pick::Curve(line)), [20.0, 50.0]);
+        assert!(s.dim_edit.is_none(), "the first click only picks");
+        s.dimension_click(None, [20.0, 50.0]);
+        s.dim_edit.as_mut().expect("the value box opens").text = "30*2".into();
+        s.apply_dim_edit();
+        let c = s.geo.constraints.last().unwrap().clone();
+        assert!(matches!(c.kind, K::HorizontalDistance { value, .. } if value == 60.0));
+        let layout = s.dimension_layout(&c.kind, c.label, 5.0).unwrap();
+        assert!((layout.label[1] - 50.0).abs() < 1e-9 && layout.arrows.len() == 2);
+        assert!((s.geo.points[0].at[0] - 60.0).abs() < 1e-6);
+
+        // Two lines give an angle; a point and a line give a distance.
+        draw(&mut s, Tool::Line, &[ORIGIN_CLICK, at(50.0, -10.0)]);
+        let second = s.geo.curves[1].id;
+        s.set_tool(Tool::Dimension);
+        s.dimension_click(Some(Pick::Curve(line)), [0.0, 0.0]);
+        s.dimension_click(Some(Pick::Curve(second)), [0.0, 0.0]);
+        assert_eq!(s.dim_target, Some(DimTarget::Lines(line, second)));
+        s.dimension_click(None, [30.0, 5.0]);
+        assert!(matches!(s.geo.constraints.last().unwrap().kind, K::Angle { .. }));
+        s.apply_dim_edit();
+        let tip = s.geo.points[1].id;
+        s.dimension_click(Some(Pick::Point(tip)), [0.0, 0.0]);
+        s.dimension_click(Some(Pick::Curve(line)), [0.0, 0.0]);
+        assert_eq!(s.dim_target, Some(DimTarget::PointLine(tip, line)));
+    }
+
+    #[test]
+    fn relations_can_be_added_listed_and_removed() {
+        let (mut s, camera, rect) = session();
+        draw(&mut s, Tool::Rectangle, &[ORIGIN_CLICK, at(50.0, 30.0)]);
+        assert_eq!((s.geo.curves.len(), s.geo.constraints.len()), (4, 4));
+        draw(&mut s, Tool::Circle, &[at(20.0, 15.0), at(26.0, 15.0)]);
+        let circle = s.geo.curves.last().unwrap().id;
+
+        // Dimension the bottom line to 60: click it, click to place, type the value.
+        s.set_tool(Tool::Dimension);
+        let hit = s.hit_test(screen(&s, &camera, rect, [25.0, 0.0]), &camera, rect);
         assert!(matches!(hit, Some(Pick::Curve(_))), "{hit:?}");
-        s.dimension_click(hit);
+        s.dimension_click(hit, [25.0, -10.0]);
+        s.dimension_click(None, [25.0, -10.0]);
         s.dim_edit.as_mut().expect("the value box opens").text = "60".into();
         s.apply_dim_edit();
         let corner = s.geo.points.iter().map(|p| p.at[0]).fold(0.0, f64::max);
         assert!((corner - 60.0).abs() < 1e-6);
         assert_eq!(s.report.dof, 4, "height, plus the circle's position and size");
 
-        // A second, conflicting dimension on the same line is refused and leaves no trace.
-        s.dimension_click(hit);
+        // A second dimension on the same line is refused and leaves no trace.
+        s.dimension_click(hit, [25.0, -10.0]);
+        s.dimension_click(None, [25.0, -10.0]);
         assert!(s.message.take().is_some());
-        assert_eq!(s.geo.constraints.iter().filter(|c| matches!(c.kind, K::Distance { .. })).count(), 1);
+        assert_eq!(s.geo.constraints.iter().filter(|c| c.kind.value().is_some()).count(), 1);
 
         // Relations follow the selection: one line + one circle allows only Tangent.
         s.set_tool(Tool::Select);
         s.selection = vec![hit.unwrap(), Pick::Curve(circle)];
         assert!(s.can_relate(Relation::Tangent) && !s.can_relate(Relation::Parallel) && !s.can_relate(Relation::Horizontal));
         s.relate(Relation::Tangent);
+        let tangent = s.geo.constraints.last().unwrap().id;
         let center = match s.geo.curve(circle).unwrap().kind {
             CurveKind::Circle { center, .. } => s.geo.point(center).unwrap(),
             _ => unreachable!(),
         };
         assert!((center[1] - s.geo.radius(circle).unwrap()).abs() < 1e-6, "the circle now rests on the bottom line");
 
-        // Deleting the circle removes its centre point and the tangent relation with it.
+        // Changing a value from the side panel is one undo step, and bad values are refused.
+        let dimension = s.geo.constraints.iter().find(|c| c.kind.value().is_some()).unwrap().id;
+        let steps = s.undo.len();
+        s.panel_set_value(dimension, 70.0);
+        s.panel_set_value(dimension, 80.0);
+        s.flush_panel_edit();
+        assert_eq!(s.undo.len(), steps + 1);
+        assert!((s.geo.points.iter().map(|p| p.at[0]).fold(0.0, f64::max) - 80.0).abs() < 1e-6);
+        s.undo();
+        assert!((s.geo.points.iter().map(|p| p.at[0]).fold(0.0, f64::max) - 60.0).abs() < 1e-6);
+        s.redo();
+
+        // Removing the relation frees the circle again.
+        let dof = s.report.dof;
+        s.delete_constraint(tangent);
+        assert_eq!(s.report.dof, dof + 1);
+
+        // Deleting the circle removes its centre point and anything tied to it.
         s.selection = vec![Pick::Curve(circle)];
         s.delete_selection();
         assert_eq!(s.geo.curves.len(), 4);
-        assert!(!s.geo.constraints.iter().any(|c| matches!(c.kind, K::Tangent { .. })));
         assert_eq!(s.geo.points.len(), 3);
+    }
+
+    #[test]
+    fn the_demo_sketch_builds() {
+        let (mut s, _, _) = session();
+        s.demo_shapes();
+        assert!(s.message.is_none(), "{:?}", s.message);
+        assert_eq!(s.geo.constraints.iter().filter(|c| c.kind.value().is_some()).count(), 3);
+        assert_eq!(sketch::profiles(&s.finished_geometry()).unwrap().len(), 1, "one plate with four holes");
+        let json = serde_json::to_string(&s.finished_geometry()).unwrap();
+        let back: SketchGeometry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, s.finished_geometry(), "label positions survive saving");
     }
 }

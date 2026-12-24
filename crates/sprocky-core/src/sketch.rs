@@ -53,6 +53,10 @@ pub struct Constraint {
     pub id: Id,
     #[serde(flatten)]
     pub kind: ConstraintKind,
+    /// Where a dimension's value is shown, as an offset from the middle of
+    /// what it measures. Display only; the solver ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<Vec2>,
 }
 
 /// `a`/`b`/`point` name points unless the variant says otherwise; `line` and
@@ -432,6 +436,16 @@ fn build(g: &SketchGeometry) -> (Layout, Vec<f64>, Vec<Eq>) {
             }
             Tangent { line: l, circle } => {
                 let (a, b) = line(*l);
+                // An arc that ends on the line touches it there, so tangency is
+                // "the radius to that end is square to the line". The distance
+                // form below has no slope at exactly that point and would leave
+                // the solver unable to tell which way to move.
+                if let (Some(CurveKind::Line { a: la, b: lb }), Some(CurveKind::Arc { center, start, end })) = (g.curve(*l).map(|c| &c.kind), g.curve(*circle).map(|c| &c.kind)) {
+                    if let Some(shared) = [start, end].into_iter().find(|p| *p == la || *p == lb) {
+                        eqs.push(Eq::Perpendicular(pt(*center), pt(*shared), a, b));
+                        continue;
+                    }
+                }
                 let r = round(*circle);
                 let center = match r {
                     Round::Circle(p, _) | Round::Arc(p, _) => here.p(p),
@@ -865,7 +879,7 @@ mod tests {
         Curve { id, construction: false, kind: CurveKind::Line { a, b } }
     }
     fn con(id: Id, kind: ConstraintKind) -> Constraint {
-        Constraint { id, kind }
+        Constraint { id, kind, label: None }
     }
     fn near(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6

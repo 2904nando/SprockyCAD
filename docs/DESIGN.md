@@ -29,13 +29,22 @@ rules new features have to follow. Read it before adding a button.
 ```
 
 - **Top bar** holds the tools for the mode you are in: Sketch, Extrude, Cut in
-  the part; Select, Line, Rectangle, Circle, Dimension in a sketch. There is
-  room for about a dozen tools at the minimum window width (960 px); groups
-  beyond that go behind a dropdown, never a second row.
-- **Feature tree** is the history of the part. Click selects, double-click
-  edits, right-click has the rest.
+  the part; Select, Line, Rectangle, Circle, Arc, Polygon, Slot, Dimension in
+  a sketch. Variants of a tool (centerline, centre rectangle, 3-point circle,
+  tangent and 3-point arc) sit behind the small arrow next to it, and the
+  button remembers the last one used. Names are dropped for icons when the
+  window is narrow; there is never a second row.
+- **Left panel** lists the three origin planes, then the feature tree, which
+  is the history of the part. Click selects, double-click edits (or starts a
+  sketch on a plane), right-click has the rest.
+- **Origin planes** are drawn in the viewport while the part is empty, while
+  a plane is being chosen for a sketch, and when one is selected or pointed
+  at in the list. Sketch (`S`) uses the selected plane, or asks for one.
 - **Inspector** appears only while something is being edited, so the viewport
-  is as wide as possible the rest of the time.
+  is as wide as possible the rest of the time. In a sketch it lists every
+  dimension and relation: pointing at a row lights up what it refers to,
+  values can be changed in place, and the cross removes it. With geometry
+  selected it shows only what touches the selection.
 - **Mode banner** at the top centre of the viewport says what is being edited
   and carries Cancel and the single primary action (Finish or Done).
 - **Status bar**: the left side always says what the next click will do; the
@@ -59,14 +68,36 @@ rules new features have to follow. Read it before adding a button.
    Cancel restores it exactly. A command that fails changes nothing and says
    why in plain words.
 7. **Colour carries meaning, not decoration.** Blue: can still move, or the
-   primary action. White: fully defined. Amber: selected. Green: relations.
-   Red: an error. Red, green and blue are also the X, Y and Z axes.
+   primary action. Black points (with a light ring) and white lines: fully
+   defined. Amber: selected. Green: relations. Red: an error. Red, green and
+   blue are also the X, Y and Z axes. (Fully defined lines would be black as
+   well, as in SolidWorks, on a light background; that comes with the light
+   theme.)
 8. **Targets are at least 30 px tall**, with 6 px corner radius and 8 px
    spacing steps.
 9. **Draw only when something changed.** The 3D scene is rendered again only
    after a camera move or a model change, so an idle window uses no GPU.
-10. **Direct manipulation first.** Drag a point to move it, double-click a
-    dimension to type a value, click the gizmo to turn the view.
+10. **Direct manipulation first.** Drag a point to move it, drag a dimension
+    to put its value somewhere clearer, double-click it to type a value,
+    click the gizmo to turn the view.
+
+## Dimensions
+
+One tool does all of them, as in SolidWorks. Click what to measure, move the
+pointer to where the value should sit, click again, type the value.
+
+| Picked | Gives |
+|---|---|
+| A line | Its length. With the pointer above or below a slanted line, the horizontal distance; beside it, the vertical distance. |
+| Two points | The same three choices, between the points |
+| A point and a line, or two parallel lines | The distance between them |
+| Two lines that are not parallel | The angle between them |
+| A circle / an arc | Diameter / radius |
+
+They are drawn as on a drawing: extension lines, a dimension line with
+arrowheads, and the value breaking the line. The value box accepts sums such
+as `60/2` or `(40-8)*2`. A dimension that repeats what is already fixed is
+refused with an explanation rather than added.
 
 ## Mouse and keys
 
@@ -78,7 +109,7 @@ rules new features have to follow. Read it before adding a button.
 | Shift-drag | Pan |
 | Two-finger scroll on a trackpad | Orbit, or pan with Shift. In a sketch it is the other way round. |
 | `S` `E` `X` | Sketch, Extrude, Cut |
-| `L` `R` `C` `D` | Line, Rectangle, Circle, Dimension |
+| `L` `R` `C` `A` `D` | Line, Rectangle, Circle, Arc, Dimension |
 | `H` `V` | Horizontal, Vertical relation |
 | `1` `2` `3` `0` | Front, Top, Right, Isometric |
 | `F` `P` | Fit, switch perspective/orthographic |
@@ -90,5 +121,6 @@ rules new features have to follow. Read it before adding a button.
 
 ## Not designed yet
 
-Selecting faces and edges in 3D, sketching on a face, a light theme, and the
-assembly workspace. Each needs a section here before it is built.
+Selecting faces and edges in 3D, sketching on a face or an offset plane,
+splines, ellipses, trim, offset, mirror and fillet in sketches, a light
+theme, and the assembly workspace. Each needs a section here before it is built.

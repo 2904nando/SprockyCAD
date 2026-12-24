@@ -8,6 +8,7 @@
 //!   status bar   what the current tool expects next, and facts about the body
 
 use crate::sketch_ui::{curve_outline, Relation, SketchSession, Tool};
+use std::f32::consts::FRAC_PI_2;
 use crate::theme;
 use crate::viewport::{iso_rotation, Camera, SceneRenderer};
 use eframe::egui::{self, Align, Align2, Color32, FontId, Key, KeyboardShortcut, Layout, Modifiers, Pos2, Rect, RichText, Sense, Stroke};
@@ -28,6 +29,7 @@ pub enum Action {
     Undo,
     Redo,
     Palette,
+    Sketch,
     SketchFront,
     SketchTop,
     SketchRight,
@@ -51,6 +53,7 @@ pub enum Action {
 }
 
 const ALL_ACTIONS: &[Action] = &[
+    Action::Sketch,
     Action::SketchFront,
     Action::SketchTop,
     Action::SketchRight,
@@ -58,8 +61,16 @@ const ALL_ACTIONS: &[Action] = &[
     Action::Cut,
     Action::Tool(Tool::Select),
     Action::Tool(Tool::Line),
+    Action::Tool(Tool::Centerline),
     Action::Tool(Tool::Rectangle),
+    Action::Tool(Tool::CenterRectangle),
     Action::Tool(Tool::Circle),
+    Action::Tool(Tool::Circle3),
+    Action::Tool(Tool::Arc),
+    Action::Tool(Tool::TangentArc),
+    Action::Tool(Tool::Arc3),
+    Action::Tool(Tool::Polygon),
+    Action::Tool(Tool::Slot),
     Action::Tool(Tool::Dimension),
     Action::Relate(Relation::Horizontal),
     Action::Relate(Relation::Vertical),
@@ -92,6 +103,24 @@ const ALL_ACTIONS: &[Action] = &[
     Action::ExportStep,
 ];
 
+/// The sketch tools as they sit in the top bar: each group is one button, with
+/// its variants behind the arrow next to it.
+const TOOL_GROUPS: &[(&str, &[Tool])] = &[
+    ("Select", &[Tool::Select]),
+    ("Line", &[Tool::Line, Tool::Centerline]),
+    ("Rectangle", &[Tool::Rectangle, Tool::CenterRectangle]),
+    ("Circle", &[Tool::Circle, Tool::Circle3]),
+    ("Arc", &[Tool::Arc, Tool::TangentArc, Tool::Arc3]),
+    ("Polygon", &[Tool::Polygon]),
+    ("Slot", &[Tool::Slot]),
+    ("Dimension", &[Tool::Dimension]),
+];
+
+/// The three planes every part starts with.
+fn origin_planes() -> [(Plane, &'static str, Action); 3] {
+    [(Plane::Xy, "Front", Action::SketchFront), (Plane::Xz, "Top", Action::SketchTop), (Plane::Yz, "Right", Action::SketchRight)]
+}
+
 const RELATIONS: &[Relation] = &[Relation::Horizontal, Relation::Vertical, Relation::Coincident, Relation::Parallel, Relation::Perpendicular, Relation::Equal, Relation::Tangent, Relation::Midpoint, Relation::Fix];
 
 impl Action {
@@ -107,6 +136,7 @@ impl Action {
             Action::Undo => (icon::ARROW_COUNTER_CLOCKWISE, "Undo"),
             Action::Redo => (icon::ARROW_CLOCKWISE, "Redo"),
             Action::Palette => (icon::MAGNIFYING_GLASS, "Search commands"),
+            Action::Sketch => (icon::PENCIL_SIMPLE, "Sketch"),
             Action::SketchFront => (icon::PENCIL_SIMPLE, "Sketch on Front plane"),
             Action::SketchTop => (icon::PENCIL_SIMPLE, "Sketch on Top plane"),
             Action::SketchRight => (icon::PENCIL_SIMPLE, "Sketch on Right plane"),
@@ -123,8 +153,16 @@ impl Action {
             Action::ToggleProjection => (icon::PERSPECTIVE, "Perspective / parallel"),
             Action::Tool(Tool::Select) => (icon::CURSOR, "Select"),
             Action::Tool(Tool::Line) => (icon::LINE_SEGMENT, "Line"),
-            Action::Tool(Tool::Rectangle) => (icon::RECTANGLE, "Rectangle"),
+            Action::Tool(Tool::Centerline) => (icon::DOTS_THREE_OUTLINE, "Centerline"),
+            Action::Tool(Tool::Rectangle) => (icon::RECTANGLE, "Corner rectangle"),
+            Action::Tool(Tool::CenterRectangle) => (icon::RECTANGLE_DASHED, "Center rectangle"),
             Action::Tool(Tool::Circle) => (icon::CIRCLE, "Circle"),
+            Action::Tool(Tool::Circle3) => (icon::CIRCLE_NOTCH, "3-point circle"),
+            Action::Tool(Tool::Arc) => (icon::ARROW_BEND_UP_RIGHT, "Centerpoint arc"),
+            Action::Tool(Tool::TangentArc) => (icon::SPIRAL, "Tangent arc"),
+            Action::Tool(Tool::Arc3) => (icon::BEZIER_CURVE, "3-point arc"),
+            Action::Tool(Tool::Polygon) => (icon::HEXAGON, "Polygon"),
+            Action::Tool(Tool::Slot) => (icon::PILL, "Slot"),
             Action::Tool(Tool::Dimension) => (icon::RULER, "Dimension"),
             Action::Relate(Relation::Horizontal) => (icon::MINUS, "Horizontal"),
             Action::Relate(Relation::Vertical) => (icon::MINUS, "Vertical"),
@@ -155,7 +193,7 @@ impl Action {
             Action::Redo => Some(KeyboardShortcut::new(cmd | Modifiers::SHIFT, Key::Z)),
             Action::Palette => Some(KeyboardShortcut::new(cmd, Key::K)),
             Action::FinishSketch => Some(KeyboardShortcut::new(cmd, Key::Enter)),
-            Action::SketchFront => key(Key::S),
+            Action::Sketch => key(Key::S),
             Action::Extrude => key(Key::E),
             Action::Cut => key(Key::X),
             Action::Fit => key(Key::F),
@@ -168,6 +206,7 @@ impl Action {
             Action::Tool(Tool::Line) => key(Key::L),
             Action::Tool(Tool::Rectangle) => key(Key::R),
             Action::Tool(Tool::Circle) => key(Key::C),
+            Action::Tool(Tool::Arc) => key(Key::A),
             Action::Tool(Tool::Dimension) => key(Key::D),
             Action::Relate(Relation::Horizontal) => key(Key::H),
             Action::Relate(Relation::Vertical) => key(Key::V),
@@ -215,6 +254,13 @@ pub struct App {
     selected: Option<String>,
     editing: Option<FeatureEdit>,
     sketch: Option<SketchSession>,
+    /// Waiting for a click on a plane to start a sketch there.
+    plane_pick: bool,
+    selected_plane: Option<usize>,
+    hover_plane: Option<usize>,
+    tree_hover_plane: Option<usize>,
+    /// The variant last used in each toolbar group.
+    group_choice: Vec<Tool>,
     toasts: Vec<Toast>,
     palette: Option<Palette>,
     pending: Vec<Action>,
@@ -241,6 +287,11 @@ impl App {
             selected: None,
             editing: None,
             sketch: None,
+            plane_pick: false,
+            selected_plane: None,
+            hover_plane: None,
+            tree_hover_plane: None,
+            group_choice: TOOL_GROUPS.iter().map(|g| g.1[0]).collect(),
             toasts: vec![],
             palette: None,
             pending: vec![],
@@ -325,7 +376,7 @@ impl App {
                 Some(s) => s.can_redo(),
                 None => self.editing.is_none() && self.engine.can_redo(),
             },
-            Action::SketchFront | Action::SketchTop | Action::SketchRight => !busy,
+            Action::Sketch | Action::SketchFront | Action::SketchTop | Action::SketchRight => !busy,
             Action::Extrude => !busy && !self.sketch_ids().is_empty(),
             Action::Cut => !busy && !self.sketch_ids().is_empty() && self.has_body(),
             Action::EditSelected | Action::DeleteSelected | Action::ToggleSuppress => !busy && self.selected.is_some(),
@@ -347,6 +398,8 @@ impl App {
                     self.path = None;
                     self.modified = false;
                     self.selected = None;
+                    self.selected_plane = None;
+                    self.plane_pick = false;
                     self.camera = Camera::default();
                 }
             }
@@ -399,6 +452,11 @@ impl App {
                 }
             },
             Action::Palette => self.palette = Some(Palette { query: String::new(), index: 0, focus: true }),
+            Action::Sketch => match self.selected_plane {
+                // A plane is already chosen: go straight in. Otherwise ask for one.
+                Some(i) => self.start_sketch(None, origin_planes()[i].0.clone(), SketchGeometry::default()),
+                None => self.plane_pick = !self.plane_pick,
+            },
             Action::SketchFront => self.start_sketch(None, Plane::Xy, SketchGeometry::default()),
             Action::SketchTop => self.start_sketch(None, Plane::Xz, SketchGeometry::default()),
             Action::SketchRight => self.start_sketch(None, Plane::Yz, SketchGeometry::default()),
@@ -420,8 +478,8 @@ impl App {
             }
             Action::Fit => self.fit(None),
             Action::ViewFront => self.camera.look(Quat::IDENTITY, self.now),
-            Action::ViewTop => self.camera.look(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2), self.now),
-            Action::ViewRight => self.camera.look(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), self.now),
+            Action::ViewTop => self.camera.look(Quat::from_rotation_x(-FRAC_PI_2), self.now),
+            Action::ViewRight => self.camera.look(Quat::from_rotation_y(FRAC_PI_2), self.now),
             Action::ViewIso => self.camera.look(iso_rotation(), self.now),
             Action::ToggleProjection => {
                 self.camera.orthographic = !self.camera.orthographic;
@@ -476,6 +534,8 @@ impl App {
                 self.camera.frame(center, radius, Some(rotation), self.now);
                 self.sketch = Some(session);
                 self.selected = None;
+                self.selected_plane = None;
+                self.plane_pick = false;
             }
             Err(message) => self.toast(ToastKind::Bad, "This sketch cannot be opened", Some(message)),
         }
@@ -590,8 +650,11 @@ impl App {
                 s.escape();
             } else if self.editing.is_some() {
                 self.finish_edit(false);
+            } else if self.plane_pick {
+                self.plane_pick = false;
             } else {
                 self.selected = None;
+                self.selected_plane = None;
             }
         }
         if enter && self.editing.is_some() {
@@ -654,20 +717,49 @@ impl App {
             ui.add_space(6.0);
 
             if let Some(tool) = self.sketch.as_ref().map(|s| s.tool) {
-                for t in [Tool::Select, Tool::Line, Tool::Rectangle, Tool::Circle, Tool::Dimension] {
-                    self.tool_button(ui, Action::Tool(t), true, tool == t);
+                // Names fit on a normal window; on a narrow one the icons carry it.
+                let labels = ui.available_width() > 1110.0;
+                for (i, (name, tools)) in TOOL_GROUPS.iter().enumerate() {
+                    if tools.contains(&tool) {
+                        self.group_choice[i] = tool;
+                    }
+                    let shown = self.group_choice[i];
+                    let action = Action::Tool(shown);
+                    let (glyph, full) = action.info();
+                    let text = if labels { format!("{glyph}  {name}") } else { glyph.to_string() };
+                    let mut button = egui::Button::new(RichText::new(text).size(if labels { 13.5 } else { 16.0 })).selected(tool == shown).min_size(egui::vec2(theme::HIT, theme::HIT));
+                    if tool != shown {
+                        button = button.fill(Color32::TRANSPARENT);
+                    }
+                    let tip = match action.shortcut() {
+                        Some(s) => format!("{full}  ({})", ui.ctx().format_shortcut(&s)),
+                        None => full.to_string(),
+                    };
+                    if ui.add(button).on_hover_text(tip).clicked() {
+                        self.pending.push(action);
+                    }
+                    if tools.len() > 1 {
+                        // The arrow belongs to the button beside it, so it sits tight against it with no box of its own.
+                        ui.add_space(-4.0);
+                        ui.scope(|ui| {
+                            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                            ui.spacing_mut().button_padding.x = 3.0;
+                            ui.menu_button(RichText::new(icon::CARET_DOWN).size(10.0).color(theme::MUTED), |ui| {
+                                ui.set_min_width(210.0);
+                                for t in tools.iter() {
+                                    self.menu_item(ui, Action::Tool(*t));
+                                }
+                            })
+                            .response
+                            .on_hover_text(format!("More {} tools", name.to_lowercase()));
+                        });
+                    }
+                    if i == 0 || i == TOOL_GROUPS.len() - 2 {
+                        ui.add(egui::Separator::default().vertical().spacing(8.0));
+                    }
                 }
             } else {
-                ui.add_enabled_ui(self.enabled(Action::SketchFront), |ui| {
-                    ui.menu_button(format!("{}  Sketch", icon::PENCIL_SIMPLE), |ui| {
-                        ui.set_min_width(230.0);
-                        for a in [Action::SketchFront, Action::SketchTop, Action::SketchRight] {
-                            self.menu_item(ui, a);
-                        }
-                    })
-                    .response
-                    .on_hover_text("Start a sketch on a plane  (S for Front)");
-                });
+                self.tool_button(ui, Action::Sketch, true, self.plane_pick);
                 self.tool_button(ui, Action::Extrude, true, false);
                 self.tool_button(ui, Action::Cut, true, false);
             }
@@ -687,14 +779,49 @@ impl App {
     }
 
     fn feature_tree(&mut self, ui: &mut egui::Ui) {
+        let locked = self.sketch.is_some() || self.editing.is_some();
         ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(RichText::new("PLANES").size(11.0).color(theme::FAINT).strong());
+        });
+        ui.add_space(4.0);
+        self.tree_hover_plane = None;
+        let sketch_plane = self.sketch.as_ref().map(|s| s.plane.clone());
+        for (i, (plane, name, sketch_on)) in origin_planes().into_iter().enumerate() {
+            let (row, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), theme::HIT), if locked { Sense::hover() } else { Sense::click() });
+            let inner = row.shrink2(egui::vec2(6.0, 1.0));
+            let in_use = sketch_plane.as_ref() == Some(&plane);
+            if self.selected_plane == Some(i) {
+                ui.painter().rect_filled(inner, theme::RADIUS, theme::SELECT.gamma_multiply(0.22));
+            } else if in_use {
+                ui.painter().rect_filled(inner, theme::RADIUS, theme::ACCENT.gamma_multiply(0.20));
+            } else if response.hovered() {
+                ui.painter().rect_filled(inner, theme::RADIUS, theme::HOVER);
+            }
+            if response.hovered() && !locked {
+                self.tree_hover_plane = Some(i);
+            }
+            ui.painter().text(inner.left_center() + egui::vec2(10.0, 0.0), Align2::LEFT_CENTER, icon::PARALLELOGRAM, FontId::proportional(15.0), theme::MUTED);
+            ui.painter().text(inner.left_center() + egui::vec2(34.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.5), theme::TEXT);
+            if response.double_clicked() {
+                self.pending.push(sketch_on);
+            } else if response.clicked() {
+                self.selected_plane = if self.selected_plane == Some(i) { None } else { Some(i) };
+                self.selected = None;
+            }
+            response.on_hover_text("Click to select, double-click to sketch on it").context_menu(|ui| {
+                ui.set_min_width(200.0);
+                self.menu_item(ui, sketch_on);
+            });
+        }
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.add_space(12.0);
             ui.label(RichText::new("MODEL").size(11.0).color(theme::FAINT).strong());
         });
         ui.add_space(4.0);
         let features: Vec<Feature> = self.engine.features().to_vec();
-        let locked = self.sketch.is_some() || self.editing.is_some();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if features.is_empty() {
                 ui.horizontal(|ui| {
@@ -726,6 +853,7 @@ impl App {
                 }
                 if response.clicked() {
                     self.selected = Some(feature.id.clone());
+                    self.selected_plane = None;
                 }
                 if response.double_clicked() {
                     self.selected = Some(feature.id.clone());
@@ -759,37 +887,52 @@ impl App {
             ui.painter().circle_filled(dot.center(), 4.0, color);
             ui.label(RichText::new(status).color(color));
         });
-        ui.label(RichText::new("Blue geometry can still move. White is pinned down by relations and dimensions.").size(12.0).color(theme::FAINT));
+        ui.label(RichText::new("Blue can still move. Black points and white lines are pinned down by relations and dimensions.").size(12.0).color(theme::FAINT));
 
-        Self::section(ui, "Relations");
-        ui.label(RichText::new(if count == 0 { "Select lines, circles or points to relate them.".to_string() } else { format!("{count} selected") }).size(12.0).color(theme::MUTED));
-        ui.add_space(4.0);
-        egui::Grid::new("relations").num_columns(2).spacing([6.0, 6.0]).show(ui, |ui| {
-            for (i, relation) in RELATIONS.iter().enumerate() {
-                let action = Action::Relate(*relation);
-                let (_, name) = action.info();
-                let width = (theme::INSPECTOR - 24.0 - 6.0) / 2.0 - 8.0;
-                let tip = match action.shortcut() {
-                    Some(s) => format!("{name}  ({})", ui.ctx().format_shortcut(&s)),
-                    None => name.to_string(),
-                };
-                if ui.add_enabled(self.enabled(action), egui::Button::new(name).min_size(egui::vec2(width, theme::HIT))).on_hover_text(tip).clicked() {
-                    self.pending.push(action);
-                }
-                if i % 2 == 1 {
-                    ui.end_row();
-                }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if let Some(session) = self.sketch.as_mut().filter(|s| s.tool == Tool::Polygon) {
+                Self::section(ui, "Polygon");
+                ui.horizontal(|ui| {
+                    ui.label("Sides");
+                    ui.add(egui::DragValue::new(&mut session.polygon_sides).range(3..=40).speed(0.1));
+                });
             }
-        });
 
-        Self::section(ui, "Selection");
-        ui.horizontal(|ui| {
-            for action in [Action::Construction, Action::DeleteInSketch] {
-                let (glyph, name) = action.info();
-                if ui.add_enabled(self.enabled(action), egui::Button::new(format!("{glyph}  {}", if action == Action::Construction { "Construction" } else { "Delete" }))).on_hover_text(name).clicked() {
-                    self.pending.push(action);
+            Self::section(ui, "Add relation");
+            ui.label(RichText::new(if count == 0 { "Select lines, circles or points to relate them.".to_string() } else { format!("{count} selected") }).size(12.0).color(theme::MUTED));
+            ui.add_space(4.0);
+            egui::Grid::new("relations").num_columns(3).spacing([5.0, 5.0]).show(ui, |ui| {
+                for (i, relation) in RELATIONS.iter().enumerate() {
+                    let action = Action::Relate(*relation);
+                    let (_, name) = action.info();
+                    let width = (theme::INSPECTOR - 24.0 - 10.0) / 3.0 - 8.0;
+                    let tip = match action.shortcut() {
+                        Some(s) => format!("{name}  ({})", ui.ctx().format_shortcut(&s)),
+                        None => name.to_string(),
+                    };
+                    let short = if *relation == Relation::Perpendicular { "Perpend." } else { name };
+                    if ui.add_enabled(self.enabled(action), egui::Button::new(RichText::new(short).size(12.5)).min_size(egui::vec2(width, theme::HIT - 2.0))).on_hover_text(tip).clicked() {
+                        self.pending.push(action);
+                    }
+                    if i % 3 == 2 {
+                        ui.end_row();
+                    }
                 }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for action in [Action::Construction, Action::DeleteInSketch] {
+                    let (glyph, name) = action.info();
+                    if ui.add_enabled(self.enabled(action), egui::Button::new(format!("{glyph}  {}", if action == Action::Construction { "Construction" } else { "Delete" }))).on_hover_text(name).clicked() {
+                        self.pending.push(action);
+                    }
+                }
+            });
+
+            if let Some(session) = &mut self.sketch {
+                session.constraints_panel(ui);
             }
+            ui.add_space(12.0);
         });
     }
 
@@ -887,8 +1030,12 @@ impl App {
                 s.hint()
             } else if self.editing.is_some() {
                 "Adjust the values; the model updates as you type. Enter keeps the change, Esc discards it."
+            } else if self.plane_pick {
+                "Click a plane to sketch on it. Esc cancels."
+            } else if self.selected_plane.is_some() {
+                "Press S or the Sketch button to sketch on the selected plane."
             } else if self.engine.features().is_empty() {
-                "Start with a sketch: press S, or use the Sketch button."
+                "Double-click a plane to sketch on it. Drag to orbit, right-drag to pan, scroll to zoom."
             } else {
                 "Drag to orbit, right-drag to pan, scroll to zoom. Double-click a feature to edit it."
             };
@@ -974,14 +1121,14 @@ impl App {
                 self.toast(ToastKind::Bad, message, None);
             }
             self.sketch = Some(session);
-        } else if response.clicked() {
-            self.selected = None;
+        } else {
+            self.planes(ui, rect, &response);
         }
 
         self.origin_triad(ui, rect);
         self.view_controls(ui, rect);
         self.mode_banner(ui, rect);
-        if self.engine.features().is_empty() && !sketching {
+        if self.engine.features().is_empty() && !sketching && !self.plane_pick {
             self.welcome(ui, rect);
         }
     }
@@ -1046,11 +1193,11 @@ impl App {
         painter.circle_filled(center, 44.0, Color32::from_black_alpha(if response.hovered() { 70 } else { 36 }));
         let inverse = self.camera.rotation.inverse();
         let mut ends: Vec<(Vec3, Color32, &str, Quat)> = vec![
-            (Vec3::X, theme::AXIS_X, "X", Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)),
-            (Vec3::Y, theme::AXIS_Y, "Y", Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+            (Vec3::X, theme::AXIS_X, "X", Quat::from_rotation_y(FRAC_PI_2)),
+            (Vec3::Y, theme::AXIS_Y, "Y", Quat::from_rotation_x(-FRAC_PI_2)),
             (Vec3::Z, theme::AXIS_Z, "Z", Quat::IDENTITY),
-            (-Vec3::X, theme::AXIS_X, "", Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2)),
-            (-Vec3::Y, theme::AXIS_Y, "", Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            (-Vec3::X, theme::AXIS_X, "", Quat::from_rotation_y(-FRAC_PI_2)),
+            (-Vec3::Y, theme::AXIS_Y, "", Quat::from_rotation_x(FRAC_PI_2)),
             (-Vec3::Z, theme::AXIS_Z, "", Quat::from_rotation_y(std::f32::consts::PI)),
         ];
         ends.sort_by(|a, b| (inverse * a.0).z.total_cmp(&(inverse * b.0).z)); // far ones first
@@ -1107,6 +1254,23 @@ impl App {
             (s.feature_id.clone().unwrap_or_else(|| "New sketch".into()), plane.to_string(), true)
         } else if let Some(e) = &self.editing {
             (e.draft.id.clone(), "Editing".to_string(), e.error.is_none())
+        } else if self.plane_pick {
+            let mut cancel = false;
+            egui::Area::new(egui::Id::unique("mode banner")).order(egui::Order::Middle).pivot(Align2::CENTER_TOP).fixed_pos(rect.center_top() + egui::vec2(0.0, 12.0)).show(ui.ctx(), |ui| {
+                egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 6)).shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) }).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::PENCIL_SIMPLE).size(16.0).color(theme::ACCENT));
+                        ui.label(RichText::new("New sketch").strong());
+                        ui.label(RichText::new("Click a plane to sketch on").color(theme::MUTED));
+                        ui.add_space(10.0);
+                        cancel = ui.add(egui::Button::new(format!("{}  Cancel", icon::X)).fill(Color32::TRANSPARENT)).on_hover_text("Stop choosing a plane  (Esc)").clicked();
+                    });
+                });
+            });
+            if cancel {
+                self.plane_pick = false;
+            }
+            return;
         } else {
             return;
         };
@@ -1138,33 +1302,105 @@ impl App {
         }
     }
 
-    /// First-run guidance: an empty window should say what to do.
+    /// First-run guidance: an empty window should say what to do, without covering the planes.
     fn welcome(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        egui::Area::new(egui::Id::unique("welcome")).order(egui::Order::Middle).pivot(Align2::CENTER_CENTER).fixed_pos(rect.center()).show(ui.ctx(), |ui| {
-            egui::Frame::new().fill(theme::PANEL).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(14).inner_margin(24).show(ui, |ui| {
-                ui.set_width(340.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(icon::CUBE).size(34.0).color(theme::ACCENT));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Start a part").size(18.0).strong());
-                    ui.label(RichText::new("Every part begins with a sketch on a plane.\nDraw a closed outline, then extrude it.").color(theme::MUTED));
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let width = (ui.available_width() - 12.0) / 3.0;
-                        for (action, name) in [(Action::SketchFront, "Front"), (Action::SketchTop, "Top"), (Action::SketchRight, "Right")] {
-                            if ui.add(egui::Button::new(name).min_size(egui::vec2(width, 34.0))).on_hover_text(action.info().1).clicked() {
-                                self.pending.push(action);
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
+        egui::Area::new(egui::Id::unique("welcome")).order(egui::Order::Middle).pivot(Align2::CENTER_BOTTOM).fixed_pos(rect.center_bottom() - egui::vec2(0.0, 22.0)).show(ui.ctx(), |ui| {
+            egui::Frame::new().fill(theme::PANEL).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::PARALLELOGRAM).size(16.0).color(theme::ACCENT));
+                    ui.label(RichText::new("Double-click a plane to start sketching").strong());
+                    ui.label(RichText::new("or select one and press S").color(theme::MUTED));
+                    ui.add_space(8.0);
                     if ui.add(egui::Button::new(RichText::new(format!("{}  Open a file…", icon::FOLDER_OPEN)).color(theme::MUTED)).fill(Color32::TRANSPARENT)).clicked() {
                         self.pending.push(Action::Open);
                     }
                 });
             });
         });
+    }
+
+    /// The Front, Top and Right planes. They show while the part is empty, while
+    /// a plane is being chosen for a sketch, and when one is selected or pointed
+    /// at in the tree. Click selects, double-click starts a sketch.
+    fn planes(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response) {
+        let visible = self.editing.is_none() && (self.plane_pick || !self.has_body() || self.selected_plane.is_some() || self.tree_hover_plane.is_some());
+        if !visible {
+            self.hover_plane = None;
+            if response.clicked() {
+                self.selected = None;
+            }
+            return;
+        }
+        let (center, half) = match self.scene.as_ref().and_then(|s| s.bounds) {
+            Some((c, r)) => (c, r * 0.85),
+            None => (Vec3::ZERO, 50.0),
+        };
+        let v = |a: [f64; 3]| Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32);
+        let mut quads = Vec::new();
+        for (i, (plane, name, _)) in origin_planes().into_iter().enumerate() {
+            let Ok(frame) = plane.frame() else { continue };
+            let (x, y, n) = (v(frame.x), v(frame.y), v(frame.normal));
+            let middle = center - n * center.dot(n); // the part's centre, dropped onto the plane
+            let corners: Vec<Pos2> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].into_iter().filter_map(|(a, b)| self.camera.project(middle + (x * a + y * b) * half, rect)).collect();
+            if corners.len() != 4 {
+                continue;
+            }
+            let area: f32 = (0..4).map(|k| corners[k].x * corners[(k + 1) % 4].y - corners[(k + 1) % 4].x * corners[k].y).sum::<f32>().abs() / 2.0;
+            quads.push((i, name, corners, area, (middle, n)));
+        }
+        let inside = |corners: &[Pos2], p: Pos2| {
+            let signs: Vec<bool> = (0..4).map(|k| (corners[(k + 1) % 4] - corners[k]).x * (p - corners[k]).y - (corners[(k + 1) % 4] - corners[k]).y * (p - corners[k]).x > 0.0).collect();
+            signs.iter().all(|s| *s) || signs.iter().all(|s| !*s)
+        };
+        // How far along the view ray a plane is, to tell which one is in front.
+        let depth = |(middle, n): (Vec3, Vec3), pos: Pos2| {
+            let (origin, dir) = self.camera.ray(pos, rect);
+            let denom = dir.dot(n);
+            if denom.abs() < 1e-6 {
+                f32::INFINITY
+            } else {
+                (middle - origin).dot(n) / denom
+            }
+        };
+        let under_pointer = response.hover_pos().and_then(|p| quads.iter().filter(|q| q.3 > 400.0 && inside(&q.2, p)).min_by(|a, b| depth(a.4, p).total_cmp(&depth(b.4, p))).map(|q| q.0));
+        self.hover_plane = self.tree_hover_plane.or(under_pointer);
+
+        let painter = ui.painter_at(rect);
+        for (i, name, corners, _, _) in &quads {
+            let (tint, fill, width) = if self.selected_plane == Some(*i) {
+                (theme::SELECT, 38, 1.8)
+            } else if self.hover_plane == Some(*i) {
+                (theme::ACCENT, 44, 1.8)
+            } else {
+                (theme::ACCENT.gamma_multiply(0.55), 13, 1.0)
+            };
+            let wash = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), fill);
+            painter.add(egui::Shape::convex_polygon(corners.clone(), wash, Stroke::new(width, tint)));
+            // The name sits just inside the top-left corner, as on a drawing sheet.
+            let at = corners[3] + (corners[1] - corners[3]) * 0.04;
+            painter.text(at, Align2::LEFT_TOP, *name, FontId::proportional(12.0), if width > 1.0 { tint } else { theme::MUTED });
+        }
+
+        if response.double_clicked() {
+            if let Some(i) = under_pointer {
+                self.pending.push(origin_planes()[i].2);
+            }
+        } else if response.clicked() {
+            match under_pointer {
+                Some(i) if self.plane_pick => self.pending.push(origin_planes()[i].2),
+                Some(i) => {
+                    self.selected_plane = Some(i);
+                    self.selected = None;
+                }
+                None => {
+                    self.selected = None;
+                    self.selected_plane = None;
+                }
+            }
+        }
+        if under_pointer.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
     }
 
     fn toasts(&mut self, ctx: &egui::Context) {
@@ -1299,6 +1535,20 @@ impl App {
         self.toasts.clear();
         self.fit(Some(iso_rotation()));
         match name {
+            "empty" => self.tree_hover_plane = None,
+            "pick" => {
+                self.selected = None;
+                self.plane_pick = true;
+            }
+            "shapes" => {
+                self.exec(Command::Clear);
+                self.start_sketch(None, Plane::Xy, SketchGeometry::default());
+                if let Some(s) = &mut self.sketch {
+                    s.demo_shapes();
+                }
+                self.fit(Some(Quat::IDENTITY));
+                self.modified = false;
+            }
             "sketch" => {
                 self.selected = Some("Sketch1".into());
                 self.edit_selected();

@@ -49,8 +49,8 @@ newer build at most once a day and says so on stderr; set
 sprocky
 ```
 
-opens the app. Press `S` to start a sketch, draw a closed outline, finish it,
-then press `E` to extrude. The reasoning behind the interface is in
+opens the app. Double-click a plane to sketch on it, draw a closed outline,
+finish it, then press `E` to extrude. The reasoning behind the interface is in
 [docs/DESIGN.md](docs/DESIGN.md).
 
 Without a window:
@@ -99,7 +99,7 @@ CASCADE 8.0.2 (about 21 MB).
 1. ~~Core, kernel, agent path, STL~~
 2. ~~Window and viewport~~
 3. ~~Sketch solver: relations, dimensions, drag~~
-4. Sketch arcs and splines, sketching on faces, 3D selection
+4. Sketch splines, trim, offset and mirror; sketching on faces; 3D selection
 5. More features: revolve, fillet, chamfer, up-to-surface, draft, thin
 6. Stable face and edge references across edits
 7. Assemblies and mates

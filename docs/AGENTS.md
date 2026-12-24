@@ -111,6 +111,11 @@ points to satisfy them, and the closed regions become the profiles.
   `horizontal_distance`, `vertical_distance`, `point_line_distance`, `radius`,
   `diameter`, `angle`.
 - The exact fields of each are in `crates/sprocky-core/src/sketch.rs`.
+- A `tangent` between a line and an arc that share an end point makes them
+  meet smoothly there, which is how slots and rounded corners are built.
+- Any constraint may carry `"label":[dx,dy]`: where the app draws a
+  dimension's value, relative to the middle of what it measures. The solver
+  ignores it and agents can leave it out.
 
 The response to adding or updating such a sketch includes a `sketch` report:
 `status` (`fully_defined`, `under_defined`, `over_defined`), `dof` (how many
