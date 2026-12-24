@@ -137,6 +137,13 @@ impl FaceMap {
         best
     }
 
+    /// A point on the face, to name it by.
+    pub fn point_on(&self, face: u32) -> Option<[f64; 3]> {
+        let k = self.triangle_face.iter().position(|f| *f == face)?;
+        let c = (self.triangles[k][0] + self.triangles[k][1] + self.triangles[k][2]) / 3.0;
+        Some([c.x as f64, c.y as f64, c.z as f64])
+    }
+
     /// A sketch plane lying on a flat face, looking at it from outside. Its
     /// origin is the model origin dropped onto the face, so sketch coordinates
     /// line up with the model's axes wherever that is possible.

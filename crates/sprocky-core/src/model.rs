@@ -58,10 +58,31 @@ pub enum FeatureKind {
         #[serde(default)]
         reverse: bool,
     },
+    /// Turns a sketch about an axis lying in its plane. `angle` is in degrees,
+    /// up to a full turn. `axis` is two points in sketch coordinates; left out,
+    /// the sketch's one centerline (construction line) is the axis.
+    Revolve {
+        sketch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        axis: Option<[Vec2; 2]>,
+        #[serde(default = "full_turn")]
+        angle: f64,
+        #[serde(default)]
+        op: Op,
+        #[serde(default)]
+        reverse: bool,
+    },
+    /// Hollows the body, leaving walls of `thickness`. Each entry of `open`
+    /// is a point on a face to remove, which becomes an opening.
+    Shell { thickness: f64, open: Vec<Vec3> },
     /// Rounds edges of the body. Each entry of `edges` is any point on the edge meant.
     Fillet { edges: Vec<Vec3>, radius: f64 },
     /// Bevels edges of the body, taking `distance` off each neighbouring face.
     Chamfer { edges: Vec<Vec3>, distance: f64 },
+}
+
+fn full_turn() -> f64 {
+    360.0
 }
 
 impl FeatureKind {
@@ -69,6 +90,8 @@ impl FeatureKind {
         match self {
             FeatureKind::Sketch { .. } => "sketch",
             FeatureKind::Extrude { .. } => "extrude",
+            FeatureKind::Revolve { .. } => "revolve",
+            FeatureKind::Shell { .. } => "shell",
             FeatureKind::Fillet { .. } => "fillet",
             FeatureKind::Chamfer { .. } => "chamfer",
         }
@@ -294,6 +317,24 @@ pub fn validate(features: &mut [Feature]) -> Result<(), SprockyError> {
                                 .hint("use a blind or symmetric extent to add material"));
                         }
                     }
+                }
+            }
+            FeatureKind::Revolve { sketch, axis, angle, .. } => {
+                if !features[..i].iter().any(|f| &f.id == sketch && matches!(f.kind, FeatureKind::Sketch { .. })) {
+                    return Err(SprockyError::new("bad_reference", format!("no sketch named '{sketch}' before this feature")).feature(&id));
+                }
+                if !angle.is_finite() || *angle <= 0.0 || *angle > 360.0 {
+                    return Err(SprockyError::new("invalid_extent", "the angle must be above 0 and at most 360 degrees").feature(&id));
+                }
+                if let Some([a, b]) = axis {
+                    if !finite2(a) || !finite2(b) || (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9 {
+                        return Err(SprockyError::new("invalid_axis", "the axis needs two different finite points").feature(&id));
+                    }
+                }
+            }
+            FeatureKind::Shell { thickness, open } => {
+                if !thickness.is_finite() || *thickness <= 0.0 || !open.iter().flatten().all(|v| v.is_finite()) {
+                    return Err(SprockyError::new("invalid_size", "the thickness must be a finite number above zero, and the open faces finite points").feature(&id));
                 }
             }
             FeatureKind::Fillet { edges, radius: size } | FeatureKind::Chamfer { edges, distance: size } => {

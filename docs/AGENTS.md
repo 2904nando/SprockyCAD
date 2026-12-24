@@ -139,6 +139,18 @@ Extruding a sketch with no closed outline fails with `no_profile`.
   extents are for `cut` and `intersect`.
 - Direction is along the plane normal. Set `reverse` to go the other way.
 
+### `revolve` and `shell`
+
+```json
+{"id":"tube","type":"revolve","sketch":"s","angle":360}
+{"id":"tray","type":"shell","thickness":2,"open":[[20,15,20]]}
+```
+
+`revolve` turns the sketch about its one centerline (a construction line),
+or about `"axis":[[x1,y1],[x2,y2]]` in sketch coordinates. `angle` is in
+degrees; `op` and `reverse` work as for `extrude`. `shell` hollows the body;
+each entry of `open` is a point on a face to remove.
+
 ### `fillet` and `chamfer`
 
 ```json

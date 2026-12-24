@@ -76,6 +76,32 @@ impl Kernel for OcctKernel {
         Solid::extrude(&edges, v(vector)).map_err(|e| format!("{e:?}"))
     }
 
+    fn revolve(&self, frame: &Frame, profile: &Profile, origin: Vec3, direction: Vec3, angle: f64) -> Result<Solid, String> {
+        let mut edges = loop_edges(frame, &profile.outer).map_err(|e| format!("outer loop: {e:?}"))?;
+        for (i, hole) in profile.holes.iter().enumerate() {
+            edges.extend(loop_edges(frame, hole).map_err(|e| format!("hole {}: {e:?}", i + 1))?);
+        }
+        Solid::revolve(&edges, v(origin), v(direction), angle).map_err(|e| format!("{e:?}"))
+    }
+
+    fn shell(&self, solid: &Solid, thickness: f64, open: &[Vec3]) -> Result<Solid, String> {
+        let mut faces = Vec::new();
+        for point in open {
+            let p = v(*point);
+            let best = solid.iter_face().map(|f| (f, (f.project(p).0 - p).length())).min_by(|a, b| a.1.total_cmp(&b.1));
+            match best {
+                Some((face, gap)) if gap < 0.05 => {
+                    if !faces.iter().any(|f: &&cadrum::Face| f.id() == face.id()) {
+                        faces.push(face);
+                    }
+                }
+                _ => return Err(format!("no face passes through ({}, {}, {})", tidy(point[0]), tidy(point[1]), tidy(point[2]))),
+            }
+        }
+        // Negative: the walls grow inward, so the outside keeps its size.
+        solid.shell(-thickness, faces).map_err(|e| format!("{e:?}"))
+    }
+
     fn boolean(&self, a: &Solid, b: &Solid, op: BoolOp) -> Result<Solid, String> {
         let result: Result<Solid, cadrum::Error> = match op {
             BoolOp::Union => (a + b).build(),

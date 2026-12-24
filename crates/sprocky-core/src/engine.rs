@@ -2,9 +2,9 @@
 
 use crate::command::{Command, ExportFormat, RebuildStats, Response, State};
 use crate::error::SprockyError;
-use crate::kernel::{BodyProps, BoolOp, Kernel, RenderMesh};
-use crate::sketch::{self, SolveReport, Status};
-use crate::model::{dot, scale, validate, Document, Extent, Feature, FeatureKind, Op, Vec3, FORMAT_VERSION};
+use crate::kernel::{BodyProps, BoolOp, Frame, Kernel, RenderMesh};
+use crate::sketch::{self, SketchGeometry, SolveReport, Status};
+use crate::model::{dot, scale, validate, Document, Extent, Feature, FeatureKind, Op, Profile, Vec2, Vec3, FORMAT_VERSION};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -281,6 +281,48 @@ impl<K: Kernel> Engine<K> {
         let (sketch, extent, op, reverse) = match &feature.kind {
             FeatureKind::Sketch { .. } => return Ok(body), // sketches add no material
             FeatureKind::Extrude { sketch, extent, op, reverse } => (sketch, extent, op, reverse),
+            FeatureKind::Revolve { sketch, axis, angle, op, reverse } => {
+                let (frame, profiles, geometry) = self.sketch_profiles(sketch, earlier)?;
+                let [a, b] = match (axis, geometry) {
+                    (Some(axis), _) => *axis,
+                    (None, Some(g)) => {
+                        let lines: Vec<[Vec2; 2]> = g
+                            .curves
+                            .iter()
+                            .filter(|c| c.construction)
+                            .filter_map(|c| match c.kind {
+                                sketch::CurveKind::Line { a, b } => Some([g.point(a)?, g.point(b)?]),
+                                _ => None,
+                            })
+                            .collect();
+                        match lines.as_slice() {
+                            [one] => *one,
+                            [] => return Err(SprockyError::new("no_axis", format!("sketch '{sketch}' has no centerline to turn about")).hint("draw one centerline in the sketch, or give 'axis' as two points")),
+                            _ => return Err(SprockyError::new("no_axis", format!("sketch '{sketch}' has more than one centerline, so the axis is unclear")).hint("leave one centerline, or give 'axis' as two points")),
+                        }
+                    }
+                    (None, None) => return Err(SprockyError::new("no_axis", "this sketch has no centerline").hint("give 'axis' as two points in sketch coordinates")),
+                };
+                let (origin, tip) = (frame.to_3d(a), frame.to_3d(b));
+                let direction = [tip[0] - origin[0], tip[1] - origin[1], tip[2] - origin[2]];
+                let turn = angle.to_radians() * if *reverse { -1.0 } else { 1.0 };
+                let mut pieces = Vec::with_capacity(profiles.len());
+                for profile in &profiles {
+                    pieces.push(self.kernel.revolve(&frame, profile, origin, direction, turn).map_err(|m| SprockyError::new("revolve_failed", m).hint("the outline must be closed and must not cross the axis"))?);
+                }
+                return self.combine(body, pieces, *op);
+            }
+            FeatureKind::Shell { thickness, open } => {
+                let current = body.as_deref().ok_or_else(no_body)?;
+                let result = self.kernel.shell(current, *thickness, open).map_err(|m| {
+                    if m.starts_with("no face") {
+                        SprockyError::new("face_not_found", m).hint("the face this refers to has moved or gone: pick it again")
+                    } else {
+                        SprockyError::new("shell_failed", format!("the kernel could not hollow the body ({m})")).hint("try thinner walls; they must be thinner than the smallest feature")
+                    }
+                })?;
+                return Ok(Some(Rc::new(result)));
+            }
             FeatureKind::Fillet { edges, radius: size } | FeatureKind::Chamfer { edges, distance: size } => {
                 let round = matches!(feature.kind, FeatureKind::Fillet { .. });
                 let current = body.as_deref().ok_or_else(no_body)?;
@@ -294,20 +336,8 @@ impl<K: Kernel> Engine<K> {
                 return Ok(Some(Rc::new(result)));
             }
         };
-        let source = earlier.iter().find(|f| &f.id == sketch).expect("validated reference");
-        if source.suppressed {
-            return Err(SprockyError::new("suppressed_reference", format!("sketch '{sketch}' is suppressed")).hint("unsuppress the sketch, or suppress this feature too"));
-        }
-        let FeatureKind::Sketch { plane, profiles, geometry } = &source.kind else { unreachable!("validated as sketch") };
-        let derived;
-        let profiles = match geometry {
-            Some(geometry) => {
-                derived = sketch::profiles(geometry).map_err(|m| SprockyError::new("no_profile", format!("sketch '{sketch}': {m}")))?;
-                &derived
-            }
-            None => profiles,
-        };
-        let frame = plane.frame()?;
+        let (frame, profiles, _) = self.sketch_profiles(sketch, earlier)?;
+        let profiles = &profiles;
         let mut direction = if *reverse { scale(frame.normal, -1.0) } else { frame.normal };
         // For "up to": the plane to stop at, and the side of it to keep.
         let mut stop: Option<(Vec3, Vec3)> = None;
@@ -370,6 +400,26 @@ impl<K: Kernel> Engine<K> {
                 None => piece,
             });
         }
+        self.combine(body, pieces, *op)
+    }
+
+    /// The plane and closed outlines of sketch `id`, and its geometry if it was drawn with constraints.
+    fn sketch_profiles<'a>(&self, id: &str, earlier: &'a [Feature]) -> Result<(Frame, Vec<Profile>, Option<&'a SketchGeometry>), SprockyError> {
+        let source = earlier.iter().find(|f| f.id == id).expect("validated reference");
+        if source.suppressed {
+            return Err(SprockyError::new("suppressed_reference", format!("sketch '{id}' is suppressed")).hint("unsuppress the sketch, or suppress this feature too"));
+        }
+        let FeatureKind::Sketch { plane, profiles, geometry } = &source.kind else { unreachable!("validated as sketch") };
+        let profiles = match geometry {
+            Some(geometry) => sketch::profiles(geometry).map_err(|m| SprockyError::new("no_profile", format!("sketch '{id}': {m}")))?,
+            None => profiles.clone(),
+        };
+        Ok((plane.frame()?, profiles, geometry.as_ref()))
+    }
+
+    /// Join the new solids to the body, or take them away from it, one at a time.
+    fn combine(&self, body: Option<Rc<K::Solid>>, pieces: Vec<K::Solid>, op: Op) -> Result<Option<Rc<K::Solid>>, SprockyError> {
+        let op = &op;
         if *op == Op::Intersect && pieces.len() > 1 {
             return Err(SprockyError::new("unsupported", "intersect takes a sketch with exactly one profile"));
         }

@@ -96,12 +96,17 @@ Clicks catch what is already there, and say so next to the pointer:
 Dragging a point onto another point merges them; dropping it on a midpoint
 or a curve ties it there.
 
+With the Select tool, dragging across empty space draws a selection box:
+left to right takes what is wholly inside, right to left takes everything
+the box touches.
+
 Modify tools work on what is already drawn:
 
 | Tool | How |
 |---|---|
 | Fillet | Click a corner where two lines meet. The radius is in the side panel. The arc stays tangent and gets a radius dimension. |
 | Chamfer | The same, with a straight cut. The two distances from the sharp corner become dimensions. |
+| Trim (`T`) | Click the piece of a line, arc or circle to cut away. It is removed back to where it crosses other geometry, and the cut ends stay on what they were cut against. A piece that crosses nothing is deleted. |
 | Mirror | Select what to mirror and a line to mirror across (a centerline in the selection is used; otherwise the last line selected). The copies stay mirrored. |
 | Linear / circular pattern | Select curves, set count and spacing (or the angle to spread over) in the side panel, accept. Copies keep the size of the original. A point in the selection is the centre of a circular pattern; otherwise the origin is. |
 
@@ -110,7 +115,9 @@ Modify tools work on what is already drawn:
 | Feature | How |
 |---|---|
 | Extrude, Cut | From a sketch: blind, mid plane, through all, or **up to face** (pick the flat face to stop at; the direction is found for you, and a tilted face gives a tilted end). |
+| Revolve | Turns a sketch about its centerline: draw the outline and one centerline in the same sketch. Angle up to a full turn; adds or cuts. |
 | Fillet, Chamfer | Click edges of the part (Shift-click adds), then the button. Type the size; click more edges to add or remove them while the panel is open. |
+| Shell | Click the face to open, then Shell. The part is hollowed, leaving walls of the thickness you type; the outside keeps its size. |
 
 Edges light up under the pointer and take priority over the face behind
 them. Edges hidden behind the part cannot be picked; turn the view.
@@ -143,7 +150,7 @@ explanation rather than added.
 | Two-finger scroll on a trackpad | Orbit, or pan with Shift. In a sketch it is the other way round. |
 | `S` `E` `X` | Sketch, Extrude, Cut |
 | `L` `R` `C` `A` `D` | Line, Rectangle, Circle, Arc, Dimension |
-| `H` `V` `M` | Horizontal, Vertical, Mirror |
+| `H` `V` `M` `T` | Horizontal, Vertical, Mirror, Trim |
 | `1` `2` `3` `0` `N` | Front, Top, Right, Isometric, Normal to |
 | `F` `P` | Fit, switch perspective/orthographic |
 | `Esc` | Leave the tool, then clear the selection |
@@ -168,5 +175,5 @@ the code names a colour.
 - Fillets, chamfers and up-to-face extents remember where their edges and
   faces were, in the same way.
 - Not designed yet: sketching on curved faces or offset
-  planes from the interface, splines, ellipses, trim and offset, and the
-  assembly workspace.
+  planes from the interface, splines, ellipses, offset, feature patterns,
+  and the assembly workspace.

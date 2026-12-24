@@ -47,6 +47,8 @@ pub enum Action {
     ToggleProjection,
     Fillet,
     Chamfer,
+    Revolve,
+    Shell,
     NormalTo,
     ToggleTheme,
     Tool(Tool),
@@ -62,8 +64,10 @@ pub enum Action {
 
 const ALL_ACTIONS: &[Action] = &[
     Action::Sketch,
+    Action::Revolve,
     Action::Fillet,
     Action::Chamfer,
+    Action::Shell,
     Action::SketchFront,
     Action::SketchTop,
     Action::SketchRight,
@@ -83,6 +87,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::Tool(Tool::Slot),
     Action::Tool(Tool::Fillet),
     Action::Tool(Tool::Chamfer),
+    Action::Tool(Tool::Trim),
     Action::Mirror,
     Action::PatternLinear,
     Action::PatternCircular,
@@ -182,7 +187,10 @@ impl Action {
             Action::Tool(Tool::Slot) => (icon::PILL, "Slot"),
             Action::Tool(Tool::Fillet) => (icon::ARROW_ELBOW_DOWN_RIGHT, "Sketch fillet"),
             Action::Tool(Tool::Chamfer) => (icon::POLYGON, "Sketch chamfer"),
+            Action::Tool(Tool::Trim) => (icon::SCISSORS, "Trim"),
             Action::Fillet => (icon::ARROW_ELBOW_DOWN_RIGHT, "Fillet edges"),
+            Action::Revolve => (icon::ARROWS_CLOCKWISE, "Revolve"),
+            Action::Shell => (icon::BOUNDING_BOX, "Shell"),
             Action::Chamfer => (icon::POLYGON, "Chamfer edges"),
             Action::Mirror => (icon::FLIP_HORIZONTAL, "Mirror"),
             Action::PatternLinear => (icon::DOTS_THREE, "Linear pattern"),
@@ -236,6 +244,7 @@ impl Action {
             Action::Tool(Tool::Rectangle) => key(Key::R),
             Action::Tool(Tool::Circle) => key(Key::C),
             Action::Tool(Tool::Arc) => key(Key::A),
+            Action::Tool(Tool::Trim) => key(Key::T),
             Action::Tool(Tool::Dimension) => key(Key::D),
             Action::Relate(Relation::Horizontal) => key(Key::H),
             Action::Relate(Relation::Vertical) => key(Key::V),
@@ -442,7 +451,8 @@ impl App {
                 None => self.editing.is_none() && self.engine.can_redo(),
             },
             Action::Sketch | Action::SketchFront | Action::SketchTop | Action::SketchRight => !busy,
-            Action::Fillet | Action::Chamfer => !busy && self.has_body(),
+            Action::Fillet | Action::Chamfer | Action::Shell => !busy && self.has_body(),
+            Action::Revolve => !busy && !self.sketch_ids().is_empty(),
             Action::Extrude => !busy && !self.sketch_ids().is_empty(),
             Action::Cut => !busy && !self.sketch_ids().is_empty() && self.has_body(),
             Action::EditSelected | Action::DeleteSelected | Action::ToggleSuppress => !busy && self.selected.is_some(),
@@ -531,6 +541,8 @@ impl App {
             Action::NormalTo => self.normal_to(),
             Action::Fillet => self.add_blend(true),
             Action::Chamfer => self.add_blend(false),
+            Action::Revolve => self.add_revolve(),
+            Action::Shell => self.add_shell(),
             Action::ToggleTheme => {
                 theme::set_dark(&self.ctx, !theme::is_dark());
                 self.refresh_mesh();
@@ -739,6 +751,54 @@ impl App {
         }
     }
 
+    /// Turn the selected (or newest) sketch about its centerline.
+    fn add_revolve(&mut self) {
+        let sketches = self.sketch_ids();
+        let Some(sketch) = self.selected.clone().filter(|s| sketches.contains(s)).or_else(|| sketches.last().cloned()) else { return };
+        let kind = FeatureKind::Revolve { sketch, axis: None, angle: 360.0, op: Op::Add, reverse: false };
+        self.add_and_edit("Revolve", kind);
+    }
+
+    /// Hollow the part, opening the selected face.
+    fn add_shell(&mut self) {
+        let Some(open) = self.selected_face.and_then(|f| self.faces.point_on(f)) else {
+            self.toast(ToastKind::Info, "Select the face to open first.", Some("Click a flat face of the part; it becomes the opening.".into()));
+            return;
+        };
+        let checkpoint = self.engine.checkpoint();
+        let id = self.fresh_name("Shell");
+        let mut last_error = None;
+        for thickness in [2.0, 1.0, 0.5] {
+            let response = self.engine.apply(Command::Add { feature: Feature { id: id.clone(), suppressed: false, kind: FeatureKind::Shell { thickness, open: vec![open] } } });
+            match response.error {
+                None => return self.open_new_feature(checkpoint),
+                Some(e) => last_error = Some(e),
+            }
+        }
+        if let Some(e) = last_error {
+            self.toast(ToastKind::Bad, e.message, e.hint);
+        }
+    }
+
+    fn add_and_edit(&mut self, base: &str, kind: FeatureKind) {
+        let checkpoint = self.engine.checkpoint();
+        let id = self.fresh_name(base);
+        let response = self.engine.apply(Command::Add { feature: Feature { id, suppressed: false, kind } });
+        match response.error {
+            None => self.open_new_feature(checkpoint),
+            Some(e) => self.toast(ToastKind::Bad, e.message, e.hint),
+        }
+    }
+
+    /// Open the feature that was just added, so its values can be set straight away.
+    fn open_new_feature(&mut self, checkpoint: usize) {
+        let draft = self.engine.features().last().cloned().expect("just added");
+        self.selected = Some(draft.id.clone());
+        self.modified = true;
+        self.editing = Some(FeatureEdit { draft, pick_face: false, focus: true, checkpoint, error: None });
+        self.refresh_mesh();
+    }
+
     /// Send the feature being edited to the engine and show the result.
     fn apply_draft(&mut self) {
         let Some(draft) = self.editing.as_ref().map(|e| e.draft.clone()) else { return };
@@ -755,7 +815,7 @@ impl App {
     fn edit_selected(&mut self) {
         let Some(feature) = self.selected.as_ref().and_then(|id| self.engine.features().iter().find(|f| &f.id == id)).cloned() else { return };
         match &feature.kind {
-            FeatureKind::Extrude { .. } | FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } => {
+            FeatureKind::Extrude { .. } | FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Revolve { .. } | FeatureKind::Shell { .. } => {
                 self.editing = Some(FeatureEdit { draft: feature, pick_face: false, focus: true, checkpoint: self.engine.checkpoint(), error: None });
                 self.refresh_mesh();
             }
@@ -908,7 +968,7 @@ impl App {
 
             if let Some(tool) = self.sketch.as_ref().map(|s| s.tool) {
                 // Names fit on a normal window; on a narrow one the icons carry it.
-                let labels = ui.available_width() > 1010.0;
+                let labels = ui.available_width() > 1080.0;
                 self.bar_action(ui, Action::FinishSketch, "Finish", labels, false, Some(theme::good()));
                 self.bar_action(ui, Action::CancelSketch, "Cancel", labels, false, Some(theme::bad()));
                 bar_rule(ui);
@@ -933,6 +993,7 @@ impl App {
                 let corner = self.corner_choice;
                 self.bar_action(ui, Action::Tool(corner), if corner == Tool::Fillet { "Fillet" } else { "Chamfer" }, labels, tool == corner, None);
                 self.bar_more(ui, "corner", &[Action::Tool(Tool::Fillet), Action::Tool(Tool::Chamfer)]);
+                self.bar_action(ui, Action::Tool(Tool::Trim), "Trim", labels, tool == Tool::Trim, None);
                 self.bar_action(ui, Action::Mirror, "Mirror", labels, false, None);
                 let circular = self.sketch.as_ref().and_then(|s| s.pattern.as_ref()).is_some_and(|p| p.kind == PatternKind::Circular);
                 let patterning = self.sketch.as_ref().is_some_and(|s| s.pattern.is_some());
@@ -945,9 +1006,11 @@ impl App {
                 bar_rule(ui);
                 self.bar_action(ui, Action::Extrude, "Extrude", true, false, None);
                 self.bar_action(ui, Action::Cut, "Cut", true, false, None);
+                self.bar_action(ui, Action::Revolve, "Revolve", true, false, None);
                 bar_rule(ui);
                 self.bar_action(ui, Action::Fillet, "Fillet", true, false, None);
                 self.bar_action(ui, Action::Chamfer, "Chamfer", true, false, None);
+                self.bar_action(ui, Action::Shell, "Shell", true, false, None);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1024,7 +1087,7 @@ impl App {
 
         let features: Vec<Feature> = self.engine.features().to_vec();
         let sketch_of = |f: &Feature| match &f.kind {
-            FeatureKind::Extrude { sketch, .. } => Some(sketch.clone()),
+            FeatureKind::Extrude { sketch, .. } | FeatureKind::Revolve { sketch, .. } => Some(sketch.clone()),
             _ => None,
         };
         let absorbed: Vec<String> = features.iter().filter_map(sketch_of).collect();
@@ -1055,6 +1118,8 @@ impl App {
                     FeatureKind::Extrude { .. } => icon::ARROW_FAT_LINE_UP,
                     FeatureKind::Fillet { .. } => icon::ARROW_ELBOW_DOWN_RIGHT,
                     FeatureKind::Chamfer { .. } => icon::POLYGON,
+                    FeatureKind::Revolve { .. } => icon::ARROWS_CLOCKWISE,
+                    FeatureKind::Shell { .. } => icon::BOUNDING_BOX,
                 };
                 let fill = if editing_id.as_deref() == Some(feature.id.as_str()) {
                     Some(theme::accent_wash())
@@ -1336,37 +1401,42 @@ impl App {
         }
     }
 
-    /// The panel for a fillet or chamfer: one size, and the edges it applies to.
+    /// The panel for features set by one number: fillet, chamfer, shell, revolve.
     fn blend_inspector(&mut self, ui: &mut egui::Ui) {
         let Some(edit) = &mut self.editing else { return };
         let before = edit.draft.clone();
-        let (round, edges, size) = match &mut edit.draft.kind {
-            FeatureKind::Fillet { edges, radius } => (true, edges, radius),
-            FeatureKind::Chamfer { edges, distance } => (false, edges, distance),
+        let error_free = edit.error.is_none();
+        let id = edit.draft.id.clone();
+        // (icon, what it does, name of the number, the number, its unit, largest value, notes below)
+        let (glyph, what, label, size, unit, most, note): (&str, &str, &str, &mut f64, &str, f64, String) = match &mut edit.draft.kind {
+            FeatureKind::Fillet { edges, radius } => (icon::ARROW_ELBOW_DOWN_RIGHT, "Fillet: rounds edges", "Radius", radius, " mm", 1.0e5, format!("{} edge(s). Click edges in the view to add or remove them.", edges.len())),
+            FeatureKind::Chamfer { edges, distance } => (icon::POLYGON, "Chamfer: bevels edges", "Distance", distance, " mm", 1.0e5, format!("{} edge(s). Click edges in the view to add or remove them.", edges.len())),
+            FeatureKind::Shell { thickness, open } => (icon::BOUNDING_BOX, "Shell: hollows the part", "Wall thickness", thickness, " mm", 1.0e5, format!("{} face(s) left open.", open.len())),
+            FeatureKind::Revolve { angle, sketch, .. } => (icon::ARROWS_CLOCKWISE, "Revolve: turns a sketch about its centerline", "Angle", angle, "°", 360.0, format!("From {sketch}, about its centerline.")),
             _ => return,
         };
-        let (glyph, what) = if round { (icon::ARROW_ELBOW_DOWN_RIGHT, "Fillet: rounds edges") } else { (icon::POLYGON, "Chamfer: bevels edges") };
-        let mut decision = Self::inspector_header(ui, glyph, &edit.draft.id, what, edit.error.is_none(), "Keep the changes  (Enter)", "Discard the changes  (Esc)");
+        let mut decision = Self::inspector_header(ui, glyph, &id, what, error_free, "Keep the changes  (Enter)", "Discard the changes  (Esc)");
 
         Self::section(ui, "Size");
+        let mut focus = edit.focus;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(if round { "Radius" } else { "Distance" }).color(theme::muted()));
+            ui.label(RichText::new(label).color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let field = ui.add(
                     egui::DragValue::new(size)
                         .speed(0.1)
-                        .range(0.001..=100_000.0)
+                        .range(0.001..=most)
                         .custom_formatter(|v, _| crate::sketch_ui::format_value(v))
                         .custom_parser(crate::sketch_ui::parse_value)
-                        .suffix(" mm")
+                        .suffix(unit)
                         .update_while_editing(false)
                         .min_size(egui::vec2(120.0, theme::HIT)),
                 );
-                if edit.focus {
+                if focus {
                     field.request_focus();
                     ui.ctx().request_repaint();
                     if field.has_focus() {
-                        edit.focus = false;
+                        focus = false;
                     }
                 }
                 if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -1374,21 +1444,32 @@ impl App {
                 }
             });
         });
+        ui.add_space(2.0);
+        ui.label(RichText::new(note).size(12.0).color(theme::muted()));
+        edit.focus = focus;
 
-        Self::section(ui, "Edges");
-        ui.horizontal(|ui| {
-            ui.label(match edges.len() {
-                0 => "No edges".to_string(),
-                1 => "1 edge".to_string(),
-                n => format!("{n} edges"),
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add_enabled(!edges.is_empty(), egui::Button::new("Clear")).clicked() {
-                    edges.clear();
+        if let FeatureKind::Revolve { op, reverse, .. } = &mut edit.draft.kind {
+            Self::section(ui, "Result");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let flip = egui::Button::new(RichText::new(icon::ARROWS_DOWN_UP).size(15.0)).selected(*reverse).min_size(egui::vec2(30.0, theme::HIT));
+                if ui.add(flip).on_hover_text("Turn the other way").clicked() {
+                    *reverse = !*reverse;
+                }
+                let width = (ui.available_width() - 4.0) / 2.0;
+                for (value, name) in [(Op::Add, "Add"), (Op::Cut, "Cut")] {
+                    if ui.add(egui::Button::new(name).selected(*op == value).min_size(egui::vec2(width, theme::HIT))).clicked() {
+                        *op = value;
+                    }
                 }
             });
-        });
-        ui.label(RichText::new("Click edges in the view to add or remove them.").size(12.0).color(theme::muted()));
+        }
+        if let FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } = &mut edit.draft.kind {
+            ui.add_space(2.0);
+            if ui.add_enabled(!edges.is_empty(), egui::Button::new("Clear edges")).clicked() {
+                edges.clear();
+            }
+        }
 
         let changed = edit.draft != before;
         self.finish_inspector(ui, changed, decision);
@@ -1401,7 +1482,7 @@ impl App {
                 s.hint()
             } else if self.editing.as_ref().is_some_and(|e| e.pick_face) {
                 "Click the flat face the extrusion should stop at."
-            } else if self.editing.as_ref().is_some_and(|e| !matches!(e.draft.kind, FeatureKind::Extrude { .. })) {
+            } else if self.editing.as_ref().is_some_and(|e| matches!(e.draft.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. })) {
                 "Click edges to add or remove them. Type a size; Enter keeps the feature, Esc discards it."
             } else if self.editing.is_some() {
                 "Type a distance; the model updates as you go. Enter keeps the feature, Esc discards it."
@@ -1409,7 +1490,9 @@ impl App {
                 "Click a plane or a flat face to sketch on it. Esc cancels."
             } else if !self.selected_edges.is_empty() {
                 "Fillet rounds the selected edges, Chamfer bevels them. Shift-click adds more edges."
-            } else if self.selected_plane.is_some() || self.selected_face.is_some() {
+            } else if self.selected_face.is_some() {
+                "Press S to sketch on this face, N to look straight at it, or use Shell to hollow the part through it."
+            } else if self.selected_plane.is_some() {
                 "Press S to sketch on it, or N to look straight at it."
             } else if self.engine.features().is_empty() {
                 "Double-click a plane to sketch on it. Drag to orbit, right-drag to pan, scroll to zoom."
@@ -1985,6 +2068,27 @@ impl App {
         self.fit(Some(iso_rotation()));
         match name {
             "empty" => self.tree_hover_plane = None,
+            "revolve" => {
+                self.exec(Command::Clear);
+                // A stepped outline beside a centerline along Y.
+                let sketch = r#"{"cmd":"add","feature":{"id":"Sketch1","type":"sketch","plane":"xy","geometry":{
+                    "points":[{"id":1,"at":[6,0]},{"id":2,"at":[22,0]},{"id":3,"at":[22,8]},{"id":4,"at":[12,8]},{"id":5,"at":[12,30]},{"id":6,"at":[6,30]},{"id":7,"at":[0,36]}],
+                    "curves":[{"id":1,"type":"line","a":1,"b":2},{"id":2,"type":"line","a":2,"b":3},{"id":3,"type":"line","a":3,"b":4},{"id":4,"type":"line","a":4,"b":5},
+                              {"id":5,"type":"line","a":5,"b":6},{"id":6,"type":"line","a":6,"b":1},{"id":7,"type":"line","a":0,"b":7,"construction":true}]}}}"#;
+                if let Ok(command) = serde_json::from_str::<Command>(sketch) {
+                    self.exec(command);
+                }
+                self.add_revolve();
+                if let Some(FeatureKind::Revolve { angle, .. }) = self.editing.as_mut().map(|e| &mut e.draft.kind) {
+                    *angle = 270.0;
+                }
+                self.apply_draft();
+                self.fit(Some(iso_rotation()));
+            }
+            "shell" => {
+                self.selected_face = self.faces.pick(Vec3::new(30.0, 100.0, 6.0), -Vec3::Y).map(|h| h.0);
+                self.add_shell();
+            }
             "edges" | "fillet3d" => {
                 // The four upright corners of the plate.
                 self.selected = None;

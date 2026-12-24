@@ -31,6 +31,7 @@ pub enum Tool {
     Slot,
     Fillet,
     Chamfer,
+    Trim,
     Dimension,
 }
 
@@ -38,13 +39,13 @@ impl Tool {
     /// How many clicks a shape needs before the one that finishes it.
     fn clicks_before_last(self) -> usize {
         match self {
-            Tool::Select | Tool::Dimension | Tool::Fillet | Tool::Chamfer => 0,
+            Tool::Select | Tool::Dimension | Tool::Fillet | Tool::Chamfer | Tool::Trim => 0,
             Tool::Line | Tool::Centerline | Tool::Rectangle | Tool::CenterRectangle | Tool::Circle | Tool::TangentArc | Tool::Polygon => 1,
             Tool::Circle3 | Tool::Arc | Tool::Arc3 | Tool::Slot => 2,
         }
     }
     fn draws(self) -> bool {
-        !matches!(self, Tool::Select | Tool::Dimension | Tool::Fillet | Tool::Chamfer)
+        !matches!(self, Tool::Select | Tool::Dimension | Tool::Fillet | Tool::Chamfer | Tool::Trim)
     }
     fn chains(self) -> bool {
         matches!(self, Tool::Line | Tool::Centerline)
@@ -166,6 +167,8 @@ pub struct SketchSession {
     clicks: Vec<Anchor>,
     chain_start: Option<Id>,
     drag: Option<Drag>,
+    /// Where a selection box was started, on screen.
+    band: Option<Pos2>,
     dim_target: Option<DimTarget>,
     /// The constraint under the pointer in the side panel, lit up in the view.
     highlight: Option<Id>,
@@ -378,7 +381,7 @@ fn build_shape(g: &mut SketchGeometry, tool: Tool, clicks: &[Anchor], last: Anch
     const EMPTY: Result<Option<Id>, &'static str> = Err("");
     let first = *clicks.first().ok_or("")?;
     match tool {
-        Tool::Select | Tool::Dimension | Tool::Fillet | Tool::Chamfer => EMPTY,
+        Tool::Select | Tool::Dimension | Tool::Fillet | Tool::Chamfer | Tool::Trim => EMPTY,
         Tool::Line | Tool::Centerline => {
             if length(sub(last.at, first.at)) < 1e-9 || (last.id.is_some() && last.id == first.id) {
                 return EMPTY;
@@ -645,6 +648,7 @@ impl SketchSession {
             clicks: vec![],
             chain_start: None,
             drag: None,
+            band: None,
             dim_target: None,
             highlight: None,
             show_all: false,
@@ -710,7 +714,7 @@ impl SketchSession {
             return "Set the pattern in the panel on the right. Enter adds the copies, Esc cancels.";
         }
         match (self.tool, self.clicks.len()) {
-            (Tool::Select, _) => "Click to select, drag a point or a dimension to move it. Shift-click adds to the selection.",
+            (Tool::Select, _) => "Click to select, drag a point or a dimension to move it, drag across empty space to select a group. Shift adds.",
             (Tool::Line, 0) => "Click to start a line.",
             (Tool::Centerline, 0) => "Click to start a centerline. Centerlines guide the sketch and are never extruded.",
             (Tool::Line | Tool::Centerline, _) => "Click the next point. Double-click or Esc ends the chain.",
@@ -738,6 +742,7 @@ impl SketchSession {
             (Tool::Slot, _) => "Click to set the width.",
             (Tool::Fillet, _) => "Click a corner where two lines meet. The radius is in the panel on the right.",
             (Tool::Chamfer, _) => "Click a corner where two lines meet. The distance is in the panel on the right.",
+            (Tool::Trim, _) => "Click the piece of a line, arc or circle to cut away, up to where it crosses other geometry.",
             (Tool::Dimension, _) => match self.dim_target {
                 None => "Click a line, circle or arc to dimension it, or a point to measure from.",
                 Some(DimTarget::Point(_)) => "Click a second point, or a line to measure to.",
@@ -1475,6 +1480,11 @@ impl SketchSession {
 
         if self.dim_edit.is_none() && self.pattern.is_none() {
             match self.tool {
+                Tool::Trim => {
+                    if let (true, Some(Pick::Curve(id)), Some(at)) = (response.clicked(), hovered, cursor) {
+                        self.trim_at(id, at);
+                    }
+                }
                 Tool::Fillet | Tool::Chamfer => {
                     if response.clicked() {
                         match hovered {
@@ -1490,6 +1500,8 @@ impl SketchSession {
                         match origin.and_then(|p| self.hit_test(p, camera, rect)) {
                             Some(Pick::Point(id)) if id != ORIGIN => self.drag = Some(Drag::Point { id, before: self.geo.clone(), moved: false }),
                             Some(Pick::Constraint(id)) if self.geo.constraints.iter().any(|c| c.id == id && c.kind.value().is_some()) => self.drag = Some(Drag::Label { id, before: self.geo.clone(), moved: false }),
+                            // Starting on empty space draws a selection box.
+                            None => self.band = origin,
                             _ => {}
                         }
                     }
@@ -1516,6 +1528,9 @@ impl SketchSession {
                         }
                     }
                     if response.drag_stopped() {
+                        if let (Some(start), Some(end)) = (self.band.take(), ui.input(|i| i.pointer.interact_pos())) {
+                            self.select_in_box(start, end, shift, camera, rect);
+                        }
                         match self.drag.take() {
                             Some(Drag::Point { id, before, moved: true }) => {
                                 self.resolve();
@@ -1581,6 +1596,18 @@ impl SketchSession {
         }
 
         self.labels = self.draw(ui, rect, camera, pointer, hovered);
+        if let (Some(start), Some(end)) = (self.band, ui.input(|i| i.pointer.interact_pos())) {
+            // Left to right takes what is wholly inside (solid outline); right to left takes anything it touches (dashed).
+            let band = Rect::from_two_pos(start, end);
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(band, 0.0, theme::accent().gamma_multiply(0.10));
+            if end.x >= start.x {
+                painter.rect_stroke(band, 0.0, Stroke::new(1.0, theme::accent()), egui::StrokeKind::Inside);
+            } else {
+                let corners = [band.left_top(), band.right_top(), band.right_bottom(), band.left_bottom(), band.left_top()];
+                painter.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.0, theme::accent()), 5.0, 4.0));
+            }
+        }
     }
 
     // --- drawing -------------------------------------------------------------
@@ -2047,6 +2074,247 @@ impl SketchSession {
             K::Fixed { point } => (g.point(*point)?, "F"),
             _ => return None,
         })
+    }
+
+    /// Select with a box: dragged left to right, what lies wholly inside it;
+    /// right to left, everything it touches.
+    fn select_in_box(&mut self, start: Pos2, end: Pos2, add: bool, camera: &Camera, rect: Rect) {
+        let band = Rect::from_two_pos(start, end);
+        if band.width() < 3.0 && band.height() < 3.0 {
+            return;
+        }
+        let touching = end.x < start.x;
+        let mut picked = vec![];
+        for curve in &self.geo.curves {
+            let outline: Vec<Pos2> = self.outline(&curve.kind).iter().filter_map(|p| self.to_screen(*p, camera, rect)).collect();
+            let inside = outline.iter().filter(|p| band.contains(**p)).count();
+            // Does a piece of the curve pass through the box? Clip each piece to it and see if anything is left.
+            let crosses = |a: Pos2, b: Pos2| {
+                let (mut t0, mut t1) = (0.0f32, 1.0f32);
+                let d = b - a;
+                for (p, q) in [(-d.x, a.x - band.left()), (d.x, band.right() - a.x), (-d.y, a.y - band.top()), (d.y, band.bottom() - a.y)] {
+                    if p.abs() < 1e-9 {
+                        if q < 0.0 {
+                            return false;
+                        }
+                    } else if p < 0.0 {
+                        t0 = t0.max(q / p);
+                    } else {
+                        t1 = t1.min(q / p);
+                    }
+                }
+                t0 <= t1
+            };
+            if !outline.is_empty() && (inside == outline.len() || (touching && outline.windows(2).any(|w| crosses(w[0], w[1])))) {
+                picked.push(Pick::Curve(curve.id));
+            }
+        }
+        for point in &self.geo.points {
+            if self.to_screen(point.at, camera, rect).is_some_and(|s| band.contains(s)) {
+                picked.push(Pick::Point(point.id));
+            }
+        }
+        if !add {
+            self.selection.clear();
+        }
+        for pick in picked {
+            if !self.selection.contains(&pick) {
+                self.selection.push(pick);
+            }
+        }
+    }
+
+    // --- trim -----------------------------------------------------------------
+
+    /// Where curve `a` crosses curve `b`.
+    fn crossings(&self, a: &Curve, b: &Curve) -> Vec<V2> {
+        // A curve as a segment, or as a centre, radius and (for an arc) start angle and sweep.
+        enum Shape {
+            Seg(V2, V2),
+            Round(V2, f64, Option<(f64, f64)>),
+        }
+        let shape = |c: &Curve| -> Option<Shape> {
+            Some(match c.kind {
+                CurveKind::Line { a, b } => Shape::Seg(self.geo.point(a)?, self.geo.point(b)?),
+                CurveKind::Circle { center, radius } => Shape::Round(self.geo.point(center)?, radius, None),
+                CurveKind::Arc { center, start, end } => {
+                    let (c, s, e) = (self.geo.point(center)?, self.geo.point(start)?, self.geo.point(end)?);
+                    let a0 = angle_of(sub(s, c));
+                    Shape::Round(c, length(sub(s, c)), Some((a0, (angle_of(sub(e, c)) - a0).rem_euclid(TAU))))
+                }
+            })
+        };
+        let on = |s: &Shape, p: V2| match s {
+            Shape::Seg(a, b) => {
+                let d = sub(*b, *a);
+                let t = dot(sub(p, *a), d) / dot(d, d).max(1e-18);
+                (-1e-9..=1.0 + 1e-9).contains(&t)
+            }
+            Shape::Round(_, _, None) => true,
+            Shape::Round(c, _, Some((a0, sweep))) => (angle_of(sub(p, *c)) - a0).rem_euclid(TAU) <= sweep + 1e-9,
+        };
+        let line_circle = |a: V2, b: V2, c: V2, r: f64| -> Vec<V2> {
+            let d = unit(sub(b, a));
+            let foot = add(a, mul(d, dot(sub(c, a), d)));
+            let h2 = r * r - dot(sub(foot, c), sub(foot, c));
+            if h2 < -1e-12 {
+                vec![]
+            } else if h2 < 1e-12 {
+                vec![foot]
+            } else {
+                vec![add(foot, mul(d, h2.sqrt())), sub(foot, mul(d, h2.sqrt()))]
+            }
+        };
+        let (Some(sa), Some(sb)) = (shape(a), shape(b)) else { return vec![] };
+        let raw: Vec<V2> = match (&sa, &sb) {
+            (Shape::Seg(p, q), Shape::Seg(u, w)) => {
+                let (d1, d2) = (sub(*q, *p), sub(*w, *u));
+                let denom = cross(d1, d2);
+                if denom.abs() < 1e-12 {
+                    vec![]
+                } else {
+                    vec![add(*p, mul(d1, cross(sub(*u, *p), d2) / denom))]
+                }
+            }
+            (Shape::Seg(p, q), Shape::Round(c, r, _)) | (Shape::Round(c, r, _), Shape::Seg(p, q)) => line_circle(*p, *q, *c, *r),
+            (Shape::Round(c1, r1, _), Shape::Round(c2, r2, _)) => {
+                let d = length(sub(*c2, *c1));
+                if d < 1e-12 || d > r1 + r2 + 1e-12 || d < (r1 - r2).abs() - 1e-12 {
+                    vec![]
+                } else {
+                    // The common chord is a line square to the line of centres.
+                    let along = (d * d + r1 * r1 - r2 * r2) / (2.0 * d);
+                    let u = unit(sub(*c2, *c1));
+                    let base = add(*c1, mul(u, along));
+                    line_circle(base, add(base, perp(u)), *c1, *r1)
+                }
+            }
+        };
+        raw.into_iter().filter(|p| on(&sa, *p) && on(&sb, *p)).collect()
+    }
+
+    /// Cut away the piece of `curve` under `click`, back to where it crosses its neighbours.
+    /// A piece with nothing crossing it is removed whole.
+    pub fn trim_at(&mut self, curve: Id, click: V2) {
+        let before = self.geo.clone();
+        // Keep the cut ends on what they were cut against, unless that fights the other relations.
+        for attach in [true, false] {
+            self.geo = before.clone();
+            self.trim_geometry(curve, click, attach);
+            tidy(&mut self.geo);
+            if self.commit(before.clone(), "") {
+                return;
+            }
+        }
+        self.message = Some("That piece could not be cut away without breaking the relations in the sketch.".into());
+    }
+
+    fn trim_geometry(&mut self, id: Id, click: V2, attach: bool) {
+        let Some(target) = self.geo.curve(id).cloned() else { return };
+        // Where along the target a point is: 0 to 1 along a line, the angle turned from the start on an arc or circle.
+        let center = match target.kind {
+            CurveKind::Circle { center, .. } | CurveKind::Arc { center, .. } => self.geo.point(center),
+            CurveKind::Line { .. } => None,
+        };
+        let (start_angle, sweep) = match target.kind {
+            CurveKind::Arc { center, start, end } => {
+                let (Some(c), Some(s), Some(e)) = (self.geo.point(center), self.geo.point(start), self.geo.point(end)) else { return };
+                let a0 = angle_of(sub(s, c));
+                (a0, (angle_of(sub(e, c)) - a0).rem_euclid(TAU))
+            }
+            _ => (0.0, TAU),
+        };
+        let ends = self.line_ends(id);
+        let along = |p: V2| match (ends, center) {
+            (Some((a, b)), _) => dot(sub(p, a), sub(b, a)) / dot(sub(b, a), sub(b, a)).max(1e-18),
+            (None, Some(c)) => (angle_of(sub(p, c)) - start_angle).rem_euclid(TAU),
+            _ => 0.0,
+        };
+        let span = if ends.is_some() { 1.0 } else { sweep };
+        let mut cuts: Vec<(f64, V2, Id)> = vec![];
+        for other in self.geo.curves.iter().filter(|c| c.id != id) {
+            for p in self.crossings(&target, other) {
+                let t = along(p);
+                // Touching at an end is a joint, not a crossing.
+                let at_end = !matches!(target.kind, CurveKind::Circle { .. }) && (t < 1e-6 * span.max(1.0) || t > span - 1e-6 * span.max(1.0));
+                if !at_end && !cuts.iter().any(|c| (c.0 - t).abs() < 1e-9) {
+                    cuts.push((t, p, other.id));
+                }
+            }
+        }
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let at = along(click);
+        let below = cuts.iter().rev().find(|c| c.0 < at).copied();
+        let above = cuts.iter().find(|c| c.0 > at).copied();
+        let g = &mut self.geo;
+        // A new end point at a cut, tied to the curve it was cut against.
+        let end_at = |g: &mut SketchGeometry, cut: (f64, V2, Id)| -> Id {
+            let point = new_point(g, cut.1);
+            if attach {
+                match g.curve(cut.2).map(|c| c.kind.clone()) {
+                    Some(CurveKind::Line { .. }) => drop(new_constraint(g, K::PointOnLine { point, line: cut.2 })),
+                    Some(_) => drop(new_constraint(g, K::PointOnCircle { point, circle: cut.2 })),
+                    None => {}
+                }
+            }
+            point
+        };
+        match target.kind {
+            CurveKind::Circle { center, .. } => {
+                if cuts.len() < 2 {
+                    g.curves.retain(|c| c.id != id);
+                    return;
+                }
+                // The clicked piece runs from the cut before the click round to the next one; the rest stays, as an arc.
+                let from = below.unwrap_or(cuts[cuts.len() - 1]);
+                let to = above.unwrap_or(cuts[0]);
+                let (start, end) = (end_at(g, to), end_at(g, from));
+                if let Some(c) = g.curves.iter_mut().find(|c| c.id == id) {
+                    c.kind = CurveKind::Arc { center, start, end };
+                }
+            }
+            CurveKind::Line { a, b } => match (below, above) {
+                (None, None) => g.curves.retain(|c| c.id != id),
+                (None, Some(cut)) => {
+                    let p = end_at(g, cut);
+                    g.curves.iter_mut().filter(|c| c.id == id).for_each(|c| c.kind = CurveKind::Line { a: p, b });
+                }
+                (Some(cut), None) => {
+                    let p = end_at(g, cut);
+                    g.curves.iter_mut().filter(|c| c.id == id).for_each(|c| c.kind = CurveKind::Line { a, b: p });
+                }
+                (Some(low), Some(high)) => {
+                    let (p, q) = (end_at(g, low), end_at(g, high));
+                    g.curves.iter_mut().filter(|c| c.id == id).for_each(|c| c.kind = CurveKind::Line { a, b: p });
+                    let rest = new_curve(g, CurveKind::Line { a: q, b }, target.construction);
+                    // The far piece keeps the direction the whole line had.
+                    for kind in g.constraints.iter().map(|c| c.kind.clone()).collect::<Vec<_>>() {
+                        match kind {
+                            K::Horizontal { line } if line == id => drop(new_constraint(g, K::Horizontal { line: rest })),
+                            K::Vertical { line } if line == id => drop(new_constraint(g, K::Vertical { line: rest })),
+                            _ => {}
+                        }
+                    }
+                }
+            },
+            CurveKind::Arc { center, start, end } => match (below, above) {
+                (None, None) => g.curves.retain(|c| c.id != id),
+                (None, Some(cut)) => {
+                    let p = end_at(g, cut);
+                    g.curves.iter_mut().filter(|c| c.id == id).for_each(|c| c.kind = CurveKind::Arc { center, start: p, end });
+                }
+                (Some(cut), None) => {
+                    let p = end_at(g, cut);
+                    g.curves.iter_mut().filter(|c| c.id == id).for_each(|c| c.kind = CurveKind::Arc { center, start, end: p });
+                }
+                (Some(low), Some(high)) => {
+                    let (p, q) = (end_at(g, low), end_at(g, high));
+                    g.curves.iter_mut().filter(|c| c.id == id).for_each(|c| c.kind = CurveKind::Arc { center, start, end: p });
+                    let rest = new_curve(g, CurveKind::Arc { center, start: q, end }, target.construction);
+                    new_constraint(g, K::EqualRadius { a: id, b: rest });
+                }
+            },
+        }
     }
 
     // --- fillet, mirror, pattern ----------------------------------------------
@@ -3017,6 +3285,70 @@ mod tests {
         s.attach_point(tip, Anchor { id: None, at: [20.0, 0.0], on: Attach::Midpoint(base) });
         let ((a, b), tip) = (s.line_ends(base).unwrap(), s.geo.point(tip).unwrap());
         assert!(length(sub(tip, mul(add(a, b), 0.5))) < 1e-6, "{tip:?} is the middle of {a:?} to {b:?}");
+    }
+
+    #[test]
+    fn trim_cuts_back_to_crossings() {
+        // A line through a circle: trimming the part inside leaves two stubs that stay on the circle.
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Circle, &[ORIGIN_CLICK, at(10.0, 0.0)]);
+        draw(&mut s, Tool::Line, &[at(-20.0, 0.0), at(20.0, 0.0)]);
+        s.escape();
+        let (circle, line) = (s.geo.curves[0].id, s.geo.curves[1].id);
+        s.trim_at(line, [1.0, 0.0]);
+        assert!(s.message.is_none(), "{:?}", s.message);
+        assert_eq!(s.geo.curves.len(), 3);
+        let mut inner: Vec<f64> = [s.geo.curves[1].id, s.geo.curves[2].id].iter().flat_map(|id| { let (a, b) = s.line_ends(*id).unwrap(); [a[0], b[0]] }).collect();
+        inner.sort_by(f64::total_cmp);
+        assert!((inner[1] + 10.0).abs() < 1e-6 && (inner[2] - 10.0).abs() < 1e-6, "{inner:?}");
+        assert_eq!(s.geo.constraints.iter().filter(|c| matches!(c.kind, K::PointOnCircle { circle: c2, .. } if c2 == circle)).count(), 2);
+        s.undo();
+        assert_eq!(s.geo.curves.len(), 2, "one undo step");
+
+        // Trimming the outer end instead shortens the line; trimming the circle between the crossings leaves half of it.
+        s.trim_at(line, [15.0, 0.0]);
+        let (a, b) = s.line_ends(line).unwrap();
+        assert!((a[0] + 20.0).abs() < 1e-6 && (b[0] - 10.0).abs() < 1e-6, "{a:?} {b:?}");
+        s.trim_at(circle, [0.0, -10.0]);
+        assert!(matches!(s.geo.curve(circle).unwrap().kind, CurveKind::Arc { .. }));
+        let outline = s.outline(&s.geo.curve(circle).unwrap().kind);
+        assert!(outline.iter().all(|p| p[1] > -1e-6) && outline.iter().any(|p| p[1] > 9.9), "the upper half is kept");
+        // Something that crosses nothing goes entirely.
+        let count = s.geo.curves.len();
+        draw(&mut s, Tool::Line, &[at(40.0, 40.0), at(50.0, 45.0)]);
+        s.escape();
+        let lone = s.geo.curves.last().unwrap().id;
+        s.trim_at(lone, [45.0, 42.5]);
+        assert_eq!(s.geo.curves.len(), count);
+
+        // Two crossed rectangles trimmed into an L: still one closed outline.
+        let (mut s, _, _) = session();
+        draw(&mut s, Tool::Rectangle, &[ORIGIN_CLICK, at(40.0, 10.0)]);
+        draw(&mut s, Tool::Rectangle, &[at(30.0, -5.0), at(50.0, 30.0)]);
+        for (pick, click) in [([40.0, 5.0], [40.0, 5.0]), ([30.0, 5.0], [30.0, 5.0]), ([35.0, 0.0], [35.0, 0.0]), ([35.0, 10.0], [35.0, 10.0]), ([30.0, -2.0], [30.0, -2.0])] {
+            let id = s.geo.curves.iter().find(|c| s.outline(&c.kind).windows(2).any(|w| { let d = sub(w[1], w[0]); let t = (dot(sub(pick, w[0]), d) / dot(d, d)).clamp(0.0, 1.0); length(sub(pick, add(w[0], mul(d, t)))) < 1e-6 })).map(|c| c.id);
+            if let Some(id) = id {
+                s.trim_at(id, click);
+            }
+        }
+        assert!(s.message.is_none(), "{:?}", s.message);
+    }
+
+    #[test]
+    fn a_box_selects_what_is_inside_it() {
+        let (mut s, camera, rect) = session();
+        draw(&mut s, Tool::Circle, &[at(10.0, 10.0), at(13.0, 10.0)]);
+        draw(&mut s, Tool::Line, &[at(-30.0, -20.0), at(30.0, -20.0)]);
+        s.escape();
+        let corner = |s: &SketchSession, p: V2| screen(s, &camera, rect, p);
+        // Left to right around the circle only.
+        s.select_in_box(corner(&s, [0.0, 20.0]), corner(&s, [20.0, 0.0]), false, &camera, rect);
+        assert_eq!(s.selection.iter().filter(|p| matches!(p, Pick::Curve(_))).count(), 1);
+        // Left to right over part of the line takes nothing new; right to left takes it.
+        s.select_in_box(corner(&s, [-10.0, -10.0]), corner(&s, [5.0, -30.0]), false, &camera, rect);
+        assert!(s.selection.is_empty());
+        s.select_in_box(corner(&s, [5.0, -10.0]), corner(&s, [-10.0, -30.0]), false, &camera, rect);
+        assert_eq!(s.selection, vec![Pick::Curve(s.geo.curves[1].id)]);
     }
 
     #[test]

@@ -64,6 +64,10 @@ pub trait Kernel {
 
     /// Extrude one profile (outer loop minus holes) lying on `frame` by `vector`.
     fn extrude(&self, frame: &Frame, profile: &Profile, vector: Vec3) -> Result<Self::Solid, String>;
+    /// Turn one profile lying on `frame` about the axis through `origin` along `direction`, by `angle` radians.
+    fn revolve(&self, frame: &Frame, profile: &Profile, origin: Vec3, direction: Vec3, angle: f64) -> Result<Self::Solid, String>;
+    /// Hollow the solid, leaving walls of `thickness` and removing the faces that pass through the points in `open`.
+    fn shell(&self, solid: &Self::Solid, thickness: f64, open: &[Vec3]) -> Result<Self::Solid, String>;
     fn boolean(&self, a: &Self::Solid, b: &Self::Solid, op: BoolOp) -> Result<Self::Solid, String>;
     fn translate(&self, solid: Self::Solid, by: Vec3) -> Self::Solid;
     /// Keep the part of `solid` on the side of the plane through `point` that `keep` points to.

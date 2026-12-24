@@ -265,3 +265,33 @@ fn extrude_up_to_a_face_and_round_edges() {
     assert_eq!(mesh.edge_ids.len() * 2, mesh.edges.len());
     assert!(mesh.edge_ids.iter().max().unwrap() + 1 >= 20);
 }
+
+#[test]
+fn revolve_and_shell() {
+    let mut engine = Engine::new(OcctKernel);
+    // A 10 x 20 rectangle, 5 away from a centerline along Y: a full turn makes a tube.
+    let sketch = r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","geometry":{
+        "points":[{"id":1,"at":[5,0]},{"id":2,"at":[15,0]},{"id":3,"at":[15,20]},{"id":4,"at":[5,20]},{"id":5,"at":[0,30]}],
+        "curves":[{"id":1,"type":"line","a":1,"b":2},{"id":2,"type":"line","a":2,"b":3},{"id":3,"type":"line","a":3,"b":4},{"id":4,"type":"line","a":4,"b":1},
+                  {"id":5,"type":"line","a":0,"b":5,"construction":true}]}}}"#;
+    ok(&mut engine, sketch);
+    let tube = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"tube","type":"revolve","sketch":"s"}}"#);
+    let body = tube.state.body.unwrap();
+    assert!((body.volume - PI * (225.0 - 25.0) * 20.0).abs() < 1e-6, "{}", body.volume);
+    // A quarter turn about an explicit axis gives a quarter of it.
+    let quarter = ok(&mut engine, r#"{"cmd":"update","feature":{"id":"tube","type":"revolve","sketch":"s","angle":90,"axis":[[0,0],[0,1]]}}"#);
+    assert!((quarter.state.body.unwrap().volume - PI * 200.0 * 20.0 / 4.0).abs() < 1e-6);
+    let bad = send(&mut engine, r#"{"cmd":"update","feature":{"id":"tube","type":"revolve","sketch":"s","angle":400}}"#);
+    assert_eq!(bad.error.unwrap().code, "invalid_extent");
+
+    // A 40 x 30 x 20 box hollowed with 2 mm walls and the top open: a tray.
+    let mut engine = Engine::new(OcctKernel);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[0,0],"max":[40,30]}}]}}"#);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"box","type":"extrude","sketch":"s","extent":{"type":"blind","distance":20}}}"#);
+    let tray = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"tray","type":"shell","thickness":2,"open":[[20,15,20]]}}"#);
+    let body = tray.state.body.unwrap();
+    assert!((body.volume - (40.0 * 30.0 * 20.0 - 36.0 * 26.0 * 18.0)).abs() < 1e-6, "{}", body.volume);
+    assert_eq!(body.bbox_max, [40.0, 30.0, 20.0], "the outside keeps its size");
+    let missing = send(&mut engine, r#"{"cmd":"add","feature":{"type":"shell","thickness":1,"open":[[20,15,10]]}}"#);
+    assert_eq!(missing.error.unwrap().code, "face_not_found");
+}
