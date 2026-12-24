@@ -59,6 +59,15 @@ impl EdgeMap {
         best.map(|b| b.1)
     }
 
+    /// Every edge, each as its run of straight pieces.
+    pub fn all(&self) -> Vec<Vec<(Vec3, Vec3)>> {
+        let mut by_edge: std::collections::BTreeMap<u32, Vec<(Vec3, Vec3)>> = Default::default();
+        for (id, a, b) in &self.segments {
+            by_edge.entry(*id).or_default().push((*a, *b));
+        }
+        by_edge.into_values().collect()
+    }
+
     pub fn lines(&self, id: u32) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
         self.segments.iter().filter(move |s| s.0 == id).map(|s| (s.1, s.2))
     }

@@ -126,6 +126,10 @@ pub enum Attach {
     Line(Id),
     /// Somewhere on a circle or arc.
     Circle(Id),
+    /// A corner, edge midpoint or hole centre of the part: the point is fixed there. Carries what to call it.
+    Part(&'static str),
+    /// Somewhere along an edge of the part: the point lands on it but is not tied to it.
+    PartEdge,
 }
 
 /// Where the pointer would land for a drawing tool, and why.
@@ -176,6 +180,9 @@ pub struct SketchSession {
     clicks: Vec<Anchor>,
     chain_start: Option<Id>,
     drag: Option<Drag>,
+    /// The part's edges flattened onto the sketch plane, and the places on them worth catching.
+    part_edges: Vec<[V2; 2]>,
+    part_marks: Vec<(V2, &'static str)>,
     /// Where a selection box was started, on screen.
     band: Option<Pos2>,
     dim_target: Option<DimTarget>,
@@ -412,6 +419,8 @@ fn pid(g: &mut SketchGeometry, a: Anchor) -> Id {
         Attach::Midpoint(line) => drop(new_constraint(g, K::Midpoint { point, line })),
         Attach::Line(line) => drop(new_constraint(g, K::PointOnLine { point, line })),
         Attach::Circle(circle) => drop(new_constraint(g, K::PointOnCircle { point, circle })),
+        Attach::Part(_) => drop(new_constraint(g, K::Fixed { point })),
+        Attach::PartEdge => {}
     }
     point
 }
@@ -808,6 +817,8 @@ impl SketchSession {
             clicks: vec![],
             chain_start: None,
             drag: None,
+            part_edges: vec![],
+            part_marks: vec![],
             band: None,
             dim_target: None,
             highlight: None,
@@ -822,6 +833,54 @@ impl SketchSession {
             session.tool = Tool::Select;
         }
         Ok(session)
+    }
+
+    /// Give the sketch the edges of the part to snap to. Each edge is a run of
+    /// straight pieces in model space; they are flattened onto the sketch plane.
+    /// Corners, the middles of straight edges and the centres of round ones are
+    /// worth catching exactly; anywhere else along an edge can be landed on.
+    pub fn set_part_edges(&mut self, edges: &[Vec<(Vec3, Vec3)>]) {
+        let f = &self.frame;
+        let flat = |p: Vec3| -> V2 {
+            let d = [p.x as f64 - f.origin[0], p.y as f64 - f.origin[1], p.z as f64 - f.origin[2]];
+            let along = |axis: [f64; 3]| d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2];
+            [along(f.x), along(f.y)]
+        };
+        self.part_edges.clear();
+        self.part_marks.clear();
+        let mark = |marks: &mut Vec<(V2, &'static str)>, at: V2, what: &'static str| {
+            if !marks.iter().any(|(m, _)| length(sub(*m, at)) < 1e-6) {
+                marks.push((at, what));
+            }
+        };
+        for edge in edges {
+            let pieces: Vec<[V2; 2]> = edge.iter().map(|(a, b)| [flat(*a), flat(*b)]).filter(|[a, b]| length(sub(*b, *a)) > 1e-9).collect();
+            let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else { continue };
+            let closed = length(sub(last[1], first[0])) < 1e-4;
+            if !closed {
+                mark(&mut self.part_marks, first[0], "Corner");
+                mark(&mut self.part_marks, last[1], "Corner");
+            }
+            if pieces.len() == 1 {
+                mark(&mut self.part_marks, mul(add(first[0], first[1]), 0.5), "Edge midpoint");
+            } else if pieces.len() >= 4 {
+                // Round if every point is the same distance from the centre through three of them.
+                let through = [first[0], pieces[pieces.len() / 3][1], pieces[2 * pieces.len() / 3][1]];
+                if let Some(c) = circumcenter(through[0], through[1], through[2]) {
+                    let r = length(sub(first[0], c));
+                    if pieces.iter().all(|p| (length(sub(p[1], c)) - r).abs() < r * 2e-3 + 1e-6) {
+                        mark(&mut self.part_marks, c, "Centre");
+                    }
+                }
+            }
+            self.part_edges.extend(pieces);
+        }
+    }
+
+    /// How many of each kind of catch point the part offers (for checking).
+    pub fn part_summary(&self) -> String {
+        let count = |what: &str| self.part_marks.iter().filter(|m| m.1 == what).count();
+        format!("{} corners, {} edge midpoints, {} centres, {} edge pieces", count("Corner"), count("Edge midpoint"), count("Centre"), self.part_edges.len())
     }
 
     /// Move the sketch plane `distance` off the plane or face it was started on, along its normal.
@@ -1261,6 +1320,11 @@ impl SketchSession {
                 }
             }
         }
+        for (at, what) in &self.part_marks {
+            if near(*at, 9.0) {
+                return Some(Anchor { id: None, at: *at, on: Attach::Part(what) });
+            }
+        }
         let cursor = self.from_screen(pos, camera, rect)?;
         let mut best: Option<(f32, Anchor)> = None;
         for curve in curves() {
@@ -1292,6 +1356,19 @@ impl SketchSession {
             let gap = s.distance(pos);
             if gap < 6.0 && best.is_none_or(|(b, _)| gap < b) {
                 best = Some((gap, Anchor { id: None, at, on }));
+            }
+        }
+        // Nothing in the sketch here: an edge of the part, if one is under the pointer.
+        if best.is_none() {
+            for [a, b] in &self.part_edges {
+                let d = sub(*b, *a);
+                let t = (dot(sub(cursor, *a), d) / dot(d, d).max(1e-18)).clamp(0.0, 1.0);
+                let at = add(*a, mul(d, t));
+                let Some(s) = self.to_screen(at, camera, rect) else { continue };
+                let gap = s.distance(pos);
+                if gap < 6.0 && best.is_none_or(|(g, _)| gap < g) {
+                    best = Some((gap, Anchor { id: None, at, on: Attach::PartEdge }));
+                }
             }
         }
         best.map(|b| b.1)
@@ -1391,7 +1468,13 @@ impl SketchSession {
             (None, Attach::Midpoint(line)) => drop(new_constraint(&mut self.geo, K::Midpoint { point, line })),
             (None, Attach::Line(line)) => drop(new_constraint(&mut self.geo, K::PointOnLine { point, line })),
             (None, Attach::Circle(circle)) => drop(new_constraint(&mut self.geo, K::PointOnCircle { point, circle })),
-            (None, Attach::None) => return,
+            (None, Attach::Part(_)) => {
+                if let Some(p) = self.geo.points.iter_mut().find(|p| p.id == point) {
+                    p.at = target.at;
+                }
+                new_constraint(&mut self.geo, K::Fixed { point });
+            }
+            (None, Attach::None | Attach::PartEdge) => return,
         }
         let redundant = self.report.redundant;
         if self.commit(before, "") && self.report.redundant > redundant {
@@ -2039,6 +2122,8 @@ impl SketchSession {
                     let what = match (target.id, target.on) {
                         (Some(_), _) => "Merge points",
                         (None, Attach::Midpoint(_)) => "Midpoint",
+                        (None, Attach::Part(what)) => what,
+                        (None, Attach::PartEdge) => "On edge",
                         _ => "On curve",
                     };
                     painter.text(s + egui::vec2(14.0, -14.0), Align2::LEFT_BOTTOM, what, FontId::proportional(11.5), theme::select());
@@ -2057,6 +2142,15 @@ impl SketchSession {
             }
             if let (PatternKind::Circular, Some(c)) = (pattern.kind, screen(pattern.center.at)) {
                 painter.circle_stroke(c, 6.0, Stroke::new(1.5, theme::select()));
+            }
+        }
+
+        // The part's corners, edge middles and hole centres near the pointer, so they can be aimed at.
+        if let (Some(pos), true) = (pointer, self.tool.draws() || self.drag.is_some()) {
+            for (at, _) in &self.part_marks {
+                if let Some(s) = screen(*at).filter(|s| s.distance(pos) < 70.0) {
+                    painter.rect_stroke(Rect::from_center_size(s, egui::vec2(6.0, 6.0)), 0.0, Stroke::new(1.0, theme::muted()), egui::StrokeKind::Middle);
+                }
             }
         }
 
@@ -2093,6 +2187,15 @@ impl SketchSession {
                         painter.line_segment([cursor - egui::vec2(5.0, 5.0), cursor + egui::vec2(5.0, 5.0)], mark);
                         painter.line_segment([cursor - egui::vec2(5.0, -5.0), cursor + egui::vec2(5.0, -5.0)], mark);
                         if matches!(here.on, Attach::Line(_)) { "On line" } else { "On curve" }
+                    }
+                    (None, Attach::Part(what)) => {
+                        painter.rect_stroke(Rect::from_center_size(cursor, egui::vec2(11.0, 11.0)), 1.0, mark, egui::StrokeKind::Middle);
+                        what
+                    }
+                    (None, Attach::PartEdge) => {
+                        painter.line_segment([cursor - egui::vec2(5.0, 5.0), cursor + egui::vec2(5.0, 5.0)], mark);
+                        painter.line_segment([cursor - egui::vec2(5.0, -5.0), cursor + egui::vec2(5.0, -5.0)], mark);
+                        "On edge"
                     }
                     (None, Attach::None) => "",
                 };
@@ -3724,6 +3827,51 @@ mod tests {
         s.escape();
         s.fillet_corner(busy.id);
         assert!(s.message.take().unwrap().contains("exactly two lines"));
+    }
+
+    #[test]
+    fn clicks_catch_the_part() {
+        let (mut s, camera, rect) = session();
+        let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        // A 60 x 40 plate lying behind the Front plane, with a round hole: its four front edges, one back edge, the hole.
+        let mut edges = vec![vec![(p(0., 0., 0.), p(60., 0., 0.))], vec![(p(60., 0., 0.), p(60., 40., 0.))], vec![(p(60., 40., 0.), p(0., 40., 0.))], vec![(p(0., 40., 0.), p(0., 0., 0.))], vec![(p(0., 0., -12.), p(60., 0., -12.))]];
+        let around: Vec<Vec3> = (0..=24).map(|k| (k as f32 / 24.0 * std::f32::consts::TAU).sin_cos()).map(|(sin, cos)| p(20.0 + 6.0 * cos, 20.0 + 6.0 * sin, 0.0)).collect();
+        edges.push(around.windows(2).map(|w| (w[0], w[1])).collect());
+        // An edge that runs straight away from the sketch plane flattens to nothing and is ignored.
+        edges.push(vec![(p(60., 40., 0.), p(60., 40., -12.))]);
+        s.set_part_edges(&edges);
+        assert_eq!(s.part_marks.iter().filter(|m| m.1 == "Corner").count(), 4, "front and back corners coincide once flattened");
+        assert_eq!(s.part_marks.iter().filter(|m| m.1 == "Edge midpoint").count(), 4);
+        assert_eq!(s.part_marks.iter().filter(|m| m.1 == "Centre").count(), 1);
+
+        s.set_tool(Tool::Line);
+        let catch = |s: &SketchSession, at: V2| s.snap(screen(s, &camera, rect, at), &camera, rect).unwrap().here;
+        assert_eq!((catch(&s, [59.6, 40.3]).at, catch(&s, [59.6, 40.3]).on), ([60.0, 40.0], Attach::Part("Corner")));
+        assert_eq!((catch(&s, [30.2, 39.7]).at, catch(&s, [30.2, 39.7]).on), ([30.0, 40.0], Attach::Part("Edge midpoint")));
+        let centre = catch(&s, [20.3, 19.8]);
+        assert!(centre.on == Attach::Part("Centre") && length(sub(centre.at, [20.0, 20.0])) < 1e-4, "{centre:?}");
+        let on = catch(&s, [45.0, 0.4]);
+        assert!(on.on == Attach::PartEdge && on.at[1].abs() < 1e-9, "{on:?}");
+        assert_eq!(catch(&s, [45.0, 20.0]).on, Attach::None);
+
+        // A circle drawn on the hole's centre stays there; a line from a corner to an edge is fixed at the corner only.
+        s.set_tool(Tool::Circle);
+        for at in [[20.3, 19.8], [23.0, 20.0]] {
+            let pos = screen(&s, &camera, rect, at);
+            s.place(pos, &camera, rect);
+        }
+        let CurveKind::Circle { center, .. } = s.geo.curves[0].kind else { panic!() };
+        assert!(!s.report.free_points.contains(&center) && s.report.dof == 1, "only its radius is free: {:?}", s.report);
+        s.set_tool(Tool::Line);
+        for at in [[59.6, 40.3], [45.0, 0.4]] {
+            let pos = screen(&s, &camera, rect, at);
+            s.place(pos, &camera, rect);
+        }
+        s.escape();
+        let (a, b) = s.line_ends(s.geo.curves[1].id).unwrap();
+        assert_eq!(a, [60.0, 40.0]);
+        assert!(b[1].abs() < 1e-9);
+        assert_eq!(s.report.free_points.len(), 1, "the end on the edge can still slide");
     }
 
     #[test]

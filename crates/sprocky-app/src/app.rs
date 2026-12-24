@@ -704,7 +704,9 @@ impl App {
 
     fn start_sketch(&mut self, feature_id: Option<String>, plane: Plane, geometry: SketchGeometry) {
         match SketchSession::new(feature_id, plane, geometry) {
-            Ok(session) => {
+            Ok(mut session) => {
+                // The part's edges can be snapped to while sketching.
+                session.set_part_edges(&self.edges.all());
                 let f = &session.frame;
                 let v = |a: [f64; 3]| Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32);
                 let rotation = Quat::from_mat3(&Mat3::from_cols(v(f.x), v(f.y), v(f.normal)));
@@ -2571,6 +2573,9 @@ impl eframe::App for App {
             ctx.request_repaint();
             if self.frames == 8 {
                 eprintln!("keyboard focus: {}", if ctx.memory(|m| m.focused()).is_some() { "in a field" } else { "none" });
+                if let Some(s) = &self.sketch {
+                    eprintln!("part to snap to: {}", s.part_summary());
+                }
                 // Close the window once the picture is saved, so the graphics stack shuts down in order.
                 let window = ctx.clone();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {

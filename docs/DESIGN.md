@@ -97,6 +97,8 @@ Clicks catch what is already there, and say so next to the pointer:
 | A point | Is that point |
 | The middle of a line (every line shows a small marker there) | Stays at the middle |
 | Anywhere else on a line, circle or arc | Stays on it |
+| A corner of the part, the middle of a straight edge, the centre of a hole or round edge | Is fixed there |
+| Anywhere else on an edge of the part | Lands on it (but is not tied to it) |
 | Level with, or straight above, another point | Lines up with it (a dashed guide shows which) |
 
 Dragging a point onto another point merges them; dropping it on a midpoint
@@ -179,7 +181,7 @@ the part; the menu lists them by name, and `W` switches wireframe on and off.
 | Shaded with edges | The default |
 | Shaded | Faces only |
 | Hidden lines removed | Edges only, with those behind the part hidden |
-| Wireframe | Every edge, including those behind the part, all of which can then be picked |
+| Wireframe | Edges only: those in view solid, those behind the part dashed. All of them can be picked. |
 
 ## Themes
 

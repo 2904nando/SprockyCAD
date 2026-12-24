@@ -200,6 +200,8 @@ struct LineVertex {
     /// x: which side of the line (-1 or 1); y: which end (0 = a, 1 = b)
     corner: [f32; 2],
     color: [f32; 4],
+    /// How far along its edge each end is, in model units: lets hidden edges be dashed evenly.
+    along: [f32; 2],
 }
 
 const SHADER: &str = r#"
@@ -252,10 +254,11 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
 struct LineOut {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec4<f32>,
+    @location(1) along: f32,
 };
 
 @vertex
-fn vs_line(@location(0) a: vec3<f32>, @location(1) b: vec3<f32>, @location(2) corner: vec2<f32>, @location(3) color: vec4<f32>) -> LineOut {
+fn vs_line(@location(0) a: vec3<f32>, @location(1) b: vec3<f32>, @location(2) corner: vec2<f32>, @location(3) color: vec4<f32>, @location(4) along: vec2<f32>) -> LineOut {
     let ca = u.view_proj * vec4<f32>(a, 1.0);
     let cb = u.view_proj * vec4<f32>(b, 1.0);
     let half = u.viewport.xy * 0.5;
@@ -271,12 +274,21 @@ fn vs_line(@location(0) a: vec3<f32>, @location(1) b: vec3<f32>, @location(2) co
     // Pull edges slightly toward the viewer so they sit on top of their faces.
     out.position = vec4<f32>(c.xy + offset / half * c.w, c.z - 0.0006 * c.w, c.w);
     out.color = color;
+    out.along = mix(along.x, along.y, corner.y);
     return out;
 }
 
 @fragment
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color.rgb, in.color.a * u.viewport.w);
+}
+
+// Edges behind the part: dashed and lighter. highlight.w is model units per pixel.
+@fragment
+fn fs_line_hidden(in: LineOut) -> @location(0) vec4<f32> {
+    let period = max(u.highlight.w, 0.000001) * 11.0;
+    if (fract(in.along / period) > 0.55) { discard; }
+    return vec4<f32>(in.color.rgb, in.color.a * u.viewport.w * 0.6);
 }
 "#;
 
@@ -296,7 +308,7 @@ pub enum Display {
     Shaded,
     /// Edges only, with the ones behind the part hidden.
     HiddenRemoved,
-    /// Every edge, including those behind the part.
+    /// Edges only: those in view drawn solid, those behind the part dashed.
     Wireframe,
 }
 
@@ -314,9 +326,12 @@ struct Targets {
 pub struct SceneRenderer {
     mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    /// Draws only the parts of edges that are behind a face.
+    hidden_pipeline: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
     mesh_bind: wgpu::BindGroup,
     line_bind: wgpu::BindGroup,
+    hidden_bind: wgpu::BindGroup,
     targets: Option<Targets>,
     texture_id: Option<egui::TextureId>,
     mesh: Option<(wgpu::Buffer, u32)>,
@@ -346,7 +361,7 @@ impl SceneRenderer {
         let line_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<LineVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Float32x2],
         };
         let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("mesh"),
@@ -368,7 +383,7 @@ impl SceneRenderer {
         let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("lines"),
             layout: None,
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_line"), buffers: &[Some(line_layout)], compilation_options: Default::default() },
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_line"), buffers: &[Some(line_layout.clone())], compilation_options: Default::default() },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_line"),
@@ -377,6 +392,23 @@ impl SceneRenderer {
             }),
             primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
             depth_stencil: depth(false, 0),
+            multisample,
+            multiview_mask: None,
+            cache: None,
+        });
+        let hidden_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hidden lines"),
+            layout: None,
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_line"), buffers: &[Some(line_layout)], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_line_hidden"),
+                targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            // The reverse of the usual test: draw where something nearer is already there.
+            depth_stencil: depth(false, 0).map(|d| wgpu::DepthStencilState { depth_compare: Some(wgpu::CompareFunction::Greater), ..d }),
             multisample,
             multiview_mask: None,
             cache: None,
@@ -394,8 +426,8 @@ impl SceneRenderer {
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
             })
         };
-        let (mesh_bind, line_bind) = (bind(&mesh_pipeline), bind(&line_pipeline));
-        Self { mesh_pipeline, line_pipeline, uniforms, mesh_bind, line_bind, targets: None, texture_id: None, mesh: None, edges: None, bounds: None }
+        let (mesh_bind, line_bind, hidden_bind) = (bind(&mesh_pipeline), bind(&line_pipeline), bind(&hidden_pipeline));
+        Self { mesh_pipeline, line_pipeline, hidden_pipeline, hidden_bind, uniforms, mesh_bind, line_bind, targets: None, texture_id: None, mesh: None, edges: None, bounds: None }
     }
 
     /// Replace the body being shown (or clear it).
@@ -418,10 +450,18 @@ impl SceneRenderer {
         self.mesh = Some((vertex_buffer, vertices.len() as u32));
 
         let mut lines = Vec::with_capacity(mesh.edges.len() * 3);
-        for pair in mesh.edges.chunks_exact(2) {
-            for corner in [[-1.0, 0.0], [1.0, 0.0], [1.0, 1.0], [-1.0, 0.0], [1.0, 1.0], [-1.0, 1.0]] {
-                lines.push(LineVertex { a: pair[0], b: pair[1], corner, color: crate::theme::edge() });
+        let (mut run, mut last_edge) = (0.0f32, None);
+        for (k, pair) in mesh.edges.chunks_exact(2).enumerate() {
+            // Length is counted along each edge of the body, starting again at the next edge.
+            let edge = mesh.edge_ids.get(k).copied();
+            if edge != last_edge {
+                (run, last_edge) = (0.0, edge);
             }
+            let end = run + Vec3::from(pair[0]).distance(Vec3::from(pair[1]));
+            for corner in [[-1.0, 0.0], [1.0, 0.0], [1.0, 1.0], [-1.0, 0.0], [1.0, 1.0], [-1.0, 1.0]] {
+                lines.push(LineVertex { a: pair[0], b: pair[1], corner, color: crate::theme::edge(), along: [run, end] });
+            }
+            run = end;
         }
         if !lines.is_empty() {
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("edges"), contents: bytemuck::cast_slice(&lines), usage: wgpu::BufferUsages::VERTEX });
@@ -485,10 +525,10 @@ impl SceneRenderer {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
             view: camera.view().to_cols_array_2d(),
             // Body edges fade with the body, so they are not mistaken for sketch lines.
-            viewport: [size[0] as f32, size[1] as f32, 1.4 * pixels_per_point, if presence < 1.0 { 0.28 } else { 1.0 }],
+            viewport: [size[0] as f32, size[1] as f32, 1.4 * pixels_per_point, if presence < 1.0 { 0.45 } else { 1.0 }],
             base_color: [0.0; 4],
             // z: draw faces flat in the background colour, so they only hide what is behind them.
-            highlight: [faces[0].map_or(-1.0, |f| f as f32), faces[1].map_or(-1.0, |f| f as f32), if display == Display::HiddenRemoved { 1.0 } else { 0.0 }, 0.0],
+            highlight: [faces[0].map_or(-1.0, |f| f as f32), faces[1].map_or(-1.0, |f| f as f32), if matches!(display, Display::HiddenRemoved | Display::Wireframe) { 1.0 } else { 0.0 }, 2.0 * camera.half_height() / size[1] as f32],
             hover_color: tint(crate::theme::accent(), 0.22),
             select_color: tint(crate::theme::accent(), 0.50),
         };
@@ -497,7 +537,7 @@ impl SceneRenderer {
         for k in 0..3 {
             // Faded, the body sits just off the background: a little lighter on the dark theme, a little darker on the light one.
             let floor = [bg.r(), bg.g(), bg.b()][k] as f32 / 255.0 * if crate::theme::is_dark() { 1.18 } else { 1.0 };
-            uniforms.base_color[k] = if display == Display::HiddenRemoved { [bg.r(), bg.g(), bg.b()][k] as f32 / 255.0 } else { floor + (crate::theme::body()[k] - floor) * presence };
+            uniforms.base_color[k] = if matches!(display, Display::HiddenRemoved | Display::Wireframe) { [bg.r(), bg.g(), bg.b()][k] as f32 / 255.0 } else { floor + (crate::theme::body()[k] - floor) * presence };
         }
         render.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
 
@@ -519,7 +559,7 @@ impl SceneRenderer {
                 }),
                 ..Default::default()
             });
-            if let (Some((vertices, count)), true) = (&self.mesh, display != Display::Wireframe) {
+            if let Some((vertices, count)) = &self.mesh {
                 pass.set_pipeline(&self.mesh_pipeline);
                 pass.set_bind_group(0, &self.mesh_bind, &[]);
                 pass.set_vertex_buffer(0, vertices.slice(..));
@@ -530,6 +570,11 @@ impl SceneRenderer {
                 pass.set_bind_group(0, &self.line_bind, &[]);
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..*count, 0..1);
+                if display == Display::Wireframe {
+                    pass.set_pipeline(&self.hidden_pipeline);
+                    pass.set_bind_group(0, &self.hidden_bind, &[]);
+                    pass.draw(0..*count, 0..1);
+                }
             }
         }
         render.queue.submit([encoder.finish()]);
