@@ -4,6 +4,7 @@ mod app;
 mod chat;
 mod ghost;
 mod markdown;
+mod picture;
 mod faces;
 mod sketch_ui;
 mod theme;

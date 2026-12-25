@@ -98,7 +98,7 @@ const MAX_ROUNDS: usize = 60;
 fn system(vision: bool) -> String {
     let mut text = tools::INSTRUCTIONS.to_string();
     if vision {
-        text.push_str("\nYou can see pictures. Call `look` after each block to check the part looks right, from more than one direction when it matters. When the person sends a drawing or photo, read the dimensions off it and model what it shows.");
+        text.push_str("\nYou can see pictures. Call `look` after each block to check the part looks right, from more than one direction when it matters. When the person sends a drawing or photo, model what it shows. Take dimensions written on it first. Where the message gives the picture's scale (millimetres per pixel), measure the rest off the picture with it and say which sizes you measured that way; without a scale, ask for one real size rather than guessing.");
     }
     text
 }

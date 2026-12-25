@@ -7,6 +7,7 @@
 //! elsewhere. Each change shows in the view at once and as a step in the chat;
 //! nothing is kept until the person says so.
 
+use crate::picture::{Picture, Scale};
 use crate::theme;
 use eframe::egui::{self, Align, Color32, Key, Layout, RichText, Stroke};
 use egui_phosphor::regular as icon;
@@ -119,7 +120,11 @@ pub struct Chat {
     keys: BTreeMap<String, Option<String>>,
     items: Vec<Item>,
     input: String,
-    attached: Vec<(String, String, String)>,
+    attached: Vec<Picture>,
+    /// The pictures that went with the latest message, to attach again if it is retried.
+    last_attached: Vec<Picture>,
+    /// The attached picture whose scale is being set, and the first point if one has been clicked.
+    scaling: Option<(usize, Option<[f32; 2]>)>,
     /// The pictures that went with the latest message, for agents that fetch them with a tool.
     sent_pictures: Vec<tools::Picture>,
     history: Vec<Msg>,
@@ -166,6 +171,8 @@ impl Chat {
             items: vec![],
             input: String::new(),
             attached: vec![],
+            last_attached: vec![],
+            scaling: None,
             sent_pictures: vec![],
             history: vec![],
             session: None,
@@ -434,8 +441,12 @@ impl Chat {
             parts.push(Part::Text(format!("(Selected in the app as this was sent: {what}.)")));
         }
         let images = self.attached.len();
-        self.sent_pictures = self.attached.iter().map(|(mime, data, _)| tools::Picture { mime: mime.clone(), data: data.clone() }).collect();
-        parts.extend(self.attached.drain(..).map(|(mime, data, _)| Part::Image { mime, data }));
+        self.scaling = None;
+        self.sent_pictures = self.attached.iter().map(|p| tools::Picture { mime: p.mime.clone(), data: p.data.clone() }).collect();
+        // Each picture's size, and its scale if the person set one, so sizes read off it are real.
+        parts.extend(self.attached.iter().enumerate().map(|(i, p)| Part::Text(p.note(i + 1))));
+        parts.extend(self.attached.iter().map(|p| Part::Image { mime: p.mime.clone(), data: p.data.clone() }));
+        self.last_attached = std::mem::take(&mut self.attached);
         self.items.push(Item::User { text, images, history_at: self.history.len() });
         self.history.push(Msg { assistant: false, parts });
         self.start(provider, model);
@@ -517,14 +528,13 @@ impl Chat {
         let Item::User { text, history_at, .. } = &self.items[at] else { return false };
         let (text, history_at) = (text.clone(), *history_at);
         let changed = self.decide(engine, false);
-        // The images sent with it are still in the conversation; keep them.
-        let images: Vec<Part> = self.history.get(history_at).map(|m| m.parts.iter().filter(|p| matches!(p, Part::Image { .. })).cloned().collect()).unwrap_or_default();
         self.history.truncate(history_at);
         self.items.truncate(at);
         self.carry.clear();
         self.session = None;
         self.plan.clear();
-        self.attached = images.into_iter().filter_map(|p| if let Part::Image { mime, data } = p { Some((mime, data, "image".to_string())) } else { None }).collect();
+        // The pictures that went with it, and their scales, go again.
+        self.attached = self.last_attached.clone();
         self.input = text;
         self.send();
         changed
@@ -931,15 +941,22 @@ impl Chat {
         if !self.attached.is_empty() {
             let mut remove = None;
             ui.horizontal_wrapped(|ui| {
-                for (i, (_, _, name)) in self.attached.iter().enumerate() {
-                    if ui.add(egui::Button::new(RichText::new(format!("{}  {}  {}", icon::IMAGE, short(name, 18), icon::X)).size(12.0))).on_hover_text("Click to remove").clicked() {
+                for (i, picture) in self.attached.iter().enumerate() {
+                    let scaled = picture.scale.map(|s| format!("  ·  1 px = {:.3} mm", s.mm_per_pixel())).unwrap_or_default();
+                    let chip = ui.add(egui::Button::new(RichText::new(format!("{}  {}{scaled}", if picture.scale.is_some() { icon::RULER } else { icon::IMAGE }, short(&picture.name, 16))).size(12.0)));
+                    if chip.on_hover_text(if picture.scale.is_some() { "Click to change its scale" } else { "Click to set its scale: mark two points and say how far apart they really are, so sizes read off the picture are right" }).clicked() {
+                        self.scaling = Some((i, None));
+                    }
+                    if ui.add(egui::Button::new(RichText::new(icon::X).size(11.0).color(theme::muted())).frame(false)).on_hover_text("Remove this picture").clicked() {
                         remove = Some(i);
                     }
                 }
             });
             if let Some(i) = remove {
                 self.attached.remove(i);
+                self.scaling = None;
             }
+            self.scale_window(ui.ctx());
             ui.add_space(4.0);
         }
         let running = self.running.is_some();
@@ -989,24 +1006,95 @@ impl Chat {
 
     fn attach(&mut self) {
         let Some(path) = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() else { return };
-        let mime = match path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase().as_str() {
-            "png" => "image/png",
-            "webp" => "image/webp",
-            "gif" => "image/gif",
-            _ => "image/jpeg",
-        };
-        match std::fs::read(&path) {
-            Ok(bytes) if bytes.len() <= 5_000_000 => {
-                use base64::Engine as _;
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "picture".into());
-                self.attached.push((mime.into(), base64::engine::general_purpose::STANDARD.encode(bytes), name));
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "picture".into());
+        match std::fs::read(&path).map_err(|e| format!("Could not read {name}: {e}")).and_then(|bytes| Picture::load(&name, &bytes)) {
+            Ok(picture) => {
+                self.attached.push(picture);
+                // Straight to its scale: a picture with one is worth far more to the assistant.
+                self.scaling = Some((self.attached.len() - 1, None));
             }
-            Ok(_) => self.items.push(Item::Info("That picture is over 5 MB. Shrink it and try again.".into())),
-            Err(e) => self.items.push(Item::Error(format!("Could not read the picture: {e}"))),
+            Err(e) => self.items.push(Item::Error(e)),
         }
     }
 
-pub fn demo(&mut self, settings: bool) {
+    /// The window for setting a picture's scale: click two points, type the real distance between them.
+    fn scale_window(&mut self, ctx: &egui::Context) {
+        let Some((index, first)) = self.scaling else { return };
+        let Some(picture) = self.attached.get_mut(index) else {
+            self.scaling = None;
+            return;
+        };
+        let texture = picture.texture(ctx);
+        let [w, h] = picture.size.map(|v| v as f32);
+        let room = ctx.content_rect().size() - egui::vec2(120.0, 240.0);
+        let zoom = (room.x / w).min(room.y / h).min(1.0).max(0.05);
+        let (mut open, mut done, mut first) = (true, false, first);
+        egui::Window::new(format!("Scale of {}", short(&picture.name, 40))).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            let step = match (first, &picture.scale) {
+                (None, None) => "Click one end of something whose real size you know.",
+                (Some(_), _) => "Now click its other end.",
+                (None, Some(_)) => "Type the real distance between the two points. Click the picture to mark them again.",
+            };
+            ui.label(RichText::new(step).color(theme::text()));
+            ui.add_space(4.0);
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(w, h) * zoom, egui::Sense::click());
+            ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            let to_screen = |p: [f32; 2]| rect.min + egui::vec2(p[0], p[1]) * zoom;
+            if let Some(at) = response.interact_pointer_pos().filter(|_| response.clicked()) {
+                let p = [((at.x - rect.min.x) / zoom).clamp(0.0, w), ((at.y - rect.min.y) / zoom).clamp(0.0, h)];
+                match first.take() {
+                    None => {
+                        first = Some(p);
+                        picture.scale = None;
+                    }
+                    Some(a) if (a[0] - p[0]).hypot(a[1] - p[1]) > 2.0 => picture.scale = Some(Scale { a, b: p, mm: 100.0 }),
+                    Some(a) => first = Some(a),
+                }
+            }
+            // The marks: a line with a ring at each end, dark with a light edge so it shows on any picture.
+            let ring = |at: egui::Pos2| {
+                ui.painter().circle_stroke(at, 6.0, Stroke::new(3.0, Color32::WHITE));
+                ui.painter().circle_stroke(at, 6.0, Stroke::new(1.5, theme::accent()));
+            };
+            if let Some(a) = first {
+                ring(to_screen(a));
+                if let Some(hover) = response.hover_pos() {
+                    ui.painter().line_segment([to_screen(a), hover], Stroke::new(1.5, theme::accent()));
+                }
+                ui.ctx().request_repaint();
+            }
+            if let Some(scale) = &picture.scale {
+                ui.painter().line_segment([to_screen(scale.a), to_screen(scale.b)], Stroke::new(4.0, Color32::WHITE));
+                ui.painter().line_segment([to_screen(scale.a), to_screen(scale.b)], Stroke::new(2.0, theme::accent()));
+                ring(to_screen(scale.a));
+                ring(to_screen(scale.b));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if let Some(scale) = &mut picture.scale {
+                    ui.label("These two points are");
+                    let field = ui.add(egui::DragValue::new(&mut scale.mm).speed(0.5).range(0.001..=1.0e6).suffix(" mm").custom_formatter(|v, _| crate::sketch_ui::format_value(v)).custom_parser(crate::sketch_ui::parse_value).update_while_editing(false).min_size(egui::vec2(96.0, theme::HIT)));
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        done = true;
+                    }
+                    ui.label("apart");
+                    ui.label(RichText::new(format!("·  1 px = {:.3} mm  ·  the picture is about {} × {} mm", scale.mm_per_pixel(), crate::sketch_ui::format_value((w as f64 * scale.mm_per_pixel()).round()), crate::sketch_ui::format_value((h as f64 * scale.mm_per_pixel()).round()))).color(theme::muted()));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new("Done").color(theme::on_accent())).fill(theme::accent())).clicked() {
+                        done = true;
+                    }
+                    if picture.scale.is_some() && ui.button("No scale").on_hover_text("Send the picture without a scale").clicked() {
+                        picture.scale = None;
+                        first = None;
+                    }
+                });
+            });
+        });
+        self.scaling = (open && !done).then_some((index, first));
+    }
+
+    pub fn demo(&mut self, settings: bool) {
         self.open = true;
         self.show_settings = settings;
         self.settings.vision = true;
@@ -1024,6 +1112,27 @@ pub fn demo(&mut self, settings: bool) {
             Item::Assistant("The wall now has **two windows**, 16 × 28 mm each, which saves about *12%* of the material.\n\nFor printing:\n- lay it on its side (`+z` up): the tube and windows then need no support\n- the plate holes will bridge at 6 mm".into()),
         ];
         self.review = Some(Review { checkpoint: 0, changes: 3 });
+        if settings {
+            // For a picture of the scale window: a made-up drawing with its scale set.
+            let mut drawing = image::RgbImage::from_pixel(900, 600, image::Rgb([250, 250, 247]));
+            for (x0, y0, x1, y1) in [(150u32, 150u32, 750u32, 153u32), (150, 450, 750, 453), (150, 150, 153, 453), (747, 150, 750, 453), (150, 500, 750, 502)] {
+                for x in x0..x1 {
+                    for y in y0..y1 {
+                        drawing.put_pixel(x, y, image::Rgb([40, 44, 52]));
+                    }
+                }
+            }
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            let _ = image::DynamicImage::ImageRgb8(drawing).write_to(&mut bytes, image::ImageFormat::Png);
+            if let Ok(mut picture) = Picture::load("bracket drawing.png", bytes.get_ref()) {
+                picture.scale = Some(Scale { a: [150.0, 501.0], b: [750.0, 501.0], mm: 120.0 });
+                self.attached = vec![picture];
+                self.scaling = Some((0, None));
+                self.show_settings = false;
+                self.review = None;
+                return;
+            }
+        }
         let (notes, _) = channel();
         let (_, events) = channel();
         self.running = Some(Running { stop: Arc::new(AtomicBool::new(false)), notes, events });

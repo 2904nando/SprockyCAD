@@ -41,6 +41,11 @@ Ctrl/Cmd+J, closes and reopens it, and the app remembers which you left it.
 - **Review.** Nothing is kept until you press Keep; Discard puts the part back
   as it was before the assistant started. Kept changes are one undo step.
   "Try again" under your message discards the attempt and asks afresh.
+- **Scale of a picture.** When you attach a picture, a window asks for its
+  scale: click the two ends of something whose size you know and type the
+  real distance. The assistant is told the millimetres per pixel, so sizes
+  it reads off a photo are real. Large pictures are shrunk to 1600 px on
+  their long side before sending.
 - **Pictures** (the eye). When on, the assistant looks at the part to check
   its work, and you can attach a drawing or photo for it to model from. It
   needs a model that accepts images and uses more of your allowance.
