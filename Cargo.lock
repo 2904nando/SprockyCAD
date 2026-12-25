@@ -2907,7 +2907,7 @@ dependencies = [
 
 [[package]]
 name = "sprocky-ai"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "keyring",
@@ -2920,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "sprocky-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "bytemuck",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "sprocky-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "self-replace",
  "serde",
@@ -2955,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "sprocky-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "sprocky-occt"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cadrum",
  "serde_json",
