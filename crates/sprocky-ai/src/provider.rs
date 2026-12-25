@@ -390,6 +390,26 @@ pub fn models(provider: &Provider, key: Option<&str>) -> Result<Vec<String>, Str
     Ok(names)
 }
 
+/// Where Claude Code is, and the PATH to start it with. An app opened from the Dock
+/// or Start menu does not get the terminal's PATH, so the usual install places are
+/// searched and added (Claude Code may itself need `node` from one of them).
+fn claude_program() -> (std::path::PathBuf, std::ffi::OsString) {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from).unwrap_or_default();
+    let mut places: Vec<std::path::PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for extra in [home.join(".local/bin"), home.join(".claude/local"), home.join(".npm-global/bin"), home.join(".bun/bin"), home.join(".volta/bin"), "/opt/homebrew/bin".into(), "/usr/local/bin".into(), home.join("AppData/Roaming/npm")] {
+        if !places.contains(&extra) {
+            places.push(extra);
+        }
+    }
+    let path = std::env::join_paths(&places).unwrap_or_default();
+    if let Some(set) = std::env::var_os("SPROCKY_CLAUDE") {
+        return (set.into(), path);
+    }
+    let names: &[&str] = if cfg!(windows) { &["claude.exe", "claude.cmd"] } else { &["claude"] };
+    let found = places.iter().flat_map(|dir| names.iter().map(move |n| dir.join(n))).find(|p| p.is_file());
+    (found.unwrap_or_else(|| "claude".into()), path)
+}
+
 /// The name Claude Code gives a SprockyCAD tool.
 fn mcp_name(tool: &str) -> String {
     format!("mcp__sprocky__{tool}")
@@ -409,7 +429,9 @@ fn claude_code(turn: Turn, notes: &Receiver<String>, stop: &AtomicBool, emit: &m
     let mut history = turn.history.clone();
     loop {
         let servers = json!({"mcpServers": {"sprocky": {"command": turn.exe, "args": ["mcp", "--from", "chat"]}}}).to_string();
-        let mut command = std::process::Command::new(std::env::var("SPROCKY_CLAUDE").unwrap_or_else(|_| "claude".into()));
+        let (program, path) = claude_program();
+        let mut command = std::process::Command::new(program);
+        command.env("PATH", path);
         command.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config", "--mcp-config", &servers, "--append-system-prompt", &system(turn.vision)]);
         command.arg("--tools").arg("");
         command.arg("--allowedTools").arg(tools::tools(turn.vision).iter().map(|t| mcp_name(t.name)).collect::<Vec<_>>().join(","));

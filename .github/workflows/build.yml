@@ -84,6 +84,23 @@ jobs:
           if command -v sha256sum >/dev/null; then sha256sum "$name" > "$name.sha256"; else shasum -a 256 "$name" > "$name.sha256"; fi
           cat "$name.sha256"
 
+      # A double-click installer for each platform. If one cannot be made, the plain
+      # program above is still published, so `sprocky update` never depends on this.
+      - name: Installer
+        continue-on-error: true
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          bin="target/${{ matrix.target }}/release/sprocky"
+          case "${{ matrix.target }}" in
+            *apple*) packaging/macos.sh "$bin" "${{ matrix.target }}" "$version" dist ;;
+            *linux*) packaging/linux.sh "$bin" dist ;;
+            *windows*)
+              choco install innosetup -y --no-progress
+              "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "//DVersion=$version" "//DBin=$(cygpath -w "$bin.exe")" "//DOut=$(cygpath -w "$PWD/dist")" packaging/windows.iss ;;
+          esac
+          ls -la dist
+
       - uses: actions/upload-artifact@v4
         with:
           name: sprocky-${{ matrix.target }}

@@ -23,7 +23,13 @@ pub fn write_png(path: &std::path::Path, image: &egui::ColorImage) {
 
 pub fn run() -> Result<(), String> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("SprockyCAD").with_inner_size([1440.0, 900.0]).with_min_inner_size([960.0, 600.0]),
+        viewport: {
+            let window = egui::ViewportBuilder::default().with_title("SprockyCAD").with_app_id("sprockycad").with_inner_size([1440.0, 900.0]).with_min_inner_size([960.0, 600.0]);
+            match eframe::icon_data::from_png_bytes(include_bytes!("../../../packaging/icon-256.png")) {
+                Ok(icon) => window.with_icon(std::sync::Arc::new(icon)),
+                Err(_) => window,
+            }
+        },
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };

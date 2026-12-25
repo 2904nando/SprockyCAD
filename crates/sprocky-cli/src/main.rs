@@ -43,8 +43,31 @@ fn finish(result: Result<(), String>) -> ExitCode {
     }
 }
 
+/// Opened from the Start menu or a shortcut, Windows gives a console program a
+/// console window of its own. Let it go, so only the app's window shows. In a
+/// terminal the console is shared with the shell, and is left alone.
+#[cfg(windows)]
+fn drop_own_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut list = [0u32; 2];
+    // SAFETY: the buffer holds two ids and its length is passed; both calls are plain Win32 with no other preconditions.
+    unsafe {
+        if GetConsoleProcessList(list.as_mut_ptr(), 2) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.is_empty() {
+        drop_own_console();
+    }
     let mut engine = Engine::new(OcctKernel);
 
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
