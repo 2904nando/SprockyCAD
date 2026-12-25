@@ -1,7 +1,7 @@
 # AI in SprockyCAD
 
 Every agent, whichever model runs it and however it connects, works on a part
-through the same five tools:
+through the same few tools:
 
 | Tool | What it does |
 |---|---|
@@ -10,6 +10,7 @@ through the same five tools:
 | `plan` | The agent says which building blocks it will make the part from. Shown as a checklist. |
 | `apply` | Runs modelling commands in order; stops at the first that fails. A failed command changes nothing. |
 | `look` | A picture of the part, for models that accept images. |
+| `attachments` | The drawings or photos the person attached, for agents that cannot be sent pictures directly (Claude Code). |
 
 ## The assistant (in the app)
 
@@ -42,7 +43,8 @@ Open it with the sparkle button at the top right, or Ctrl/Cmd+J.
 Settings → "Use my Claude Code" adds a provider that runs the `claude`
 program installed and signed in on your computer. SprockyCAD starts it with
 none of its own tools (no files, shell or web) and only the five part tools,
-and never sees your login. Pictures are not sent this way. Anthropic's terms
+and never sees your login. With pictures on, it looks at the part and at
+what you attach by calling tools for them. Anthropic's terms
 for using a subscription outside its own apps have changed more than once;
 check that they allow this for you.
 

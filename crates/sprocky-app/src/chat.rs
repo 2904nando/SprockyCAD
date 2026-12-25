@@ -22,7 +22,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 pub const WIDTH: f32 = 348.0;
-const CLAUDE_CODE: &str = "Claude Code (this computer)";
+const CLAUDE_CODE: &str = "Claude Code";
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Settings {
@@ -107,6 +107,8 @@ pub struct Chat {
     items: Vec<Item>,
     input: String,
     attached: Vec<(String, String, String)>,
+    /// The pictures that went with the latest message, for agents that fetch them with a tool.
+    sent_pictures: Vec<tools::Picture>,
     history: Vec<Msg>,
     session: Option<String>,
     /// Things to tell the agent with the next message (what the person undid, say).
@@ -131,6 +133,10 @@ pub struct Chat {
 impl Chat {
     pub fn new(ctx: &egui::Context) -> Self {
         let settings: Settings = settings_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut settings = settings;
+        for provider in settings.providers.iter_mut().filter(|p| p.kind == Kind::ClaudeCode) {
+            provider.name = CLAUDE_CODE.into();
+        }
         let (request_sender, requests) = channel();
         // Agents started elsewhere (and Claude Code, which the chat starts) reach the part through this.
         let wake = ctx.clone();
@@ -143,6 +149,7 @@ impl Chat {
             items: vec![],
             input: String::new(),
             attached: vec![],
+            sent_pictures: vec![],
             history: vec![],
             session: None,
             carry: vec![],
@@ -339,7 +346,13 @@ impl Chat {
                         break;
                     }
                 }
-                ToolResult { ok, text: Value::Array(results).to_string(), image: None }
+                ToolResult { ok, text: Value::Array(results).to_string(), pictures: vec![] }
+            }
+            "attachments" => {
+                let pictures = self.sent_pictures.clone();
+                let result = if pictures.is_empty() { ToolResult::ok("The person attached no pictures to their latest message.") } else { ToolResult { ok: true, text: format!("{} from the person.", count(pictures.len(), "picture")), pictures } };
+                self.items.push(Item::Step(quiet("Looked at your pictures", &result)));
+                result
             }
             tool => {
                 let result = tools::run(engine, Reach::Model, tool, &request.args);
@@ -386,6 +399,7 @@ impl Chat {
         let mut parts: Vec<Part> = self.carry.drain(..).map(Part::Text).collect();
         parts.push(Part::Text(text.clone()));
         let images = self.attached.len();
+        self.sent_pictures = self.attached.iter().map(|(mime, data, _)| tools::Picture { mime: mime.clone(), data: data.clone() }).collect();
         parts.extend(self.attached.drain(..).map(|(mime, data, _)| Part::Image { mime, data }));
         self.items.push(Item::User { text, images, history_at: self.history.len() });
         self.history.push(Msg { assistant: false, parts });
@@ -539,8 +553,7 @@ impl Chat {
                         }
                         Item::Assistant(text) => {
                             ui.add_space(2.0);
-                            ui.label(RichText::new(text.trim_end()).color(theme::text()));
-                            ui.add_space(4.0);
+                            crate::markdown::show(ui, text.trim_end());
                         }
                         Item::Step(step) => {
                             if step_card(ui, step, self.running.is_some() && index + 1 == self.items.len()) {
@@ -638,7 +651,7 @@ impl Chat {
             ui.spacing_mut().item_spacing.x = 4.0;
             let provider = self.provider();
             let before = self.settings.current;
-            egui::ComboBox::from_id_salt("provider").width(118.0).selected_text(short(&provider.name, 16)).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("provider").width(118.0).selected_text(short(&provider.name, 14)).show_ui(ui, |ui| {
                 for (i, p) in self.settings.providers.iter().enumerate() {
                     ui.selectable_value(&mut self.settings.current, i, &p.name);
                 }
@@ -752,7 +765,7 @@ impl Chat {
             ui.add(egui::TextEdit::singleline(&mut provider.name).desired_width(f32::INFINITY));
             if provider.kind == Kind::ClaudeCode {
                 ui.add_space(4.0);
-                ui.label(RichText::new("Uses the `claude` program installed and signed in on this computer, with your own plan. SprockyCAD never sees your login. Claude Code gets the part tools only: no files, shell or web. Pictures are not sent this way. Experimental: Anthropic's terms for using a subscription outside its own apps have changed more than once, so check they allow this for you.").size(12.0).color(theme::muted()));
+                ui.label(RichText::new("Uses the `claude` program installed and signed in on this computer, with your own plan. SprockyCAD never sees your login. Claude Code gets the part tools only: no files, shell or web. Experimental: Anthropic's terms for using a subscription outside its own apps have changed more than once, so check they allow this for you.").size(12.0).color(theme::muted()));
             } else {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -883,7 +896,7 @@ impl Chat {
             let enter = field.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if self.settings.vision && self.provider().kind != Kind::ClaudeCode {
+                if self.settings.vision {
                     if ui.add(egui::Button::new(RichText::new(icon::PAPERCLIP).size(15.0).color(theme::muted())).frame(false)).on_hover_text("Attach a drawing or photo for the assistant to model from").clicked() {
                         self.attach();
                     }
@@ -943,7 +956,7 @@ impl Chat {
             Item::Note { text: "make the holes 14 instead".into(), delivered: true },
             step("Added cut “Mounting holes”", "20.9 cm³ · 60 × 40 × 10 mm", true, Some(2)),
             step("Added fillet “Rounded corners”", "No edge at that point. Give a point on the edge itself.", false, None),
-            Item::Assistant("That point missed the edge; trying the corner edges by their midpoints.".into()),
+            Item::Assistant("That point missed the edge.\n\nI chose a **6 mm thickness** instead of 12 mm:\n- leaves *4 mm* around each hole\n- `Base plate` is unchanged".into()),
         ];
         self.review = Some(Review { checkpoint: 0, changes: 3 });
         let (notes, _) = channel();
@@ -1218,6 +1231,13 @@ mod tests {
         assert_eq!(engine.features().len(), 2, "only the agent's work is gone");
         assert!(steps(&chat).iter().filter(|s| s.1).all(|s| s.2));
         assert!(chat.carry[0].contains("discarded"));
+
+        // An agent that cannot be sent pictures fetches the ones attached to the latest message.
+        let (none, _) = call(&mut chat, &mut engine, "chat", "attachments", json!({}));
+        assert!(none.ok && none.pictures.is_empty());
+        chat.sent_pictures = vec![tools::Picture { mime: "image/jpeg".into(), data: "AAAA".into() }];
+        let (some, changed) = call(&mut chat, &mut engine, "chat", "attachments", json!({}));
+        assert!(!changed && some.pictures == chat.sent_pictures);
 
         // While the person is mid-edit, calls wait their turn.
         let (reply, answer) = channel();

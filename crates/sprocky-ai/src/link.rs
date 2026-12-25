@@ -6,7 +6,6 @@
 //! line per tool call and gets one line back.
 
 use crate::tools::{Host, ToolResult};
-use base64::Engine as _;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -86,8 +85,8 @@ pub fn listen(requests: Sender<Request>, wake: impl Fn() + Send + Sync + 'static
                     }
                     wake();
                     let Ok(result) = answer.recv() else { break };
-                    let image = result.image.map(|png| base64::engine::general_purpose::STANDARD.encode(png));
-                    if writeln!(writing, "{}", json!({"ok": result.ok, "text": result.text, "image": image})).is_err() {
+                    let pictures: Vec<Value> = result.pictures.iter().map(|p| json!([p.mime, p.data])).collect();
+                    if writeln!(writing, "{}", json!({"ok": result.ok, "text": result.text, "pictures": pictures})).is_err() {
                         break;
                     }
                 }
@@ -150,7 +149,7 @@ impl Host for LinkHost {
         ToolResult {
             ok: answer.get("ok").and_then(Value::as_bool).unwrap_or(false),
             text: answer.get("text").and_then(Value::as_str).unwrap_or_default().to_string(),
-            image: answer.get("image").and_then(Value::as_str).and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()),
+            pictures: answer["pictures"].as_array().into_iter().flatten().filter_map(|p| Some(crate::tools::Picture { mime: p[0].as_str()?.to_string(), data: p[1].as_str()?.to_string() })).collect(),
         }
     }
 }

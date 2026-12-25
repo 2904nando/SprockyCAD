@@ -6,7 +6,6 @@
 //! and sends the results back, until the model stops asking.
 
 use crate::tools::{self, Host};
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -140,7 +139,7 @@ pub fn run(turn: Turn, host: &mut dyn Host, notes: &Receiver<String>, stop: &Ato
         for (id, name, args) in calls {
             // Every tool call must be answered, even after a stop, or the conversation cannot continue later.
             let result = if stop.load(Ordering::Relaxed) { tools::ToolResult::failed("The person stopped the work before this ran.") } else { host.call(&name, &args) };
-            let image = result.image.filter(|_| turn.vision).map(|png| base64::engine::general_purpose::STANDARD.encode(png));
+            let image = result.pictures.into_iter().next().filter(|_| turn.vision).map(|p| p.data);
             results.push(Part::ToolResult { id, ok: result.ok, text: result.text, image });
         }
         for note in notes.try_iter() {
@@ -150,6 +149,11 @@ pub fn run(turn: Turn, host: &mut dyn Host, notes: &Receiver<String>, stop: &Ato
         history.push(Msg { assistant: false, parts: results });
     }
     Ok(Outcome { history, session: None })
+}
+
+/// The tools sent to an API provider. Attached pictures travel inside the message there, so `attachments` is left out.
+fn offered(vision: bool) -> Vec<tools::Tool> {
+    tools::tools(vision).into_iter().filter(|t| t.name != "attachments").collect()
 }
 
 fn agent() -> ureq::Agent {
@@ -248,7 +252,7 @@ pub fn anthropic_body(turn: &Turn, history: &[Msg]) -> Value {
         "stream": true,
         "system": system(turn.vision),
         "messages": messages,
-        "tools": tools::tools(turn.vision).iter().map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.schema})).collect::<Vec<_>>(),
+        "tools": offered(turn.vision).iter().map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.schema})).collect::<Vec<_>>(),
     })
 }
 
@@ -326,7 +330,7 @@ pub fn openai_body(turn: &Turn, history: &[Msg]) -> Value {
         "model": turn.model,
         "stream": true,
         "messages": messages,
-        "tools": tools::tools(turn.vision).iter().map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}})).collect::<Vec<_>>(),
+        "tools": offered(turn.vision).iter().map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}})).collect::<Vec<_>>(),
     })
 }
 
@@ -397,13 +401,18 @@ fn mcp_name(tool: &str) -> String {
 fn claude_code(turn: Turn, notes: &Receiver<String>, stop: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Result<Outcome, String> {
     let mut session = turn.session.clone();
     let mut prompt: String = turn.history.last().map(|m| m.parts.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect::<Vec<_>>().join("\n\n")).unwrap_or_default();
+    // Pictures cannot ride along with the prompt; Claude Code fetches them with a tool instead.
+    let attached = turn.history.last().map_or(0, |m| m.parts.iter().filter(|p| matches!(p, Part::Image { .. })).count());
+    if turn.vision && attached > 0 {
+        prompt.push_str(&format!("\n\n(The person attached {attached} picture{} to this message. Call `attachments` to see {}.)", if attached == 1 { "" } else { "s" }, if attached == 1 { "it" } else { "them" }));
+    }
     let mut history = turn.history.clone();
     loop {
         let servers = json!({"mcpServers": {"sprocky": {"command": turn.exe, "args": ["mcp", "--from", "chat"]}}}).to_string();
         let mut command = std::process::Command::new(std::env::var("SPROCKY_CLAUDE").unwrap_or_else(|_| "claude".into()));
-        command.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config", "--mcp-config", &servers, "--append-system-prompt", &system(false)]);
+        command.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config", "--mcp-config", &servers, "--append-system-prompt", &system(turn.vision)]);
         command.arg("--tools").arg("");
-        command.arg("--allowedTools").arg(tools::tools(false).iter().map(|t| mcp_name(t.name)).collect::<Vec<_>>().join(","));
+        command.arg("--allowedTools").arg(tools::tools(turn.vision).iter().map(|t| mcp_name(t.name)).collect::<Vec<_>>().join(","));
         if !turn.model.is_empty() && turn.model != "default" {
             command.args(["--model", &turn.model]);
         }

@@ -43,6 +43,7 @@ pub fn tools(with_look: bool) -> Vec<Tool> {
         },
     ];
     if with_look {
+        all.push(attachments());
         all.push(Tool {
             name: "look",
             description: "A picture of the part, to check that it looks right. `view` is the direction to look from, e.g. [1,1,1]; leave it out for the usual three-quarter view.",
@@ -52,20 +53,39 @@ pub fn tools(with_look: bool) -> Vec<Tool> {
     all
 }
 
-/// What a tool gave back: text for the model, and for `look`, a PNG.
+/// A picture, base64 encoded, with its type (`image/png`…).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picture {
+    pub mime: String,
+    pub data: String,
+}
+
+impl Picture {
+    pub fn png(bytes: &[u8]) -> Self {
+        use base64::Engine as _;
+        Self { mime: "image/png".into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) }
+    }
+}
+
+/// For agents that cannot be sent pictures directly: the way to see what the person attached.
+fn attachments() -> Tool {
+    Tool { name: "attachments", description: "The drawings or photos the person attached to their latest message. Call it when they mention a picture, drawing, sketch or photo.", schema: json!({"type": "object", "properties": {}}) }
+}
+
+/// What a tool gave back: text for the model, and any pictures.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolResult {
     pub ok: bool,
     pub text: String,
-    pub image: Option<Vec<u8>>,
+    pub pictures: Vec<Picture>,
 }
 
 impl ToolResult {
     pub fn ok(text: impl Into<String>) -> Self {
-        Self { ok: true, text: text.into(), image: None }
+        Self { ok: true, text: text.into(), pictures: vec![] }
     }
     pub fn failed(text: impl Into<String>) -> Self {
-        Self { ok: false, text: text.into(), image: None }
+        Self { ok: false, text: text.into(), pictures: vec![] }
     }
 }
 
@@ -116,7 +136,7 @@ pub fn run<K: Kernel>(engine: &mut Engine<K>, reach: Reach, tool: &str, args: &V
                     break;
                 }
             }
-            ToolResult { ok, text: Value::Array(results).to_string(), image: None }
+            ToolResult { ok, text: Value::Array(results).to_string(), pictures: vec![] }
         }
         "look" => {
             let view = args.get("view").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok());
@@ -125,11 +145,13 @@ pub fn run<K: Kernel>(engine: &mut Engine<K>, reach: Reach, tool: &str, args: &V
             let image = std::fs::read(&path).ok();
             let _ = std::fs::remove_file(&path);
             match (response.error, image) {
-                (None, Some(png)) => ToolResult { ok: true, text: "A picture of the part.".into(), image: Some(png) },
+                (None, Some(png)) => ToolResult { ok: true, text: "A picture of the part.".into(), pictures: vec![Picture::png(&png)] },
                 (Some(e), _) => ToolResult::failed(format!("{} {}", e.message, e.hint.unwrap_or_default())),
                 _ => ToolResult::failed("Could not draw the part."),
             }
         }
+        // Only the app has anything the person attached.
+        "attachments" => ToolResult::ok("The person attached no pictures."),
         other => ToolResult::failed(format!("There is no tool called `{other}`.")),
     }
 }

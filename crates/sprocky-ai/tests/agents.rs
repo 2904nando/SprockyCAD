@@ -32,7 +32,7 @@ fn tools_build_a_part_and_refuse_what_is_out_of_reach() {
     let part: Value = serde_json::from_str(&tools::run(&mut engine, Reach::Model, "get_part", &json!({})).text).unwrap();
     assert_eq!(part["features"].as_array().unwrap().len(), 2);
     let picture = tools::run(&mut engine, Reach::Model, "look", &json!({"view": [1, 1, 1]}));
-    assert!(picture.ok && picture.image.is_some_and(|png| png.starts_with(b"\x89PNG")));
+    assert!(picture.ok && picture.pictures.len() == 1 && picture.pictures[0].mime == "image/png" && picture.pictures[0].data.starts_with("iVBOR"));
     assert!(tools::run(&mut engine, Reach::Model, "guide", &json!({})).text.contains("extrude"));
 
     // A failing command stops the list, says why, and leaves the part as it was.
@@ -77,7 +77,7 @@ fn the_mcp_server_speaks_the_protocol() {
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(replies[0]["result"]["serverInfo"]["name"], "sprocky");
     let names: Vec<&str> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["guide", "get_part", "plan", "apply", "look"]);
+    assert_eq!(names, ["guide", "get_part", "plan", "apply", "attachments", "look"]);
     assert!(replies[1]["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object"));
     assert_eq!(replies[2]["result"]["isError"], false);
     assert_eq!(replies[3]["result"]["content"][1]["mimeType"], "image/png");
@@ -108,7 +108,7 @@ fn an_agent_elsewhere_reaches_the_app_through_the_link() {
     let mut agent = link::LinkHost::connect("Claude Code").expect("the app is listening");
     assert!(agent.call("apply", &json!({"commands": plate()})).ok);
     let picture = agent.call("look", &json!({}));
-    assert!(picture.image.is_some_and(|png| png.starts_with(b"\x89PNG")), "pictures cross the link");
+    assert!(picture.pictures.first().is_some_and(|p| p.data.starts_with("iVBOR")), "pictures cross the link");
     assert_eq!(app.join().unwrap(), (2, vec!["Claude Code".to_string(), "Claude Code".to_string()]));
 
     // Without the password nothing is carried out.
@@ -159,7 +159,7 @@ impl Host for Recorder {
     fn call(&mut self, tool: &str, args: &Value) -> ToolResult {
         self.0.push((tool.to_string(), args.clone()));
         if tool == "look" {
-            ToolResult { ok: true, text: "A picture of the part.".into(), image: Some(b"\x89PNG fake".to_vec()) }
+            ToolResult { ok: true, text: "A picture of the part.".into(), pictures: vec![tools::Picture::png(b"\x89PNG fake")] }
         } else {
             ToolResult::ok(format!("did {tool}"))
         }
@@ -223,7 +223,8 @@ fn anthropic_turn_streams_text_runs_tools_and_carries_notes() {
     assert!(seen[0].0.to_lowercase().contains("x-api-key: sk-test") && seen[0].0.starts_with("POST /v1/messages"));
     let (first, second) = (&seen[0].1, &seen[1].1);
     assert_eq!((first["model"].as_str(), first["stream"].as_bool()), (Some("some-model"), Some(true)));
-    assert_eq!(first["tools"].as_array().unwrap().len(), 5, "with pictures on, `look` is offered");
+    assert_eq!(first["tools"].as_array().unwrap().len(), 5, "with pictures on, `look` is offered; attached pictures go in the message itself");
+    assert_eq!(first["tools"][4]["name"], "look");
     assert_eq!(first["messages"][0]["content"][1]["source"]["media_type"], "image/jpeg");
     // The second request carries the tool calls, their results (with the picture), and the note.
     assert_eq!(second["messages"][1]["content"][1]["input"]["block"], 1);
@@ -319,7 +320,7 @@ fn claude_code_is_started_with_only_the_part_tools_and_its_stream_is_read() {
     .unwrap();
     assert_eq!(said, "Hello there.", "the text is shown once, as it streams");
     assert_eq!(outcome.session.as_deref(), Some("abc"));
-    assert_eq!(std::fs::read_to_string(dir.join("prompt")).unwrap(), "Make a plate");
+    assert_eq!(std::fs::read_to_string(dir.join("prompt")).unwrap(), "Make a plate", "with pictures off, the attached one is not mentioned");
     let args: Vec<String> = std::fs::read_to_string(dir.join("args")).unwrap().lines().map(str::to_string).collect();
     let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("{flag} missing")) + 1].clone();
     assert_eq!(after("--tools"), "", "none of Claude Code's own tools");
@@ -328,5 +329,14 @@ fn claude_code_is_started_with_only_the_part_tools_and_its_stream_is_read() {
     assert!(args.contains(&"--strict-mcp-config".to_string()));
     let servers: Value = serde_json::from_str(&after("--mcp-config")).unwrap();
     assert_eq!(servers["mcpServers"]["sprocky"]["args"], json!(["mcp", "--from", "chat"]));
+
+    // With pictures on it may also look at the part and fetch what the person attached, and is told there is something to fetch.
+    let mut t = turn(Kind::ClaudeCode, "", true);
+    t.model = "default".into();
+    provider::run(t, &mut Recorder(vec![]), &notes, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    let args: Vec<String> = std::fs::read_to_string(dir.join("args")).unwrap().lines().map(str::to_string).collect();
+    assert!(args.iter().any(|a| a.ends_with("mcp__sprocky__attachments,mcp__sprocky__look")) && !args.contains(&"--model".to_string()));
+    let prompt = std::fs::read_to_string(dir.join("prompt")).unwrap();
+    assert!(prompt.starts_with("Make a plate") && prompt.contains("attached 1 picture") && prompt.contains("`attachments`"), "{prompt}");
     let _ = std::fs::remove_dir_all(dir);
 }

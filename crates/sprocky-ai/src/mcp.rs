@@ -2,7 +2,6 @@
 //! Desktop can work on a part. One JSON-RPC message per line.
 
 use crate::tools::{self, Host};
-use base64::Engine as _;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
@@ -24,8 +23,8 @@ pub fn answer(host: &mut dyn Host, message: &Value) -> Option<Value> {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
             let result = host.call(name, params.get("arguments").unwrap_or(&json!({})));
             let mut content = vec![json!({"type": "text", "text": result.text})];
-            if let Some(png) = result.image {
-                content.push(json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(png), "mimeType": "image/png"}));
+            for picture in result.pictures {
+                content.push(json!({"type": "image", "data": picture.data, "mimeType": picture.mime}));
             }
             json!({"content": content, "isError": !result.ok})
         }
