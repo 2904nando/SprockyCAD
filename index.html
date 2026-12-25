@@ -70,7 +70,7 @@ footer{margin-top:88px;border-top:1px solid var(--line);padding:26px 0 40px;colo
   <div class="tag">Open source · GPL-3.0 · Windows · macOS · Linux</div>
   <h1>Parametric CAD that builds <em>with</em> you.</h1>
   <p class="lede">Sketch, dimension, extrude, cut and fillet in a clean, fast modeller. Or describe the part and watch an assistant build it feature by feature, with every step yours to review, change or undo.</p>
-  <div class="cta"><a class="btn solid" href="#install">Install</a><a class="btn line" href="https://github.com/2904nando/SprockyCAD">Source on GitHub</a></div>
+  <div class="cta"><a class="btn solid" href="#install">Download</a><a class="btn line" href="https://github.com/2904nando/SprockyCAD">Source on GitHub</a></div>
 </div>
 
 <figure class="shot"><img src="img/assistant.png" width="1440" height="900" alt="SprockyCAD with a bracket in the 3D view and the assistant panel listing building blocks and steps"><figcaption>A real part in the app. The conversation on the right is staged to show the panel.</figcaption></figure>
@@ -113,15 +113,20 @@ footer{margin-top:88px;border-top:1px solid var(--line);padding:26px 0 40px;colo
 
 <section id="install">
   <h2>Install</h2>
-  <p class="sub">One command. It downloads the newest build for your machine and checks its checksum; <code>sprocky update</code> keeps it current.</p>
-  <div class="os">macOS and Linux</div>
+  <p class="sub">Download for your computer, or use one command in a terminal. Either way, <code>sprocky update</code> keeps it current.</p>
+  <div class="cta" style="margin-bottom:10px">
+    <a class="btn solid" href="https://github.com/2904nando/SprockyCAD/releases/download/channel-main/SprockyCAD-macos-apple-silicon.dmg">macOS · Apple Silicon</a>
+    <a class="btn line" href="https://github.com/2904nando/SprockyCAD/releases/download/channel-main/SprockyCAD-macos-intel.dmg">macOS · Intel</a>
+    <a class="btn solid" href="https://github.com/2904nando/SprockyCAD/releases/download/channel-main/SprockyCAD-windows-x64-setup.exe">Windows</a>
+    <a class="btn solid" href="https://github.com/2904nando/SprockyCAD/releases/download/channel-main/SprockyCAD-linux-x86_64.AppImage">Linux · AppImage</a>
+    <a class="btn line" href="https://github.com/2904nando/SprockyCAD/releases/download/channel-main/SprockyCAD-linux-aarch64.AppImage">Linux · ARM</a>
+  </div>
+  <p class="sub" style="font-size:14px">The Mac app is not yet signed with an Apple Developer ID: the first time, right-click it and choose Open. On Linux, make the AppImage executable, then run it.</p>
+  <div class="os">Or in a terminal: macOS and Linux</div>
   <pre>curl -fsSL https://raw.githubusercontent.com/2904nando/SprockyCAD/main/install.sh | sh</pre>
   <div class="os">Windows (PowerShell)</div>
   <pre>irm https://raw.githubusercontent.com/2904nando/SprockyCAD/main/install.ps1 | iex</pre>
-  <div class="os">Then</div>
-  <pre>sprocky            # open the app
-sprocky update     # get the newest build</pre>
-  <div class="note"><b>Early days.</b> SprockyCAD is young and moving fast. Assemblies, drawings and simulation are not here yet. Bug reports are very welcome.</div>
+  <div class="note"><b>Early days.</b> SprockyCAD is young and moving fast. Assemblies and drawings are being built now; simulation is not planned yet. Bug reports are very welcome.</div>
 </section>
 
 <section>
