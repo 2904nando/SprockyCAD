@@ -22,6 +22,8 @@ pub struct FaceMap {
     pub triangle_face: Vec<u32>,
     pub faces: Vec<Face>,
     pub triangles: Vec<[Vec3; 3]>,
+    /// For each face, the group its triangles came from (the part, in an assembly).
+    pub face_group: Vec<u32>,
 }
 
 pub const CURVED: u32 = u32::MAX;
@@ -96,9 +98,15 @@ impl EdgeMap {
 
 impl FaceMap {
     pub fn build(mesh: &RenderMesh) -> Self {
+        Self::build_with(mesh, &[])
+    }
+
+    /// As `build`, but triangles in different groups never share a face, even in the same plane.
+    pub fn build_with(mesh: &RenderMesh, group: &[u32]) -> Self {
         let mut map = Self::default();
-        let mut by_plane: HashMap<(i32, i32, i32, i64), u32> = HashMap::new();
-        for tri in mesh.indices.chunks_exact(3) {
+        let mut by_plane: HashMap<(i32, i32, i32, i64, u32), u32> = HashMap::new();
+        for (index, tri) in mesh.indices.chunks_exact(3).enumerate() {
+            let owner = group.get(index).copied().unwrap_or(0);
             let p: Vec<Vec3> = tri.iter().map(|i| Vec3::from(mesh.positions[*i as usize])).collect();
             let n: Vec<Vec3> = tri.iter().map(|i| Vec3::from(mesh.normals[*i as usize]).normalize_or_zero()).collect();
             map.triangles.push([p[0], p[1], p[2]]);
@@ -111,9 +119,10 @@ impl FaceMap {
             }
             let normal = if geometric.dot(n[0]) < 0.0 { -geometric } else { geometric };
             let offset = normal.dot(p[0]);
-            let key = ((normal.x * 2000.0).round() as i32, (normal.y * 2000.0).round() as i32, (normal.z * 2000.0).round() as i32, (offset * 200.0).round() as i64);
+            let key = ((normal.x * 2000.0).round() as i32, (normal.y * 2000.0).round() as i32, (normal.z * 2000.0).round() as i32, (offset * 200.0).round() as i64, owner);
             let id = *by_plane.entry(key).or_insert_with(|| {
                 map.faces.push(Face { normal, offset });
+                map.face_group.push(owner);
                 map.faces.len() as u32 - 1
             });
             map.triangle_face.push(id);

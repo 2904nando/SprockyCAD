@@ -1,6 +1,7 @@
 //! The SprockyCAD desktop application. `run` opens the window and returns when it closes.
 
 mod app;
+mod assembly_ui;
 mod chat;
 mod ghost;
 mod markdown;

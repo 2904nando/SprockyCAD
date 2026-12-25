@@ -26,6 +26,8 @@ pub enum Action {
     Open,
     Save,
     SaveAs,
+    /// Start an assembly in a new tab.
+    NewAssembly,
     /// Work in a folder: its parts are listed and open as tabs.
     OpenFolder,
     CloseTab,
@@ -155,6 +157,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::Open,
     Action::Save,
     Action::SaveAs,
+    Action::NewAssembly,
     Action::OpenFolder,
     Action::CloseTab,
     Action::NextTab,
@@ -188,6 +191,7 @@ impl Action {
     fn info(self) -> (&'static str, &'static str) {
         match self {
             Action::New => (icon::FILE_PLUS, "New part"),
+            Action::NewAssembly => (icon::STACK, "New assembly"),
             Action::OpenFolder => (icon::FOLDER, "Open project folder…"),
             Action::CloseTab => (icon::X, "Close this tab"),
             Action::NextTab => (icon::ARROW_RIGHT, "Next tab"),
@@ -404,8 +408,11 @@ pub struct App {
     project: Option<PathBuf>,
     project_files: Vec<PathBuf>,
     project_listed: f64,
+    /// The tab on screen is an assembly, not a part.
+    assembly: Option<crate::assembly_ui::AssemblyDoc>,
     /// The open tabs are shown side by side.
     split: bool,
+    assembly_demo: bool,
     /// Steps of the side-by-side picture for the documentation still to do.
     split_demo: u8,
 }
@@ -423,6 +430,7 @@ struct Parked {
     last_distance: Option<f64>,
     expanded: std::collections::HashSet<String>,
     display: Display,
+    assembly: Option<crate::assembly_ui::AssemblyDoc>,
     /// Its own renderer, still holding the last picture drawn of it, and that picture's size.
     scene: Option<SceneRenderer>,
     pictured: [u32; 2],
@@ -430,7 +438,7 @@ struct Parked {
 
 fn tab_title(path: &Option<PathBuf>) -> String {
     let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
-    name.trim_end_matches(".json").trim_end_matches(".sprocky").to_string()
+    name.trim_end_matches(".json").trim_end_matches(".sprocky").trim_end_matches(".assembly").to_string()
 }
 
 impl App {
@@ -483,8 +491,10 @@ impl App {
             project: None,
             project_files: vec![],
             project_listed: f64::NEG_INFINITY,
+            assembly: None,
             split: false,
             split_demo: 0,
+            assembly_demo: false,
         }
     }
 
@@ -510,7 +520,28 @@ impl App {
         }
     }
 
+    /// Show the assembly on screen: every part where its mates put it.
+    fn refresh_assembly(&mut self) {
+        let Some(doc) = &mut self.assembly else { return };
+        let (mesh, owner) = doc.merged();
+        self.faces = mesh.as_ref().map(|m| FaceMap::build_with(m, &owner)).unwrap_or_default();
+        self.edges = mesh.as_ref().map(EdgeMap::build).unwrap_or_default();
+        self.hover_face = None;
+        self.selected_face = None;
+        self.hover_edge = None;
+        self.selected_edges.clear();
+        if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
+            scene.set_mesh(&render.device, mesh.as_ref(), &self.faces.triangle_face, &[]);
+            self.camera.scene = scene.bounds.unwrap_or((Vec3::ZERO, 100.0));
+        }
+        self.last_mesh = mesh;
+        self.scene_dirty = true;
+    }
+
     fn refresh_mesh(&mut self) {
+        if self.assembly.is_some() {
+            return self.refresh_assembly();
+        }
         let tolerance = self
             .engine
             .state()
@@ -601,6 +632,7 @@ impl App {
             last_distance: self.last_distance.take(),
             expanded: std::mem::take(&mut self.expanded),
             display: self.display,
+            assembly: self.assembly.take(),
             pictured: self.last_size,
             scene: {
                 let fresh = self.render.as_ref().map(|r| SceneRenderer::new(&r.device));
@@ -619,6 +651,7 @@ impl App {
         self.last_distance = doc.last_distance;
         self.expanded = doc.expanded;
         self.display = doc.display;
+        self.assembly = doc.assembly;
         if doc.scene.is_some() {
             self.scene = doc.scene;
         }
@@ -696,7 +729,26 @@ impl App {
         if self.path.as_ref() == Some(&path) {
             return;
         }
-        let blank = self.path.is_none() && !self.modified && self.engine.features().is_empty();
+        let blank = self.path.is_none() && !self.modified && self.engine.features().is_empty() && self.assembly.is_none();
+        if path.to_string_lossy().ends_with(".assembly.json") {
+            match crate::assembly_ui::AssemblyDoc::open(&path) {
+                Ok(doc) => {
+                    if !blank {
+                        if self.held_here().is_some() {
+                            return self.new_tab(); // says why not
+                        }
+                        self.new_tab();
+                    }
+                    self.assembly = Some(doc);
+                    self.path = Some(path);
+                    self.modified = false;
+                    self.refresh_mesh();
+                    self.fit(Some(iso_rotation()));
+                }
+                Err(e) => self.toast(ToastKind::Bad, format!("{}: {e}", tab_title(&Some(path))), None),
+            }
+            return;
+        }
         if !blank {
             if self.held_here().is_some() {
                 return self.new_tab(); // says why not
@@ -721,13 +773,13 @@ impl App {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for (i, tab) in self.tabs.iter().enumerate() {
-                let (path, modified) = match tab {
-                    Some(doc) => (&doc.path, doc.modified),
-                    None => (&self.path, self.modified),
+                let (path, modified, together) = match tab {
+                    Some(doc) => (&doc.path, doc.modified, doc.assembly.is_some()),
+                    None => (&self.path, self.modified, self.assembly.is_some()),
                 };
                 let on = i == active;
-                let title = tab_title(path);
-                let text = RichText::new(format!("{}  {}{}", icon::CUBE, title, if modified { "  •" } else { "" })).size(12.5).color(if on { theme::text() } else { theme::muted() });
+                let title = if together && path.is_none() { "New assembly".to_string() } else { tab_title(path) };
+                let text = RichText::new(format!("{}  {}{}", if together { icon::STACK } else { icon::CUBE }, title, if modified { "  •" } else { "" })).size(12.5).color(if on { theme::text() } else { theme::muted() });
                 let button = ui.add(egui::Button::new(text).fill(if on { theme::viewport() } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if on { theme::border() } else { Color32::TRANSPARENT })).min_size(egui::vec2(0.0, 24.0)));
                 let button = button.on_hover_text(path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Not saved yet".into()));
                 if button.clicked() {
@@ -740,6 +792,9 @@ impl App {
             }
             if ui.add(egui::Button::new(RichText::new(icon::PLUS).size(13.0).color(theme::muted())).frame(false)).on_hover_text("New part in a new tab").clicked() {
                 self.pending.push(Action::New);
+            }
+            if ui.add(egui::Button::new(RichText::new(format!("{}  Assembly", icon::STACK)).size(12.0).color(theme::muted())).frame(false)).on_hover_text("New assembly: put parts together with mates").clicked() {
+                self.pending.push(Action::NewAssembly);
             }
             if self.tabs.len() > 1 || self.split {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -849,10 +904,20 @@ impl App {
     // --- actions ----------------------------------------------------------------
 
     fn enabled(&self, action: Action) -> bool {
+        // An assembly has no features of its own: only files, tabs, the view and the assistant apply.
+        if let Some(doc) = &self.assembly {
+            return match action {
+                Action::Undo => doc.can_undo(),
+                Action::Save | Action::SaveAs => !doc.assembly.parts.is_empty(),
+                Action::New | Action::NewAssembly | Action::Open | Action::OpenFolder | Action::CloseTab | Action::ToggleSplit | Action::Palette | Action::ToggleChat | Action::ToggleTheme | Action::CycleDisplay | Action::Show(_) | Action::Fit | Action::ViewFront | Action::ViewTop | Action::ViewRight | Action::ViewIso => true,
+                Action::NextTab => self.tabs.len() > 1,
+                _ => false,
+            };
+        }
         let sketching = self.sketch.is_some();
         let busy = sketching || self.editing.is_some();
         match action {
-            Action::New | Action::Open | Action::OpenFolder | Action::CloseTab => !busy,
+            Action::New | Action::NewAssembly | Action::Open | Action::OpenFolder | Action::CloseTab => !busy,
             Action::NextTab => !busy && self.tabs.len() > 1,
             Action::ToggleSplit => self.tabs.len() > 1 || self.split,
             Action::Save | Action::SaveAs => !busy && !self.engine.features().is_empty(),
@@ -892,6 +957,41 @@ impl App {
         }
         match action {
             Action::New => self.new_tab(),
+            Action::NewAssembly => {
+                if self.held_here().is_none() {
+                    let folder = self.project.clone().or_else(|| self.path.as_ref().and_then(|p| p.parent().map(PathBuf::from))).unwrap_or_default();
+                    self.new_tab();
+                    self.assembly = Some(crate::assembly_ui::AssemblyDoc::new(folder));
+                    self.refresh_mesh();
+                } else {
+                    self.new_tab(); // says why not
+                }
+            }
+            Action::Save | Action::SaveAs if self.assembly.is_some() => {
+                let path = match (&self.path, action) {
+                    (Some(p), Action::Save) => Some(p.clone()),
+                    _ => rfd::FileDialog::new().add_filter("SprockyCAD assembly", &["json"]).set_file_name("assembly.assembly.json").set_directory(self.assembly.as_ref().map(|d| d.folder.clone()).unwrap_or_default()).save_file(),
+                };
+                if let (Some(path), Some(doc)) = (path, &mut self.assembly) {
+                    match doc.save(&path) {
+                        Ok(()) => {
+                            doc.folder = path.parent().map(PathBuf::from).unwrap_or_default();
+                            self.path = Some(path);
+                            self.modified = false;
+                            self.project_listed = f64::NEG_INFINITY;
+                            self.toast(ToastKind::Good, "Saved", None);
+                        }
+                        Err(e) => self.toast(ToastKind::Bad, e, None),
+                    }
+                }
+            }
+            Action::Undo if self.assembly.is_some() => {
+                if let Some(doc) = &mut self.assembly {
+                    doc.undo();
+                }
+                self.modified = true;
+                self.refresh_mesh();
+            }
             Action::Open => {
                 let mut dialog = rfd::FileDialog::new().add_filter("SprockyCAD part", &["json"]);
                 if let Some(folder) = &self.project {
@@ -1081,6 +1181,9 @@ impl App {
     }
 
     fn start_sketch(&mut self, feature_id: Option<String>, plane: Plane, geometry: SketchGeometry) {
+        if self.assembly.is_some() {
+            return; // sketches belong to parts
+        }
         match SketchSession::new(feature_id, plane, geometry) {
             Ok(mut session) => {
                 // The part's edges can be snapped to while sketching.
@@ -1698,6 +1801,18 @@ impl App {
     /// its arrow to reach the sketch.
     fn feature_tree(&mut self, ui: &mut egui::Ui) {
         self.project_list(ui);
+        if let Some(doc) = &mut self.assembly {
+            let parts = doc.assembly.parts.len();
+            if doc.ui(ui) {
+                self.modified = true;
+                let grew = self.assembly.as_ref().is_some_and(|d| d.assembly.parts.len() != parts);
+                self.refresh_mesh();
+                if grew {
+                    self.fit(Some(iso_rotation()));
+                }
+            }
+            return;
+        }
         let locked = self.sketch.is_some() || self.editing.is_some();
         ui.add_space(8.0);
         self.tree_hover_plane = None;
@@ -2390,6 +2505,11 @@ if open == Some(true) {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.add_space(4.0);
+            if let Some(doc) = &self.assembly {
+                let hint = if doc.assembly.parts.is_empty() { "Add parts on the left, then click a face or edge on one and on another to join them." } else { "Click a face or edge on one part, then on another, to mate them. Round edges stand for the centre of a hole or shaft." };
+                ui.label(RichText::new(hint).color(theme::muted()));
+                return;
+            }
             // Whatever is selected is measured, with nothing to switch on.
             if let (true, Some(measured)) = (self.sketch.is_none() && self.editing.is_none(), self.measurement()) {
                 ui.label(RichText::new(format!("{}  {measured}", icon::RULER)).color(theme::text()));
@@ -2505,7 +2625,7 @@ if open == Some(true) {
         self.origin_triad(ui, rect);
         self.view_controls(ui, rect);
         self.mode_banner(ui, rect);
-        if self.engine.features().is_empty() && !sketching && !self.plane_pick {
+        if self.engine.features().is_empty() && !sketching && !self.plane_pick && self.assembly.is_none() {
             self.welcome(ui, rect);
         }
     }
@@ -2831,7 +2951,7 @@ if open == Some(true) {
     /// at in the tree. `covered` means the body is in front of them at the pointer.
     /// Returns the plane under the pointer.
     fn planes(&mut self, ui: &mut egui::Ui, rect: Rect, response: &egui::Response, covered: bool) -> Option<usize> {
-        let visible = self.editing.is_none() && (self.plane_pick || !self.has_body() || self.selected_plane.is_some() || self.tree_hover_plane.is_some());
+        let visible = self.assembly.is_none() && self.editing.is_none() && (self.plane_pick || !self.has_body() || self.selected_plane.is_some() || self.tree_hover_plane.is_some());
         if !visible {
             self.hover_plane = None;
             return None;
@@ -3058,6 +3178,29 @@ if open == Some(true) {
                 self.new_tab();
                 self.switch_tab(0);
             }
+            "assembly" | "assembled" => {
+                // Two parts saved to a folder, put together and half mated, for a picture.
+                let dir = std::env::temp_dir().join("sprocky-assembly-demo");
+                let _ = std::fs::create_dir_all(&dir);
+                let plate = dir.join("plate.sprocky.json");
+                self.exec(Command::Save { path: plate.to_string_lossy().into_owned() });
+                let mut pin = Engine::new(OcctKernel);
+                for json in [r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"circle","center":[0,0],"radius":4}}]}}"#, r#"{"cmd":"add","feature":{"id":"e","type":"extrude","sketch":"s","extent":{"type":"blind","distance":30},"op":"add"}}"#] {
+                    pin.apply(serde_json::from_str(json).expect("valid"));
+                }
+                let pin_file = dir.join("pin.sprocky.json");
+                pin.apply(Command::Save { path: pin_file.to_string_lossy().into_owned() });
+                self.modified = false;
+                self.project = Some(dir.clone());
+                self.run(Action::NewAssembly);
+                if let Some(doc) = &mut self.assembly {
+                    doc.add_part(&plate);
+                    doc.add_part(&pin_file);
+                }
+                self.refresh_mesh();
+                self.fit(Some(iso_rotation()));
+                self.assembly_demo = true;
+            }
             "split" => {
                 // Three parts open, each drawn once so it has a picture, then shown side by side.
                 self.split_demo = 1;
@@ -3273,6 +3416,29 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.now = ctx.input(|i| i.time);
         self.frames += 1;
+        if self.assembly_demo && self.frames == 4 {
+            // Click the rim of a hole in the plate, then the rim of the pin, as a person would.
+            let rims: Vec<u32> = (0..2000u32).filter(|e| self.edges.lines(*e).count() >= 8).collect();
+            let far = self.assembly.as_ref().map_or(0.0, |d| d.assembly.parts.get(1).map_or(0.0, |p| p.position[0])) as f32;
+            let on_pin = |e: &u32| self.edges.lines(*e).next().is_some_and(|l| l.0.x > far - 10.0);
+            if let (Some(hole), Some(pin)) = (rims.iter().find(|e| !on_pin(e)), rims.iter().find(|e| on_pin(e))) {
+                self.selected_edges = vec![*hole];
+                if let Some(doc) = &mut self.assembly {
+                    doc.follow_selection(&self.faces, &self.edges, None, &[*hole]);
+                }
+                self.selected_edges = vec![*hole, *pin];
+            }
+            if self.demo.as_deref() == Some("assembled") {
+                // Go on to add the mate, and seat the pin's end on the plate's back face.
+                if let Some(doc) = &mut self.assembly {
+                    doc.follow_selection(&self.faces, &self.edges, None, &self.selected_edges.clone());
+                    doc.accept_offer();
+                }
+                self.refresh_mesh();
+                self.fit(Some(iso_rotation()));
+            }
+            self.scene_dirty = true;
+        }
         if self.split_demo > 0 {
             // Each part has to be on screen for a frame before it has a picture to show beside the others.
             match self.frames {
@@ -3305,7 +3471,12 @@ impl eframe::App for App {
         egui::Panel::bottom("status bar").exact_size(theme::STATUS_BAR).frame(bar).show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("feature tree").exact_size(theme::SIDE_PANEL).resizable(false).frame(egui::Frame::new().fill(theme::panel())).show(ui, |ui| self.feature_tree(ui));
         // Agents' changes arrive here; they wait while the person is in the middle of an edit of their own.
-        let busy = self.sketch.is_some() || self.editing.is_some();
+        // In an assembly, each click on a face or edge is a candidate for a mate.
+        if let Some(doc) = &mut self.assembly {
+            doc.follow_selection(&self.faces, &self.edges, self.selected_face, &self.selected_edges);
+        }
+        // The assistant's tools work on parts; while an assembly is on screen its changes wait.
+        let busy = self.sketch.is_some() || self.editing.is_some() || self.assembly.is_some();
         self.chat.selection = self.selection_for_assistant();
         let was_reviewing = self.chat.reviewing();
         let mut agents = self.chat.pump(&mut self.engine, busy);

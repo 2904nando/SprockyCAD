@@ -1,8 +1,30 @@
 # Assemblies
 
 An assembly is a file beside its parts (`gearbox.assembly.json`) that lists
-the parts and the mates holding them together. Status: the file format and
-the solver exist and are tested; the app cannot show or edit assemblies yet.
+the parts and the mates holding them together.
+
+## In the app
+
+- **Start one** with "Assembly" in the tab row (or "New assembly" in the
+  menu). It opens in its own tab; saved assemblies open like parts.
+- **Add parts** with "Add part…". The first is fixed in place (the pin icon);
+  each further one is set down beside the others.
+- **Mate two parts** by clicking a face or edge on one, then on the other. A
+  card offers the mates that make sense, best guess first: two round edges
+  give Concentric, two flat faces give Face to face, Flush or a Distance, and
+  so on. A round edge stands for the centre line of its hole or shaft.
+- **The panel** lists parts and mates, each removable, and says whether the
+  assembly is fully held or how many ways it can still move. Mates that
+  cannot be met are shown in red and nothing is forced.
+- Undo steps back through added parts and mates. Parts are read from their
+  files when the assembly opens; edit a part in its own tab, save it, and
+  reopen the assembly to see the change.
+
+Not there yet: dragging parts by hand, picking corners as points, editing a
+mate's value after making it, an interference check, and the assistant
+working in assemblies.
+
+## The file
 
 ```json
 {
