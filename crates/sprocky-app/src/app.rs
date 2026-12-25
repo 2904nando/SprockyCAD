@@ -495,7 +495,8 @@ impl App {
             frames: 0,
             shot_taken: false,
             tabs: vec![None],
-            project: None,
+            // SPROCKY_PROJECT opens the app in a project folder.
+            project: std::env::var_os("SPROCKY_PROJECT").map(PathBuf::from).filter(|p| p.is_dir()),
             project_files: vec![],
             project_listed: f64::NEG_INFINITY,
             doc_id: 0,
@@ -3513,6 +3514,7 @@ impl eframe::App for App {
         // Notes and sessions belong to the project: its folder, or the folder of the part on screen.
         self.chat.project = self.project.clone().or_else(|| self.path.as_ref().and_then(|p| p.parent().map(PathBuf::from)));
         let was_reviewing = self.chat.reviewing();
+        let doc_at_start = self.doc_id;
         let mut agents = self.chat.pump(&mut self.engine, busy);
         if self.chat.open {
             egui::Panel::right("assistant").exact_size(crate::chat::WIDTH).resizable(false).frame(egui::Frame::new().fill(theme::panel())).show(ui, |ui| {
@@ -3606,7 +3608,9 @@ impl eframe::App for App {
             self.open_path(file);
         }
         // A review begins: remember the body as it was, to show what changed against it. It ends: forget it.
-        if self.chat.reviewing() != was_reviewing || self.chat.show_changes != self.show_changes {
+        // (Only for the document that was on screen all along: one that an agent just opened starts clean.)
+        let was_reviewing = was_reviewing && self.doc_id == doc_at_start;
+        if self.doc_id == doc_at_start && (self.chat.reviewing() != was_reviewing || self.chat.show_changes != self.show_changes) {
             // (A review that came back with its tab already has its "before".)
             self.review_base = if !self.chat.reviewing() { None } else if was_reviewing || self.review_base.is_some() { self.review_base.take() } else { self.last_mesh.clone() };
             self.show_changes = self.chat.show_changes;
