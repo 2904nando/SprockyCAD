@@ -30,6 +30,8 @@ pub enum Action {
     OpenFolder,
     CloseTab,
     NextTab,
+    /// Show the open tabs side by side.
+    ToggleSplit,
     ExportStl,
     ExportStep,
     Undo,
@@ -156,6 +158,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::OpenFolder,
     Action::CloseTab,
     Action::NextTab,
+    Action::ToggleSplit,
     Action::ExportStl,
     Action::ExportStep,
 ];
@@ -188,6 +191,7 @@ impl Action {
             Action::OpenFolder => (icon::FOLDER, "Open project folder…"),
             Action::CloseTab => (icon::X, "Close this tab"),
             Action::NextTab => (icon::ARROW_RIGHT, "Next tab"),
+            Action::ToggleSplit => (icon::SQUARES_FOUR, "Tabs side by side"),
             Action::Open => (icon::FOLDER_OPEN, "Open…"),
             Action::Save => (icon::FLOPPY_DISK, "Save"),
             Action::SaveAs => (icon::FLOPPY_DISK, "Save as…"),
@@ -400,6 +404,10 @@ pub struct App {
     project: Option<PathBuf>,
     project_files: Vec<PathBuf>,
     project_listed: f64,
+    /// The open tabs are shown side by side.
+    split: bool,
+    /// Steps of the side-by-side picture for the documentation still to do.
+    split_demo: u8,
 }
 
 /// A document that is open in a tab but not on screen.
@@ -415,6 +423,9 @@ struct Parked {
     last_distance: Option<f64>,
     expanded: std::collections::HashSet<String>,
     display: Display,
+    /// Its own renderer, still holding the last picture drawn of it, and that picture's size.
+    scene: Option<SceneRenderer>,
+    pictured: [u32; 2],
 }
 
 fn tab_title(path: &Option<PathBuf>) -> String {
@@ -472,6 +483,8 @@ impl App {
             project: None,
             project_files: vec![],
             project_listed: f64::NEG_INFINITY,
+            split: false,
+            split_demo: 0,
         }
     }
 
@@ -588,6 +601,11 @@ impl App {
             last_distance: self.last_distance.take(),
             expanded: std::mem::take(&mut self.expanded),
             display: self.display,
+            pictured: self.last_size,
+            scene: {
+                let fresh = self.render.as_ref().map(|r| SceneRenderer::new(&r.device));
+                std::mem::replace(&mut self.scene, fresh)
+            },
         }
     }
 
@@ -601,6 +619,9 @@ impl App {
         self.last_distance = doc.last_distance;
         self.expanded = doc.expanded;
         self.display = doc.display;
+        if doc.scene.is_some() {
+            self.scene = doc.scene;
+        }
         self.refresh_mesh();
         // The faces and edges are numbered afresh by the same mesh, so the selection still holds.
         self.selected_face = doc.selected_face;
@@ -720,11 +741,66 @@ impl App {
             if ui.add(egui::Button::new(RichText::new(icon::PLUS).size(13.0).color(theme::muted())).frame(false)).on_hover_text("New part in a new tab").clicked() {
                 self.pending.push(Action::New);
             }
+            if self.tabs.len() > 1 || self.split {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let text = RichText::new(format!("{}  Side by side", icon::SQUARES_FOUR)).size(12.0).color(if self.split { theme::accent() } else { theme::muted() });
+                    if ui.add(egui::Button::new(text).frame(false)).on_hover_text("Show the open tabs next to each other. Click one to work in it.").clicked() {
+                        self.pending.push(Action::ToggleSplit);
+                    }
+                });
+            }
         });
         if let Some(i) = close {
             self.close_tab(i);
         } else if let Some(i) = go {
             self.switch_tab(i);
+        }
+    }
+
+    /// The middle of the window: the part being worked on, and with "side by side"
+    /// on, up to three other tabs next to it as they last looked.
+    fn views(&mut self, ui: &mut egui::Ui) {
+        if !self.split || self.tabs.len() < 2 {
+            return self.viewport(ui);
+        }
+        let active = self.active_tab();
+        // The active tab and its neighbours, in tab order, four at most.
+        let first = active.saturating_sub(1).min(self.tabs.len().saturating_sub(4));
+        let shown: Vec<usize> = (first..self.tabs.len()).take(4).collect();
+        let area = ui.available_rect_before_wrap();
+        let columns = if shown.len() == 2 { 2 } else { 2.min(shown.len()) };
+        let rows = shown.len().div_ceil(columns);
+        let cell = egui::vec2(area.width() / columns as f32, area.height() / rows as f32);
+        let mut go = None;
+        for (k, &tab) in shown.iter().enumerate() {
+            // An odd one out on the last row takes the whole row.
+            let alone = shown.len() == 3 && k == 2;
+            let min = area.min + egui::vec2((k % columns) as f32 * cell.x, (k / columns) as f32 * cell.y);
+            let pane = Rect::from_min_size(min, if alone { egui::vec2(area.width(), cell.y) } else { cell }).shrink(1.0);
+            match &self.tabs[tab] {
+                None => {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| self.viewport(ui));
+                    ui.painter().rect_stroke(pane, 0.0, Stroke::new(1.5, theme::accent()), egui::StrokeKind::Inside);
+                }
+                Some(doc) => {
+                    let painter = ui.painter_at(pane);
+                    painter.rect_filled(pane, 0.0, theme::viewport());
+                    if let Some(picture) = doc.scene.as_ref().and_then(SceneRenderer::texture).filter(|_| doc.pictured[0] > 0 && doc.pictured[1] > 0) {
+                        let size = egui::vec2(doc.pictured[0] as f32, doc.pictured[1] as f32);
+                        let fitted = Rect::from_center_size(pane.center(), size * (pane.width() / size.x).min(pane.height() / size.y));
+                        painter.image(picture, fitted, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    painter.rect_stroke(pane, 0.0, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+                    painter.text(pane.left_top() + egui::vec2(12.0, 10.0), Align2::LEFT_TOP, format!("{}  {}{}", icon::CUBE, tab_title(&doc.path), if doc.modified { "  •" } else { "" }), FontId::proportional(12.5), theme::muted());
+                    let response = ui.interact(pane, ui.scope_id().with(("pane", tab)), Sense::click());
+                    if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to work in this part").clicked() {
+                        go = Some(tab);
+                    }
+                }
+            }
+        }
+        if let Some(tab) = go {
+            self.switch_tab(tab);
         }
     }
 
@@ -778,6 +854,7 @@ impl App {
         match action {
             Action::New | Action::Open | Action::OpenFolder | Action::CloseTab => !busy,
             Action::NextTab => !busy && self.tabs.len() > 1,
+            Action::ToggleSplit => self.tabs.len() > 1 || self.split,
             Action::Save | Action::SaveAs => !busy && !self.engine.features().is_empty(),
             Action::ExportStl | Action::ExportStep => !busy && self.has_body(),
             Action::Undo => match &self.sketch {
@@ -832,6 +909,7 @@ impl App {
             }
             Action::CloseTab => self.close_tab(self.active_tab()),
             Action::NextTab => self.switch_tab((self.active_tab() + 1) % self.tabs.len()),
+            Action::ToggleSplit => self.split = !self.split,
             Action::Save | Action::SaveAs => {
                 let path = match (&self.path, action) {
                     (Some(p), Action::Save) => Some(p.clone()),
@@ -2980,6 +3058,10 @@ if open == Some(true) {
                 self.new_tab();
                 self.switch_tab(0);
             }
+            "split" => {
+                // Three parts open, each drawn once so it has a picture, then shown side by side.
+                self.split_demo = 1;
+            }
             "hole" => {
                 self.selected_face = self.faces.pick(Vec3::new(30.0, 20.0, 50.0), Vec3::NEG_Z).map(|hit| hit.0);
                 self.add_hole();
@@ -3191,6 +3273,24 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.now = ctx.input(|i| i.time);
         self.frames += 1;
+        if self.split_demo > 0 {
+            // Each part has to be on screen for a frame before it has a picture to show beside the others.
+            match self.frames {
+                4 => {
+                    self.new_tab();
+                    self.load_demo("fillet3d");
+                    if let Some(edit) = self.editing.take() {
+                        self.engine.squash_undo(edit.checkpoint);
+                    }
+                }
+                6 => {
+                    self.switch_tab(0);
+                    self.split = true;
+                }
+                _ => {}
+            }
+            self.scene_dirty = true;
+        }
         if self.frames == 1 {
             if let Some(name) = self.demo.clone() {
                 self.load_demo(&name);
@@ -3241,7 +3341,7 @@ impl eframe::App for App {
                 }
             });
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.viewport(ui));
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.views(ui));
 
         self.toasts(&ctx);
         self.palette(&ctx);

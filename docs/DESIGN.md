@@ -184,6 +184,10 @@ has unsaved changes) and Ctrl+Tab moves to the next.
 feature tree; clicking one opens it in a tab, and Open and Save start in that
 folder. A project is just a folder of files.
 
+"Side by side" at the right of the tab row shows up to four tabs next to
+each other. The one being worked on is live and outlined; the others show how
+they last looked, and a click on one makes it the live one.
+
 A tab cannot be left while a sketch or feature panel is open, or while the
 assistant is working or its changes are waiting for review.
 
