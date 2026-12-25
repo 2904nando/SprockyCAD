@@ -117,6 +117,19 @@ fn main() -> ExitCode {
             update::check_in_background();
             finish(sprocky_app::run())
         }
+        ["assemble", path] => {
+            // Solve an assembly's mates, write the parts' new places back, and say how it went.
+            let solved = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}")).and_then(|text| serde_json::from_str::<sprocky_core::assembly::Assembly>(&text).map_err(|e| format!("{path}: {e}"))).and_then(|mut assembly| {
+                let report = sprocky_core::assembly::solve(&mut assembly);
+                println!("{}", serde_json::to_string(&report).unwrap_or_default());
+                if report.solved {
+                    std::fs::write(path, serde_json::to_string_pretty(&assembly).unwrap_or_default()).map_err(|e| format!("{path}: {e}"))
+                } else {
+                    Err("the mates cannot all be met; the file was left as it was".into())
+                }
+            });
+            finish(solved)
+        }
         ["mcp", rest @ ..] => {
             // An MCP server for agents. With the app open it works on the part on screen, where the
             // person reviews each change; otherwise on a part of its own, which `--file` loads.
@@ -150,7 +163,7 @@ fn main() -> ExitCode {
         ["channel", name] => finish(update::switch_channel(name)),
         _ => {
             eprintln!(
-                "usage:\n  sprocky                      open the app\n  sprocky run <script.json>\n  sprocky serve\n  sprocky mcp [--file <part.json>]   MCP server for AI agents\n  sprocky version\n  sprocky update [--force]\n  sprocky channel [stable | main | preview/<name>]"
+                "usage:\n  sprocky                      open the app\n  sprocky run <script.json>\n  sprocky serve\n  sprocky assemble <file.assembly.json>   solve an assembly's mates\n  sprocky mcp [--file <part.json>]   MCP server for AI agents\n  sprocky version\n  sprocky update [--force]\n  sprocky channel [stable | main | preview/<name>]"
             );
             ExitCode::from(2)
         }

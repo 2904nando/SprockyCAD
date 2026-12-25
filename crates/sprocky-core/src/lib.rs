@@ -5,6 +5,7 @@
 //! test and one path to optimize. This crate has no kernel and no UI
 //! dependency: geometry is delegated to a [`Kernel`] implementation.
 
+pub mod assembly;
 pub mod command;
 pub mod engine;
 pub mod error;
