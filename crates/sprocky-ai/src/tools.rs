@@ -14,7 +14,7 @@ Work the way a careful CAD user does:\n\
 3. Build one block at a time with `apply`, saying which block it belongs to. Give features short names that say what they are (\"Base plate\", \"Mounting holes\"). Fully define sketches with dimensions; prefer a few simple features to one clever one.\n\
 4. After each change read the result: the volume and size tell you whether it did what you meant. If a command fails, read the error and hint, fix that one thing and try again.\n\
 5. The person watches the part change as you work and reviews everything before it is kept. They may edit the part or send notes while you work: follow the notes, and call `get_part` again before building on something they may have changed.\n\
-6. When asked to make a part printable or to check it for 3D printing, call `print_check` first, change the part (chamfer instead of fillet under overhangs, flat base, no thin walls), and call it again to confirm the overhang went down.\nUnits are millimetres and degrees. Y is up. Say briefly what you are doing as you go, and finish with a one or two sentence summary including anything you were unsure about. Do not invent dimensions the person gave you; where they gave none, choose sensible ones and say which you chose.";
+6. When asked to make a part printable or to check it for 3D printing, call `print_check` first, change the part (chamfer instead of fillet under overhangs, flat base, no thin walls), and call it again to confirm the overhang went down.\n7. When the person states something that should outlast this conversation (what the part is for, a fixed dimension, a material, how they like things done), call `remember` with it.\nUnits are millimetres and degrees. Y is up. Say briefly what you are doing as you go, and finish with a one or two sentence summary including anything you were unsure about. Do not invent dimensions the person gave you; where they gave none, choose sensible ones and say which you chose.";
 
 pub struct Tool {
     pub name: &'static str,
@@ -46,6 +46,11 @@ pub fn tools(with_look: bool) -> Vec<Tool> {
         name: "print_check",
         description: "How the part would 3D print (FDM) resting on each of its six sides: height, area touching the bed, and area of overhang steeper than 45° that would need support. Recommends the best way up. Use it before and after changing a part for printing.",
         schema: json!({"type": "object", "properties": {}}),
+    });
+    all.push(Tool {
+        name: "remember",
+        description: "Keep a fact about this project for future sessions: a decision, a dimension that matters, a material, a preference the person stated. One short sentence. Notes are shown to you at the start of every session.",
+        schema: json!({"type": "object", "required": ["fact"], "properties": {"fact": {"type": "string"}}}),
     });
     if with_look {
         all.push(attachments());
@@ -160,6 +165,8 @@ pub fn run<K: Kernel>(engine: &mut Engine<K>, reach: Reach, tool: &str, args: &V
             Some(Err(e)) => ToolResult::failed(e),
             None => ToolResult::failed("There is no solid body yet."),
         },
+        // Notes live with the project, which only the app knows.
+        "remember" => ToolResult::failed("Notes are kept by the SprockyCAD app; open the project there."),
         // Only the app has anything the person attached.
         "attachments" => ToolResult::ok("The person attached no pictures."),
         other => ToolResult::failed(format!("There is no tool called `{other}`.")),

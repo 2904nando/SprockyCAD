@@ -111,6 +111,11 @@ pub struct Outcome {
 
 pub struct Chat {
     pub open: bool,
+    /// The folder of the project being worked on. Its `.sprocky` folder keeps the notes and past sessions.
+    pub project: Option<std::path::PathBuf>,
+    /// The file this session is saved to, once it has something in it.
+    session_file: Option<std::path::PathBuf>,
+    show_history: bool,
     /// Tint what the changes under review added and cut away.
     pub show_changes: bool,
     /// What the person has selected in the app, as a short label and as a description for the agent.
@@ -167,6 +172,9 @@ impl Chat {
             // Pictures of the app taken for its documentation start without the panel.
             open: settings.open && std::env::var_os("SPROCKY_DEMO").is_none(),
             show_changes: true,
+            project: None,
+            session_file: None,
+            show_history: false,
             selection: None,
             with_selection: true,
             ctx: ctx.clone(),
@@ -290,6 +298,138 @@ impl Chat {
         }
     }
 
+    // --- memory -----------------------------------------------------------------
+
+    /// Where this project's notes and sessions are kept: `.sprocky` in its folder, or the settings folder when no folder is known.
+    fn memory_dir(&self) -> Option<std::path::PathBuf> {
+        match &self.project {
+            Some(folder) if !folder.as_os_str().is_empty() => Some(folder.join(".sprocky")),
+            _ => Some(sprocky_ai::config_dir()?.join("unfiled")),
+        }
+    }
+
+    fn notes(&self) -> String {
+        self.memory_dir().and_then(|d| std::fs::read_to_string(d.join("notes.md")).ok()).unwrap_or_default()
+    }
+
+    fn remember(&mut self, fact: &str) -> Result<(), String> {
+        use std::io::Write;
+        let dir = self.memory_dir().ok_or("there is nowhere to keep notes")?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("notes.md")).map_err(|e| e.to_string())?;
+        writeln!(file, "- {}", fact.trim().replace('\n', " ")).map_err(|e| e.to_string())
+    }
+
+    /// Write the conversation so far to the project, so it can be read or carried on later.
+    fn save_session(&mut self) {
+        if self.history.is_empty() || std::env::var_os("SPROCKY_DEMO").is_some() {
+            return;
+        }
+        let Some(dir) = self.memory_dir().map(|d| d.join("sessions")) else { return };
+        let _ = std::fs::create_dir_all(&dir);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let file = self.session_file.get_or_insert_with(|| dir.join(format!("{now}.json"))).clone();
+        let log: Vec<(&str, String)> = self
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User { text, .. } => Some(("user", text.clone())),
+                Item::Assistant(text) => Some(("assistant", text.clone())),
+                Item::Step(step) if step.checkpoint.is_some() || !step.ok => Some(("step", format!("{}{}{}", if step.ok { "" } else { "Failed: " }, step.title, if step.detail.is_empty() { String::new() } else { format!(" · {}", step.detail) }))),
+                Item::Note { text, .. } => Some(("note", text.clone())),
+                Item::Error(text) => Some(("error", text.clone())),
+                _ => None,
+            })
+            .collect();
+        // Pictures are left out: they are large, and the files they came from are still on disk.
+        let history: Vec<Msg> = self.history.iter().map(|m| Msg { assistant: m.assistant, parts: m.parts.iter().map(|p| if matches!(p, Part::Image { .. }) { Part::Text("(a picture was attached here)".into()) } else { p.clone() }).collect() }).collect();
+        let title = self.items.iter().find_map(|i| if let Item::User { text, .. } = i { Some(short(text, 70)) } else { None }).unwrap_or_else(|| "Session".into());
+        let saved = json!({"title": title, "updated": now, "provider": self.provider().name, "model": self.model(), "claude_session": self.session, "log": log, "history": history});
+        let _ = std::fs::write(file, serde_json::to_string(&saved).unwrap_or_default());
+    }
+
+    /// Past sessions of this project, newest first: (file, title, when).
+    fn sessions(&self) -> Vec<(std::path::PathBuf, String, u64)> {
+        let Some(dir) = self.memory_dir().map(|d| d.join("sessions")) else { return vec![] };
+        let mut all: Vec<_> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let saved: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok()?;
+                Some((entry.path(), saved["title"].as_str()?.to_string(), saved["updated"].as_u64().unwrap_or(0)))
+            })
+            .collect();
+        all.sort_by_key(|s| std::cmp::Reverse(s.2));
+        all
+    }
+
+    /// Bring a past session back, to read or to carry on from.
+    fn load_session(&mut self, file: &std::path::Path) {
+        let Some(saved) = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
+        self.new_chat();
+        self.items = saved["log"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|line| {
+                let text = line[1].as_str()?.to_string();
+                Some(match line[0].as_str()? {
+                    "user" => Item::User { text, images: 0, history_at: usize::MAX },
+                    "assistant" => Item::Assistant(text),
+                    "note" => Item::Note { text, delivered: true },
+                    "error" => Item::Error(text),
+                    _ => Item::Info(format!("{}  {text}", icon::CHECK)),
+                })
+            })
+            .collect();
+        self.history = serde_json::from_value(saved["history"].clone()).unwrap_or_default();
+        self.session = saved["claude_session"].as_str().map(str::to_string);
+        self.session_file = Some(file.to_path_buf());
+        self.items.push(Item::Info("This is an earlier session. Send a message to carry on from it.".into()));
+        self.show_history = false;
+    }
+
+    fn history_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Project notes").size(12.0).color(theme::muted()));
+        let notes = self.notes();
+        if notes.trim().is_empty() {
+            ui.label(RichText::new("Nothing yet. The assistant adds facts worth keeping as you work; you can also tell it “remember that…”.").size(12.5).color(theme::faint()));
+        } else {
+            egui::Frame::new().fill(theme::raised()).stroke(Stroke::new(1.0, theme::border())).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                crate::markdown::show(ui, &notes);
+            });
+            if let Some(dir) = self.memory_dir() {
+                ui.label(RichText::new(format!("Kept in {}; edit it like any text file.", dir.join("notes.md").display())).size(11.0).color(theme::faint()));
+            }
+        }
+        ui.add_space(10.0);
+        ui.label(RichText::new("Earlier sessions").size(12.0).color(theme::muted()));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let sessions = self.sessions();
+        if sessions.is_empty() {
+            ui.label(RichText::new("None yet for this project.").size(12.5).color(theme::faint()));
+        }
+        let mut open = None;
+        for (file, title, when) in &sessions {
+            let ago = match now.saturating_sub(*when) {
+                s if s < 3600 => format!("{} min ago", (s / 60).max(1)),
+                s if s < 86_400 => format!("{} h ago", s / 3600),
+                s => format!("{} days ago", s / 86_400),
+            };
+            let here = self.session_file.as_ref() == Some(file);
+            let row = ui.add(egui::Button::new(RichText::new(format!("{title}\n{ago}")).size(12.5).color(if here { theme::accent() } else { theme::text() })).wrap().min_size(egui::vec2(ui.available_width(), theme::HIT)));
+            if row.clicked() && self.running.is_none() {
+                open = Some(file.clone());
+            }
+        }
+        if let Some(file) = open {
+            self.load_session(&file);
+        }
+        ui.add_space(8.0);
+    }
+
     // --- requests from agents ---------------------------------------------------
 
     /// Take what arrived since the last frame: text from the model, and tool calls
@@ -307,6 +447,7 @@ impl Chat {
             }
         }
         let mut ended = None;
+        let mut save = false;
         if let Some(run) = &self.running {
             for message in run.events.try_iter() {
                 match message {
@@ -332,6 +473,7 @@ impl Chat {
             self.running = None;
             match result {
                 Ok(done) => {
+                    save = true;
                     self.history = done.history;
                     self.session = done.session.or(self.session.take());
                     self.active_block = self.plan.len() + 1;
@@ -348,6 +490,9 @@ impl Chat {
                     self.items.push(Item::Error(error));
                 }
             }
+        }
+        if save {
+            self.save_session();
         }
         outcome
     }
@@ -394,6 +539,16 @@ impl Chat {
                     }
                 }
                 ToolResult { ok, text: Value::Array(results).to_string(), pictures: vec![] }
+            }
+            "remember" => {
+                let fact = request.args["fact"].as_str().unwrap_or_default().to_string();
+                let result = match self.remember(&fact) {
+                    Ok(()) if !fact.trim().is_empty() => ToolResult::ok("Noted for future sessions."),
+                    Ok(()) => ToolResult::failed("Give the fact to remember."),
+                    Err(e) => ToolResult::failed(e),
+                };
+                self.items.push(Item::Info(format!("{}  Noted: {}", icon::NOTE_PENCIL, fact.trim())));
+                result
             }
             "attachments" => {
                 let pictures = self.sent_pictures.clone();
@@ -445,6 +600,10 @@ impl Chat {
             return;
         }
         let mut parts: Vec<Part> = self.carry.drain(..).map(Part::Text).collect();
+        let notes = self.notes();
+        if self.history.is_empty() && !notes.trim().is_empty() {
+            parts.push(Part::Text(format!("(Notes kept about this project from earlier sessions:\n{}\n)", notes.trim())));
+        }
         parts.push(Part::Text(text.clone()));
         // "Make this bigger" needs to know what "this" is.
         if let (true, Some((_, what))) = (self.with_selection, &self.selection) {
@@ -561,6 +720,7 @@ impl Chat {
         self.carry.clear();
         self.active_block = 0;
         self.focus_input = true;
+        self.session_file = None;
     }
 
     // --- drawing ----------------------------------------------------------------
@@ -576,7 +736,9 @@ impl Chat {
             ui.painter().hline(ui.max_rect().x_range(), ui.max_rect().top(), Stroke::new(1.0, theme::border()));
             egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                 ui.add_space(8.0);
-                if self.show_settings {
+                if self.show_history {
+                    self.history_ui(ui);
+                } else if self.show_settings {
                     self.settings_ui(ui);
                 } else if self.items.is_empty() {
                     self.welcome(ui);
@@ -585,7 +747,7 @@ impl Chat {
                 let mut undo = None;
                 let mut again = false;
                 // With the settings open the conversation steps aside.
-                let shown = if self.show_settings { 0 } else { self.items.len() };
+                let shown = if self.show_settings || self.show_history { 0 } else { self.items.len() };
                 for index in 0..shown {
                     match &self.items[index] {
                         Item::User { text, images, .. } => {
@@ -691,7 +853,12 @@ impl Chat {
                     self.open = false;
                     self.remember_open();
                 }
+                if ui.add(small(icon::CLOCK_COUNTER_CLOCKWISE, self.show_history)).on_hover_text("This project's notes and earlier sessions").clicked() {
+                    self.show_history = !self.show_history;
+                    self.show_settings = false;
+                }
                 if ui.add(small(icon::GEAR, self.show_settings)).on_hover_text("Providers and API keys").clicked() {
+                    self.show_history = false;
                     self.show_settings = !self.show_settings;
                     self.key_input.clear();
                 }
@@ -1465,6 +1632,41 @@ mod tests {
         assert!(chat.try_again(&mut engine));
         assert!(engine.features().is_empty() && chat.history.len() == 1 && chat.running.is_some());
         run_to_end(&mut chat, &mut engine);
+        link::close();
+    }
+
+    #[test]
+    fn notes_and_sessions_are_kept_with_the_project() {
+        let (mut chat, mut engine) = (chat(), Engine::new(OcctKernel));
+        let folder = std::env::temp_dir().join(format!("sprocky-memory-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        chat.project = Some(folder.clone());
+        // The assistant notes a fact; it lands in the project's notes file.
+        let (noted, changed) = call(&mut chat, &mut engine, "chat", "remember", json!({"fact": "The bracket mounts with M5 screws."}));
+        assert!(noted.ok && !changed);
+        assert_eq!(std::fs::read_to_string(folder.join(".sprocky/notes.md")).unwrap(), "- The bracket mounts with M5 screws.\n");
+
+        // A conversation is saved without its pictures, listed, and comes back ready to continue.
+        chat.items = vec![Item::User { text: "Make the bracket".into(), images: 1, history_at: 0 }, Item::Assistant("Done: **60 mm** wide.".into())];
+        chat.history = vec![Msg { assistant: false, parts: vec![Part::Text("Make the bracket".into()), Part::Image { mime: "image/png".into(), data: "AAAA".into() }] }, Msg { assistant: true, parts: vec![Part::Text("Done: **60 mm** wide.".into())] }];
+        std::env::remove_var("SPROCKY_DEMO");
+        chat.save_session();
+        let listed = chat.sessions();
+        assert_eq!((listed.len(), listed[0].1.as_str()), (1, "Make the bracket"));
+        assert!(!std::fs::read_to_string(&listed[0].0).unwrap().contains("AAAA"));
+        chat.new_chat();
+        assert!(chat.items.is_empty() && chat.session_file.is_none());
+        chat.load_session(&listed[0].0);
+        assert!(matches!(&chat.items[1], Item::Assistant(t) if t.contains("60 mm")));
+        assert_eq!((chat.history.len(), chat.session_file.as_ref()), (2, Some(&listed[0].0)));
+        // Saving again updates the same file instead of making a second.
+        chat.save_session();
+        assert_eq!(chat.sessions().len(), 1);
+
+        // A new session in this project starts by telling the model the notes.
+        chat.new_chat();
+        assert!(chat.notes().contains("M5 screws"));
+        let _ = std::fs::remove_dir_all(folder);
         link::close();
     }
 

@@ -3478,6 +3478,8 @@ impl eframe::App for App {
         // The assistant's tools work on parts; while an assembly is on screen its changes wait.
         let busy = self.sketch.is_some() || self.editing.is_some() || self.assembly.is_some();
         self.chat.selection = self.selection_for_assistant();
+        // Notes and sessions belong to the project: its folder, or the folder of the part on screen.
+        self.chat.project = self.project.clone().or_else(|| self.path.as_ref().and_then(|p| p.parent().map(PathBuf::from)));
         let was_reviewing = self.chat.reviewing();
         let mut agents = self.chat.pump(&mut self.engine, busy);
         if self.chat.open {
