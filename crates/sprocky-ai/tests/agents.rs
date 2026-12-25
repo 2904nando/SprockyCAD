@@ -35,6 +35,27 @@ fn tools_build_a_part_and_refuse_what_is_out_of_reach() {
     assert!(picture.ok && picture.pictures.len() == 1 && picture.pictures[0].mime == "image/png" && picture.pictures[0].data.starts_with("iVBOR"));
     assert!(tools::run(&mut engine, Reach::Model, "guide", &json!({})).text.contains("extrude"));
 
+    // A plate prints flat on either big face with no support; standing on an edge is taller and touches less.
+    let check: Value = serde_json::from_str(&tools::run(&mut engine, Reach::Model, "print_check", &json!({})).text).unwrap();
+    let best = &check["recommended"];
+    assert!(best["up"] == "+z" || best["up"] == "-z", "{best}");
+    assert_eq!((best["height_mm"].as_f64(), best["bed_contact_mm2"].as_f64(), best["overhang_mm2"].as_f64()), (Some(10.0), Some(2400.0), Some(0.0)));
+    assert!(check["verdict"].as_str().unwrap().contains("without support"));
+    let on_edge = check["all_ways_up"].as_array().unwrap().iter().find(|w| w["up"] == "+x").unwrap();
+    assert_eq!((on_edge["height_mm"].as_f64(), on_edge["bed_contact_mm2"].as_f64()), (Some(60.0), Some(400.0)));
+    // A table (a top on a narrower leg) overhangs when the top is up, and not when it is on the bed.
+    let mut table = Engine::new(OcctKernel);
+    assert!(tools::run(&mut table, Reach::Model, "apply", &json!({"commands": [
+        {"cmd": "add", "feature": {"id": "Leg sketch", "type": "sketch", "plane": "xy", "profiles": [{"outer": {"type": "rect", "min": [20, 10], "max": [40, 30]}}]}},
+        {"cmd": "add", "feature": {"id": "Leg", "type": "extrude", "sketch": "Leg sketch", "extent": {"type": "blind", "distance": 30}, "op": "add"}},
+        {"cmd": "add", "feature": {"id": "Top sketch", "type": "sketch", "plane": {"offset": {"plane": "xy", "distance": 30}}, "profiles": [{"outer": {"type": "rect", "min": [0, 0], "max": [60, 40]}}]}},
+        {"cmd": "add", "feature": {"id": "Top", "type": "extrude", "sketch": "Top sketch", "extent": {"type": "blind", "distance": 5}, "op": "add"}}]})).ok);
+    let check: Value = serde_json::from_str(&tools::run(&mut table, Reach::Model, "print_check", &json!({})).text).unwrap();
+    let way = |up: &str| check["all_ways_up"].as_array().unwrap().iter().find(|w| w["up"] == up).unwrap().clone();
+    assert_eq!(way("+z")["overhang_mm2"].as_f64(), Some(2000.0), "the underside of the top, less the leg: {check}");
+    assert_eq!((way("-z")["overhang_mm2"].as_f64(), way("-z")["bed_contact_mm2"].as_f64()), (Some(0.0), Some(2400.0)));
+    assert_eq!(check["recommended"]["up"], "-z");
+
     // A failing command stops the list, says why, and leaves the part as it was.
     let bad = tools::run(&mut engine, Reach::Model, "apply", &json!({"commands": [
         {"cmd": "add", "feature": {"id": "Hole", "type": "extrude", "sketch": "No such sketch", "extent": {"type": "through_all"}, "op": "cut"}},
@@ -77,7 +98,7 @@ fn the_mcp_server_speaks_the_protocol() {
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(replies[0]["result"]["serverInfo"]["name"], "sprocky");
     let names: Vec<&str> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["guide", "get_part", "plan", "apply", "attachments", "look"]);
+    assert_eq!(names, ["guide", "get_part", "plan", "apply", "print_check", "attachments", "look"]);
     assert!(replies[1]["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object"));
     assert_eq!(replies[2]["result"]["isError"], false);
     assert_eq!(replies[3]["result"]["content"][1]["mimeType"], "image/png");
@@ -223,8 +244,8 @@ fn anthropic_turn_streams_text_runs_tools_and_carries_notes() {
     assert!(seen[0].0.to_lowercase().contains("x-api-key: sk-test") && seen[0].0.starts_with("POST /v1/messages"));
     let (first, second) = (&seen[0].1, &seen[1].1);
     assert_eq!((first["model"].as_str(), first["stream"].as_bool()), (Some("some-model"), Some(true)));
-    assert_eq!(first["tools"].as_array().unwrap().len(), 5, "with pictures on, `look` is offered; attached pictures go in the message itself");
-    assert_eq!(first["tools"][4]["name"], "look");
+    assert_eq!(first["tools"].as_array().unwrap().len(), 6, "with pictures on, `look` is offered; attached pictures go in the message itself");
+    assert_eq!(first["tools"][5]["name"], "look");
     assert_eq!(first["messages"][0]["content"][1]["source"]["media_type"], "image/jpeg");
     // The second request carries the tool calls, their results (with the picture), and the note.
     assert_eq!(second["messages"][1]["content"][1]["input"]["block"], 1);
@@ -265,7 +286,7 @@ fn openai_style_turn_does_the_same_in_its_own_format() {
     assert_eq!(first["messages"][0]["role"], "system");
     // Pictures are off: the attached one is left out, the text goes as a plain string, and `look` is not offered.
     assert_eq!(first["messages"][1]["content"], "Make a plate");
-    assert_eq!(first["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 5);
     assert_eq!(first["tools"][3]["function"]["name"], "apply");
     let sent = second["messages"].as_array().unwrap();
     assert_eq!(sent[2]["tool_calls"][1]["function"]["name"], "get_part");
@@ -324,7 +345,7 @@ fn claude_code_is_started_with_only_the_part_tools_and_its_stream_is_read() {
     let args: Vec<String> = std::fs::read_to_string(dir.join("args")).unwrap().lines().map(str::to_string).collect();
     let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("{flag} missing")) + 1].clone();
     assert_eq!(after("--tools"), "", "none of Claude Code's own tools");
-    assert_eq!(after("--allowedTools"), "mcp__sprocky__guide,mcp__sprocky__get_part,mcp__sprocky__plan,mcp__sprocky__apply");
+    assert_eq!(after("--allowedTools"), "mcp__sprocky__guide,mcp__sprocky__get_part,mcp__sprocky__plan,mcp__sprocky__apply,mcp__sprocky__print_check");
     assert_eq!((after("--model"), after("--resume")), ("opus".to_string(), "earlier".to_string()));
     assert!(args.contains(&"--strict-mcp-config".to_string()));
     let servers: Value = serde_json::from_str(&after("--mcp-config")).unwrap();

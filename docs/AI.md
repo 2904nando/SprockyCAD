@@ -9,6 +9,7 @@ through the same few tools:
 | `get_part` | The part as it is: every feature in full, plus the body's volume, size and centre of mass. |
 | `plan` | The agent says which building blocks it will make the part from. Shown as a checklist. |
 | `apply` | Runs modelling commands in order; stops at the first that fails. A failed command changes nothing. |
+| `print_check` | How the part would 3D print resting on each of its six sides: height, bed contact, and overhang needing support. |
 | `look` | A picture of the part, for models that accept images. |
 | `attachments` | The drawings or photos the person attached, for agents that cannot be sent pictures directly (Claude Code). |
 
@@ -29,6 +30,9 @@ Open it with the sparkle button at the top right, or Ctrl/Cmd+J.
   note that reaches it at its next step. The arrow on a step goes back to just
   before it. Your own edits are allowed at any time; the assistant waits while
   you are in a sketch or a feature panel.
+- **"This".** What you have selected (a feature, a face, edges) is sent
+  along with your message, so "make this hole bigger" works. The line above
+  the message box shows it; click it to leave the selection out.
 - **Review.** Nothing is kept until you press Keep; Discard puts the part back
   as it was before the assistant started. Kept changes are one undo step.
   "Try again" under your message discards the attempt and asks afresh.

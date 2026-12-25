@@ -769,6 +769,22 @@ impl App {
         self.last_distance.or(in_part).unwrap_or(10.0)
     }
 
+    /// What is selected, in words an agent can act on: "this face" needs a place and a direction.
+    fn selection_for_assistant(&self) -> Option<(String, String)> {
+        let p = |v: [f64; 3]| format!("[{:.2}, {:.2}, {:.2}]", v[0], v[1], v[2]);
+        if !self.selected_edges.is_empty() {
+            let points: Vec<String> = self.selected_edges.iter().filter_map(|id| self.edges.point_on(*id)).map(p).collect();
+            let label = if points.len() == 1 { "1 edge".to_string() } else { format!("{} edges", points.len()) };
+            return Some((label, format!("{} of the body, each given by a point on it: {}", if points.len() == 1 { "an edge" } else { "edges" }, points.join(", "))));
+        }
+        if let Some(face) = self.selected_face {
+            let (at, normal) = (self.faces.point_on(face)?, self.faces.faces.get(face as usize)?.normal);
+            return Some(("a face".into(), format!("a face of the body: a point on it is {}, and it faces [{:.2}, {:.2}, {:.2}]", p(at), normal.x, normal.y, normal.z)));
+        }
+        let id = self.selected.as_ref()?;
+        Some((format!("“{id}”"), format!("the feature \"{id}\"")))
+    }
+
     fn add_extrude(&mut self, op: Op) {
         // Use the selected sketch, else the newest one.
         let sketches = self.sketch_ids();
@@ -1305,6 +1321,10 @@ if open == Some(true) {
                     None
                 };
                 let (response, on_arrow) = Self::tree_row(ui, depth, open, glyph, &feature.id, fill, feature.suppressed, !locked);
+                // Made or changed by the assistant and not yet kept: marked until the person decides.
+                if self.chat.under_review(&feature.id) {
+                    ui.painter().text(response.rect.right_center() - egui::vec2(12.0, 0.0), Align2::CENTER_CENTER, icon::SPARKLE, FontId::proportional(12.0), theme::accent());
+                }
                 if feature.suppressed {
                     ui.painter().text(response.rect.right_center() - egui::vec2(12.0, 0.0), Align2::RIGHT_CENTER, icon::EYE_SLASH, FontId::proportional(13.0), theme::faint());
                 }
@@ -2409,6 +2429,24 @@ if open == Some(true) {
 
     /// Scripted states used to render screenshots of the interface for review.
     fn load_demo(&mut self, name: &str) {
+        // A part of one's own for the pictures: a file of commands, run before anything else.
+        if let Some(commands) = std::env::var_os("SPROCKY_DEMO_PART").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Vec<Command>>(&t).ok()) {
+            self.exec(Command::Clear);
+            for command in commands {
+                self.exec(command);
+            }
+            self.modified = false;
+            self.fit(Some(iso_rotation()));
+            match name {
+                "chat" => self.chat.demo(false),
+                "wireframe" => self.display = Display::Wireframe,
+                "hidden" => self.display = Display::HiddenRemoved,
+                "dark" => {}
+                _ => self.selected = self.engine.features().last().map(|f| f.id.clone()),
+            }
+            self.camera.finish_animation();
+            return;
+        }
         let send = |app: &mut Self, json: &str| {
             let command: Command = serde_json::from_str(json).expect("demo command");
             app.exec(command);
@@ -2645,6 +2683,7 @@ impl eframe::App for App {
         egui::Panel::left("feature tree").exact_size(theme::SIDE_PANEL).resizable(false).frame(egui::Frame::new().fill(theme::panel())).show(ui, |ui| self.feature_tree(ui));
         // Agents' changes arrive here; they wait while the person is in the middle of an edit of their own.
         let busy = self.sketch.is_some() || self.editing.is_some();
+        self.chat.selection = self.selection_for_assistant();
         let mut agents = self.chat.pump(&mut self.engine, busy);
         if self.chat.open {
             egui::Panel::right("assistant").exact_size(crate::chat::WIDTH).resizable(false).frame(egui::Frame::new().fill(theme::panel())).show(ui, |ui| {

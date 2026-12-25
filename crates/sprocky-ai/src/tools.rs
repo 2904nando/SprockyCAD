@@ -14,7 +14,7 @@ Work the way a careful CAD user does:\n\
 3. Build one block at a time with `apply`, saying which block it belongs to. Give features short names that say what they are (\"Base plate\", \"Mounting holes\"). Fully define sketches with dimensions; prefer a few simple features to one clever one.\n\
 4. After each change read the result: the volume and size tell you whether it did what you meant. If a command fails, read the error and hint, fix that one thing and try again.\n\
 5. The person watches the part change as you work and reviews everything before it is kept. They may edit the part or send notes while you work: follow the notes, and call `get_part` again before building on something they may have changed.\n\
-Units are millimetres and degrees. Y is up. Say briefly what you are doing as you go, and finish with a one or two sentence summary including anything you were unsure about. Do not invent dimensions the person gave you; where they gave none, choose sensible ones and say which you chose.";
+6. When asked to make a part printable or to check it for 3D printing, call `print_check` first, change the part (chamfer instead of fillet under overhangs, flat base, no thin walls), and call it again to confirm the overhang went down.\nUnits are millimetres and degrees. Y is up. Say briefly what you are doing as you go, and finish with a one or two sentence summary including anything you were unsure about. Do not invent dimensions the person gave you; where they gave none, choose sensible ones and say which you chose.";
 
 pub struct Tool {
     pub name: &'static str,
@@ -42,6 +42,11 @@ pub fn tools(with_look: bool) -> Vec<Tool> {
                 "commands": {"type": "array", "items": {"type": "object", "description": "One command, e.g. {\"cmd\":\"add\",\"feature\":{...}}"}}}}),
         },
     ];
+    all.push(Tool {
+        name: "print_check",
+        description: "How the part would 3D print (FDM) resting on each of its six sides: height, area touching the bed, and area of overhang steeper than 45° that would need support. Recommends the best way up. Use it before and after changing a part for printing.",
+        schema: json!({"type": "object", "properties": {}}),
+    });
     if with_look {
         all.push(attachments());
         all.push(Tool {
@@ -150,10 +155,65 @@ pub fn run<K: Kernel>(engine: &mut Engine<K>, reach: Reach, tool: &str, args: &V
                 _ => ToolResult::failed("Could not draw the part."),
             }
         }
+        "print_check" => match engine.render_mesh(0.05) {
+            Some(Ok(mesh)) => ToolResult::ok(print_check(&mesh).to_string()),
+            Some(Err(e)) => ToolResult::failed(e),
+            None => ToolResult::failed("There is no solid body yet."),
+        },
         // Only the app has anything the person attached.
         "attachments" => ToolResult::ok("The person attached no pictures."),
         other => ToolResult::failed(format!("There is no tool called `{other}`.")),
     }
+}
+
+/// Judge each of the six ways up for printing without support.
+pub fn print_check(mesh: &sprocky_core::RenderMesh) -> Value {
+    // Each triangle: its area, outward direction and corners.
+    let triangles: Vec<([f64; 3], f64, [[f64; 3]; 3])> = mesh
+        .indices
+        .chunks_exact(3)
+        .filter_map(|t| {
+            let p = [0, 1, 2].map(|k| mesh.positions[t[k] as usize].map(|v| v as f64));
+            let (u, v) = ([0, 1, 2].map(|k| p[1][k] - p[0][k]), [0, 1, 2].map(|k| p[2][k] - p[0][k]));
+            let cross = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let length = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+            // The corner order can run either way; the surface's own normal says which side is out.
+            let out = mesh.normals[t[0] as usize].map(|v| v as f64);
+            let sign = if cross[0] * out[0] + cross[1] * out[1] + cross[2] * out[2] < 0.0 { -1.0 } else { 1.0 };
+            (length > 1e-12).then(|| (cross.map(|c| sign * c / length), length / 2.0, p))
+        })
+        .collect();
+    let round = |v: f64| (v * 10.0).round() / 10.0;
+    let mut ways: Vec<Value> = [("+x", [1.0, 0.0, 0.0]), ("-x", [-1.0, 0.0, 0.0]), ("+y", [0.0, 1.0, 0.0]), ("-y", [0.0, -1.0, 0.0]), ("+z", [0.0, 0.0, 1.0]), ("-z", [0.0, 0.0, -1.0])]
+        .iter()
+        .map(|(name, up)| {
+            let along = |p: &[f64; 3]| p[0] * up[0] + p[1] * up[1] + p[2] * up[2];
+            let heights = triangles.iter().flat_map(|t| t.2.iter().map(along));
+            let (low, high) = heights.fold((f64::MAX, f64::MIN), |(a, b), h| (a.min(h), b.max(h)));
+            let (mut bed, mut overhang) = (0.0, 0.0);
+            for (normal, area, corners) in &triangles {
+                let facing_down = -(normal[0] * up[0] + normal[1] * up[1] + normal[2] * up[2]);
+                let lowest = corners.iter().map(along).fold(f64::MAX, f64::min) - low;
+                if facing_down > 0.999 && lowest < 0.05 {
+                    bed += area; // lies on the bed
+                } else if facing_down > std::f64::consts::FRAC_1_SQRT_2 + 1e-6 && lowest > 0.05 {
+                    overhang += area; // steeper than 45° from upright, in mid-air
+                }
+            }
+            json!({"up": name, "height_mm": round(high - low), "bed_contact_mm2": round(bed), "overhang_mm2": round(overhang)})
+        })
+        .collect();
+    // Least support first; then the most contact with the bed; then the lowest.
+    let key = |w: &Value| (w["overhang_mm2"].as_f64().unwrap_or(0.0), -w["bed_contact_mm2"].as_f64().unwrap_or(0.0), w["height_mm"].as_f64().unwrap_or(0.0));
+    ways.sort_by(|a, b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
+    let best = ways[0].clone();
+    let verdict = if best["overhang_mm2"].as_f64() == Some(0.0) { "prints without support this way up" } else { "needs support whichever way up; this way needs the least" };
+    json!({
+        "recommended": best,
+        "verdict": verdict,
+        "all_ways_up": ways,
+        "notes": "Overhang counts surfaces facing down more steeply than 45° from upright that are not on the bed. Chamfers of 45° print without support where a fillet or flat ceiling would not; holes with a horizontal axis count as overhang but small ones (under about 6 mm) usually bridge. Wall thickness and bridges are not checked: keep walls at least 1.2 mm.",
+    })
 }
 
 /// An engine of its own, for an agent working on a file with no app open.

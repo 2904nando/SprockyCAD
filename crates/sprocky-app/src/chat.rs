@@ -101,6 +101,10 @@ pub struct Outcome {
 
 pub struct Chat {
     pub open: bool,
+    /// What the person has selected in the app, as a short label and as a description for the agent.
+    pub selection: Option<(String, String)>,
+    /// Send the selection along with the next message.
+    with_selection: bool,
     ctx: egui::Context,
     settings: Settings,
     keys: BTreeMap<String, Option<String>>,
@@ -143,6 +147,8 @@ impl Chat {
         let link_error = link::listen(request_sender.clone(), move || wake.request_repaint()).err().map(|e| e.to_string());
         Self {
             open: false,
+            selection: None,
+            with_selection: true,
             ctx: ctx.clone(),
             settings,
             keys: BTreeMap::new(),
@@ -180,6 +186,11 @@ impl Chat {
             run.stop.store(true, Ordering::Relaxed);
         }
         link::close();
+    }
+
+    /// This feature was made or changed by an agent and has not been kept yet.
+    pub fn under_review(&self, feature: &str) -> bool {
+        self.review.is_some() && self.items.iter().any(|i| matches!(i, Item::Step(s) if !s.undone && s.checkpoint.is_some() && s.feature.as_deref() == Some(feature)))
     }
 
     /// Changes are waiting for a verdict.
@@ -360,6 +371,7 @@ impl Chat {
                     "guide" => "Read the modelling guide",
                     "get_part" => "Read the part",
                     "look" => "Looked at the part",
+                    "print_check" => "Checked how it would 3D print",
                     _ => "Asked for something unknown",
                 };
                 self.items.push(Item::Step(Step { from: from.clone(), ..quiet(title, &result) }));
@@ -398,6 +410,10 @@ impl Chat {
         }
         let mut parts: Vec<Part> = self.carry.drain(..).map(Part::Text).collect();
         parts.push(Part::Text(text.clone()));
+        // "Make this bigger" needs to know what "this" is.
+        if let (true, Some((_, what))) = (self.with_selection, &self.selection) {
+            parts.push(Part::Text(format!("(Selected in the app as this was sent: {what}.)")));
+        }
         let images = self.attached.len();
         self.sent_pictures = self.attached.iter().map(|(mime, data, _)| tools::Picture { mime: mime.clone(), data: data.clone() }).collect();
         parts.extend(self.attached.drain(..).map(|(mime, data, _)| Part::Image { mime, data }));
@@ -886,6 +902,14 @@ impl Chat {
             ui.add_space(4.0);
         }
         let running = self.running.is_some();
+        if let (Some((label, _)), false) = (&self.selection, running) {
+            let (glyph, tip) = if self.with_selection { (icon::CURSOR, "Sent along with your message, so “this” means what you have selected. Click to leave it out.") } else { (icon::CURSOR, "Not sent. Click to send your selection along with your message.") };
+            let text = RichText::new(format!("{glyph}  {}{}", if self.with_selection { "About " } else { "Not about " }, short(label, 30))).size(12.0).color(if self.with_selection { theme::accent() } else { theme::faint() });
+            if ui.add(egui::Button::new(text).frame(false)).on_hover_text(tip).clicked() {
+                self.with_selection = !self.with_selection;
+            }
+            ui.add_space(2.0);
+        }
         egui::Frame::new().fill(theme::raised()).stroke(Stroke::new(1.0, theme::border())).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
             let hint = if running { "Add a note for the assistant…" } else { "Describe a part, or what to change…" };
             let field = ui.add(egui::TextEdit::multiline(&mut self.input).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY).frame(egui::Frame::NONE).return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter)));
@@ -938,25 +962,22 @@ impl Chat {
         }
     }
 
-    /// A made-up conversation, to see the panel without a provider.
-    pub fn demo(&mut self, settings: bool) {
+pub fn demo(&mut self, settings: bool) {
         self.open = true;
         self.show_settings = settings;
         self.settings.vision = true;
-        self.plan = [("Base plate", "60 × 40 × 10 mm"), ("Mounting holes", "Two 12 mm holes, through"), ("Rounded corners", "3 mm on the four upright edges")].iter().map(|(t, d)| Block { title: t.to_string(), detail: d.to_string() }).collect();
-        self.active_block = 3;
-        let step = |title: &str, detail: &str, ok: bool, checkpoint: Option<usize>| Item::Step(Step { title: title.into(), detail: detail.into(), ok, feature: None, checkpoint, undone: false, from: None });
+        self.plan = [("Base plate", "60 × 40 × 8 mm, four 6 mm holes"), ("Upright", "A 6 mm wall, 60 mm tall, edge to edge"), ("Top tube", "20 mm outside, 14 mm bore, along the wall"), ("Windows", "Two openings in the wall to save weight")].iter().map(|(t, d)| Block { title: t.to_string(), detail: d.to_string() }).collect();
+        self.active_block = 4;
+        let step = |title: &str, detail: &str, ok: bool, feature: Option<&str>| Item::Step(Step { title: title.into(), detail: detail.into(), ok, feature: feature.map(str::to_string), checkpoint: feature.map(|_| 0), undone: false, from: None });
         self.items = vec![
-            Item::User { text: "A 60 × 40 × 10 plate with two 12 mm holes, corners rounded".into(), images: 1, history_at: 0 },
-            Item::Assistant("I'll build this from three blocks.".into()),
-            step("Read the part", "", true, None),
+            Item::User { text: "A bracket: 60 × 40 base with four holes, an upright wall, and a 20 mm tube across the top".into(), images: 0, history_at: 0 },
             Item::Plan,
-            step("Added sketch “Base sketch”", "Fully defined", true, Some(0)),
-            step("Added extrusion “Base plate”", "24.0 cm³ · 60 × 40 × 10 mm", true, Some(1)),
-            Item::Note { text: "make the holes 14 instead".into(), delivered: true },
-            step("Added cut “Mounting holes”", "20.9 cm³ · 60 × 40 × 10 mm", true, Some(2)),
-            step("Added fillet “Rounded corners”", "No edge at that point. Give a point on the edge itself.", false, None),
-            Item::Assistant("That point missed the edge.\n\nI chose a **6 mm thickness** instead of 12 mm:\n- leaves *4 mm* around each hole\n- `Base plate` is unchanged".into()),
+            step("Added extrusion “Top tube”", "55.2 cm³ · 60 × 78 × 40 mm", true, Some("Top tube")),
+            step("Added cut “Bore”", "46.0 cm³ · 60 × 78 × 40 mm", true, Some("Bore")),
+            Item::Note { text: "add two windows in the wall to save weight".into(), delivered: true },
+            step("Added cut “Windows”", "40.6 cm³ · 60 × 78 × 40 mm", true, Some("Windows")),
+            step("Checked how it would 3D print", "", true, None),
+            Item::Assistant("The wall now has **two windows**, 16 × 28 mm each, which saves about *12%* of the material.\n\nFor printing:\n- lay it on its side (`+z` up): the tube and windows then need no support\n- the plate holes will bridge at 6 mm".into()),
         ];
         self.review = Some(Review { checkpoint: 0, changes: 3 });
         let (notes, _) = channel();
@@ -964,6 +985,7 @@ impl Chat {
         self.running = Some(Running { stop: Arc::new(AtomicBool::new(false)), notes, events });
     }
 }
+
 
 fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
