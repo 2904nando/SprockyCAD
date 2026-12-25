@@ -32,11 +32,18 @@ struct Settings {
     models: BTreeMap<String, String>,
     /// The model can take pictures: let it look at the part, and send it attached images.
     vision: bool,
+    /// The panel is showing. It starts open.
+    #[serde(default = "yes")]
+    open: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { providers: provider::presets(), current: 0, models: BTreeMap::new(), vision: false }
+        Self { providers: provider::presets(), current: 0, models: BTreeMap::new(), vision: false, open: true }
     }
 }
 
@@ -101,6 +108,8 @@ pub struct Outcome {
 
 pub struct Chat {
     pub open: bool,
+    /// Tint what the changes under review added and cut away.
+    pub show_changes: bool,
     /// What the person has selected in the app, as a short label and as a description for the agent.
     pub selection: Option<(String, String)>,
     /// Send the selection along with the next message.
@@ -146,7 +155,9 @@ impl Chat {
         let wake = ctx.clone();
         let link_error = link::listen(request_sender.clone(), move || wake.request_repaint()).err().map(|e| e.to_string());
         Self {
-            open: false,
+            // Pictures of the app taken for its documentation start without the panel.
+            open: settings.open && std::env::var_os("SPROCKY_DEMO").is_none(),
+            show_changes: true,
             selection: None,
             with_selection: true,
             ctx: ctx.clone(),
@@ -179,6 +190,14 @@ impl Chat {
     pub fn toggle(&mut self) {
         self.open = !self.open;
         self.focus_input = self.open;
+        self.remember_open();
+    }
+
+    fn remember_open(&mut self) {
+        if std::env::var_os("SPROCKY_DEMO").is_none() && self.settings.open != self.open {
+            self.settings.open = self.open;
+            self.save_settings();
+        }
     }
 
     pub fn close(&mut self) {
@@ -643,6 +662,7 @@ impl Chat {
                 let small = |glyph: &str, on: bool| egui::Button::new(RichText::new(glyph).size(15.0).color(if on { theme::accent() } else { theme::muted() })).frame(false).min_size(egui::vec2(24.0, 24.0));
                 if ui.add(small(icon::X, false)).on_hover_text("Close the assistant").clicked() {
                     self.open = false;
+                    self.remember_open();
                 }
                 if ui.add(small(icon::GEAR, self.show_settings)).on_hover_text("Providers and API keys").clicked() {
                     self.show_settings = !self.show_settings;
@@ -730,6 +750,8 @@ impl Chat {
         ui.label(RichText::new("Describe a part, or what to change.").size(14.0).strong());
         ui.add_space(4.0);
         ui.label(RichText::new("The assistant plans the part as building blocks, then builds it step by step in front of you. You can stop it, send notes while it works, step back to any point, and nothing is kept until you say so.").color(theme::muted()));
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!("{}  Select a face, an edge or a feature first and it knows what you mean by “this”.", icon::CURSOR)).color(theme::muted()));
         ui.add_space(10.0);
         for example in ["A 60 × 40 × 8 mm plate with a 6 mm hole near each corner", "A flanged bushing: 30 mm flange, 16 mm body, 8 mm bore", "Round all the outside vertical edges by 3 mm"] {
             if ui.add(egui::Button::new(RichText::new(example).color(theme::text())).wrap().min_size(egui::vec2(ui.available_width(), theme::HIT))).clicked() {
@@ -885,7 +907,26 @@ impl Chat {
                     });
                 });
             });
-            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let dot = |ui: &mut egui::Ui, color: Color32, what: &str| {
+                    let (spot, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+                    ui.painter().circle_filled(spot.center(), 4.0, color);
+                    ui.label(RichText::new(what).size(11.5).color(theme::muted()));
+                    ui.add_space(6.0);
+                };
+                if self.show_changes {
+                    dot(ui, Color32::from_rgb(56, 189, 115), "added");
+                    dot(ui, Color32::from_rgb(237, 84, 77), "cut away");
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (glyph, tip) = if self.show_changes { (icon::EYE, "Hide the colours and see the part as it will be") } else { (icon::EYE_SLASH, "Colour what the changes added and cut away") };
+                    if ui.add(egui::Button::new(RichText::new(format!("{glyph}  {}", if self.show_changes { "Hide colours" } else { "Show what changed" })).size(11.5).color(theme::muted())).frame(false)).on_hover_text(tip).clicked() {
+                        self.show_changes = !self.show_changes;
+                    }
+                });
+            });
+            ui.add_space(4.0);
         }
         if !self.attached.is_empty() {
             let mut remove = None;
@@ -908,6 +949,9 @@ impl Chat {
             if ui.add(egui::Button::new(text).frame(false)).on_hover_text(tip).clicked() {
                 self.with_selection = !self.with_selection;
             }
+            ui.add_space(2.0);
+        } else if !running {
+            ui.label(RichText::new(format!("{}  Select a face, edge or feature to talk about “this”", icon::CURSOR)).size(12.0).color(theme::faint()));
             ui.add_space(2.0);
         }
         egui::Frame::new().fill(theme::raised()).stroke(Stroke::new(1.0, theme::border())).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
@@ -1242,6 +1286,8 @@ mod tests {
             assert!(engine.apply(serde_json::from_value(command.clone()).unwrap()).ok);
         }
         let rest = plate().as_array().unwrap()[2..].to_vec();
+        assert!(chat.open, "the panel starts open");
+        chat.open = false;
         let (built, _) = call(&mut chat, &mut engine, "Claude Code", "apply", json!({"commands": rest}));
         assert!(built.ok && chat.open, "work from outside opens the panel so it is seen");
         assert!(chat.items.iter().any(|i| matches!(i, Item::Step(s) if s.from.as_deref() == Some("Claude Code"))));

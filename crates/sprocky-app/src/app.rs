@@ -333,6 +333,11 @@ pub struct App {
     scene_dirty: bool,
     /// The assistant panel, and the door agents come in through.
     chat: Chat,
+    /// The body as last drawn.
+    last_mesh: Option<sprocky_core::RenderMesh>,
+    /// The body as it was before the changes now under review.
+    review_base: Option<sprocky_core::RenderMesh>,
+    show_changes: bool,
     /// The row of display styles is showing next to its button.
     display_open: bool,
     /// The distance last accepted for an extrusion or cut in this part.
@@ -387,6 +392,9 @@ impl App {
             scene,
             scene_dirty: true,
             chat: Chat::new(&cc.egui_ctx),
+            last_mesh: None,
+            review_base: None,
+            show_changes: true,
             last_size: [0, 0],
             camera: Camera::default(),
             path: None,
@@ -464,10 +472,16 @@ impl App {
         self.edges = before.as_ref().or(mesh.as_ref()).map(EdgeMap::build).unwrap_or_default();
         self.hover_edge = None;
         self.selected_edges.clear();
+        // With changes under review, what they added and cut away is tinted.
+        let changes = match (&self.review_base, &mesh) {
+            (Some(before), Some(after)) if self.show_changes => crate::ghost::diff(before, after, tolerance as f32),
+            _ => vec![],
+        };
         if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
-            scene.set_mesh(&render.device, mesh.as_ref(), &self.faces.triangle_face);
+            scene.set_mesh(&render.device, mesh.as_ref(), &self.faces.triangle_face, &changes);
             self.camera.scene = scene.bounds.unwrap_or((Vec3::ZERO, 100.0));
         }
+        self.last_mesh = mesh;
         self.scene_dirty = true;
     }
 
@@ -2439,6 +2453,14 @@ if open == Some(true) {
             self.fit(Some(iso_rotation()));
             match name {
                 "chat" => self.chat.demo(false),
+                "ghost" => {
+                    // The last two features, as if the assistant had just made them.
+                    let ids: Vec<String> = self.engine.features().iter().map(|f| f.id.clone()).collect();
+                    let from = ids.len().saturating_sub(6);
+                    self.review_base = self.engine.render_mesh_before(&ids[from], 0.05).and_then(Result::ok);
+                    self.chat.demo(false);
+                    self.refresh_mesh();
+                }
                 "wireframe" => self.display = Display::Wireframe,
                 "hidden" => self.display = Display::HiddenRemoved,
                 "dark" => {}
@@ -2684,6 +2706,7 @@ impl eframe::App for App {
         // Agents' changes arrive here; they wait while the person is in the middle of an edit of their own.
         let busy = self.sketch.is_some() || self.editing.is_some();
         self.chat.selection = self.selection_for_assistant();
+        let was_reviewing = self.chat.reviewing();
         let mut agents = self.chat.pump(&mut self.engine, busy);
         if self.chat.open {
             egui::Panel::right("assistant").exact_size(crate::chat::WIDTH).resizable(false).frame(egui::Frame::new().fill(theme::panel())).show(ui, |ui| {
@@ -2692,8 +2715,14 @@ impl eframe::App for App {
                 agents.select = drawn.select.or(agents.select.take());
             });
         }
+        // A review begins: remember the body as it was, to show what changed against it. It ends: forget it.
+        if self.chat.reviewing() != was_reviewing || self.chat.show_changes != self.show_changes {
+            self.review_base = if !self.chat.reviewing() { None } else if was_reviewing { self.review_base.take() } else { self.last_mesh.clone() };
+            self.show_changes = self.chat.show_changes;
+            agents.changed = true;
+        }
         if agents.changed {
-            self.modified = true;
+            self.modified |= self.chat.reviewing() || was_reviewing;
             if !self.engine.features().iter().any(|f| Some(&f.id) == self.selected.as_ref()) {
                 self.selected = None;
             }

@@ -15,7 +15,8 @@ through the same few tools:
 
 ## The assistant (in the app)
 
-Open it with the sparkle button at the top right, or Ctrl/Cmd+J.
+It is open when the app starts; the sparkle button at the top right, or
+Ctrl/Cmd+J, closes and reopens it, and the app remembers which you left it.
 
 - **Providers.** Claude (Anthropic's API) and anything that speaks the OpenAI
   chat format: DeepSeek, OpenAI, OpenRouter, Ollama, LM Studio. The gear opens
@@ -33,6 +34,10 @@ Open it with the sparkle button at the top right, or Ctrl/Cmd+J.
 - **"This".** What you have selected (a feature, a face, edges) is sent
   along with your message, so "make this hole bigger" works. The line above
   the message box shows it; click it to leave the selection out.
+- **Seeing what changed.** While changes wait for review, the 3D view tints
+  surface that was added green and surface laid bare by a cut red, against
+  the part as it was before the assistant started. "Hide colours" shows the
+  part as it will be.
 - **Review.** Nothing is kept until you press Keep; Discard puts the part back
   as it was before the assistant started. Kept changes are one undo step.
   "Try again" under your message discards the attempt and asks afresh.

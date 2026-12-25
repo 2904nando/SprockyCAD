@@ -123,7 +123,7 @@ pub fn run<K: Kernel>(engine: &mut Engine<K>, reach: Reach, tool: &str, args: &V
                 let command = match serde_json::from_value::<Command>(value.clone()) {
                     Ok(c) => c,
                     Err(e) => {
-                        results.push(json!({"ok": false, "error": {"code": "bad_command", "message": e.to_string(), "hint": "Call `guide` for the command format."}}));
+                        results.push(json!({"ok": false, "error": {"code": "bad_command", "message": e.to_string(), "hint": "The command is not in the right format; nothing was changed. The guide lists the exact fields of every feature, curve, relation and dimension: check the one this names."}}));
                         ok = false;
                         break;
                     }

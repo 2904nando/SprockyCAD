@@ -127,17 +127,33 @@ pub enum ConstraintKind {
     /// `a` and `b` are circles or arcs.
     EqualRadius { a: Id, b: Id },
     PointOnLine { point: Id, line: Id },
-    PointOnCircle { point: Id, circle: Id },
+    PointOnCircle {
+        point: Id,
+        #[serde(alias = "curve", alias = "arc")]
+        circle: Id,
+    },
     Midpoint { point: Id, line: Id },
-    Tangent { line: Id, circle: Id },
+    Tangent {
+        line: Id,
+        #[serde(alias = "curve", alias = "arc")]
+        circle: Id,
+    },
     /// Points `a` and `b` mirror each other across `line`.
     Symmetric { a: Id, b: Id, line: Id },
     Distance { a: Id, b: Id, value: f64 },
     HorizontalDistance { a: Id, b: Id, value: f64 },
     VerticalDistance { a: Id, b: Id, value: f64 },
     PointLineDistance { point: Id, line: Id, value: f64 },
-    Radius { circle: Id, value: f64 },
-    Diameter { circle: Id, value: f64 },
+    Radius {
+        #[serde(alias = "curve", alias = "arc")]
+        circle: Id,
+        value: f64,
+    },
+    Diameter {
+        #[serde(alias = "curve", alias = "arc")]
+        circle: Id,
+        value: f64,
+    },
     /// Angle between lines `a` and `b`.
     Angle { a: Id, b: Id, value: f64 },
 }

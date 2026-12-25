@@ -189,6 +189,8 @@ struct MeshVertex {
     normal: [f32; 3],
     /// Which face the triangle belongs to, for highlighting.
     face: f32,
+    /// Under review: 1 where material was added, 2 where it was cut away, else 0.
+    change: f32,
 }
 
 /// One corner of the quad that a line segment is widened into.
@@ -220,14 +222,16 @@ struct MeshOut {
     @builtin(position) position: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) @interpolate(flat) face: f32,
+    @location(2) @interpolate(flat) change: f32,
 };
 
 @vertex
-fn vs_mesh(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) face: f32) -> MeshOut {
+fn vs_mesh(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) face: f32, @location(3) change: f32) -> MeshOut {
     var out: MeshOut;
     out.position = u.view_proj * vec4<f32>(position, 1.0);
     out.normal = (u.view * vec4<f32>(normal, 0.0)).xyz;
     out.face = face;
+    out.change = change;
     return out;
 }
 
@@ -239,6 +243,12 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let key = normalize(vec3<f32>(-0.35, 0.55, 0.75));
     let shade = 0.52 * max(dot(n, key), 0.0) + 0.30 * max(n.z, 0.0) + 0.30;
     var color = u.base_color.rgb;
+    // Changes waiting for review: green where material was added, red where it was cut away.
+    if (in.change > 1.5) {
+        color = mix(color, vec3<f32>(0.93, 0.33, 0.30), 0.62);
+    } else if (in.change > 0.5) {
+        color = mix(color, vec3<f32>(0.22, 0.74, 0.45), 0.58);
+    }
     if (abs(in.face - u.highlight.y) < 0.5) {
         color = mix(color, u.select_color.rgb, u.select_color.a);
     } else if (abs(in.face - u.highlight.x) < 0.5) {
@@ -356,7 +366,7 @@ impl SceneRenderer {
         let mesh_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<MeshVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Float32],
         };
         let line_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<LineVertex>() as u64,
@@ -432,7 +442,7 @@ impl SceneRenderer {
 
     /// Replace the body being shown (or clear it).
     /// `faces` gives a face number for each triangle.
-    pub fn set_mesh(&mut self, device: &wgpu::Device, mesh: Option<&RenderMesh>, faces: &[u32]) {
+    pub fn set_mesh(&mut self, device: &wgpu::Device, mesh: Option<&RenderMesh>, faces: &[u32], changes: &[u8]) {
         use wgpu::util::DeviceExt;
         self.mesh = None;
         self.edges = None;
@@ -444,7 +454,7 @@ impl SceneRenderer {
             .indices
             .iter()
             .enumerate()
-            .map(|(k, i)| MeshVertex { position: mesh.positions[*i as usize], normal: mesh.normals[*i as usize], face: faces.get(k / 3).map_or(-2.0, |f| *f as f32) })
+            .map(|(k, i)| MeshVertex { position: mesh.positions[*i as usize], normal: mesh.normals[*i as usize], face: faces.get(k / 3).map_or(-2.0, |f| *f as f32), change: changes.get(k / 3).map_or(0.0, |c| *c as f32) })
             .collect();
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh vertices"), contents: bytemuck::cast_slice(&vertices), usage: wgpu::BufferUsages::VERTEX });
         self.mesh = Some((vertex_buffer, vertices.len() as u32));

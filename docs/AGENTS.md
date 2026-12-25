@@ -105,15 +105,27 @@ points to satisfy them, and the closed regions become the profiles.
   through, in order; repeat the first at the end to close it), `ellipse`
   (`center`, `major`, `minor`: the ends of its two half-axes). Add `"construction":true` for a helper
   curve that is not part of the outline.
-- Relations: `coincident`, `fixed`, `horizontal`, `vertical`,
-  `horizontal_points`, `vertical_points`, `parallel`, `perpendicular`,
-  `equal_length`, `equal_radius`, `point_on_line`, `point_on_circle`,
-  `midpoint`, `tangent`, `symmetric` (points `a` and `b` mirror each other
-  across `line`).
-- Dimensions (each has a `value`, in mm or degrees): `distance`,
-  `horizontal_distance`, `vertical_distance`, `point_line_distance`, `radius`,
-  `diameter`, `angle`.
-- The exact fields of each are in `crates/sprocky-core/src/sketch.rs`.
+- Relations and dimensions, with exactly the fields each takes (besides `id`
+  and `type`). `a`, `b` and `point` are point ids unless noted; `line` is a
+  line's curve id; `circle` is the curve id of a circle or an arc.
+
+  | `type` | Fields |
+  |---|---|
+  | `coincident`, `horizontal_points`, `vertical_points` | `a`, `b` |
+  | `fixed` | `point` |
+  | `horizontal`, `vertical` | `line` |
+  | `parallel`, `perpendicular`, `equal_length` | `a`, `b` (both lines) |
+  | `equal_radius` | `a`, `b` (both circles or arcs) |
+  | `point_on_line`, `midpoint` | `point`, `line` |
+  | `point_on_circle` | `point`, `circle` |
+  | `tangent` | `line`, `circle` |
+  | `symmetric` | `a`, `b`, `line` (the points mirror each other across it) |
+  | `distance`, `horizontal_distance`, `vertical_distance` | `a`, `b`, `value` |
+  | `point_line_distance` | `point`, `line`, `value` |
+  | `radius`, `diameter` | `circle`, `value` |
+  | `angle` | `a`, `b` (both lines), `value` in degrees |
+
+  Example: `{"id":8,"type":"diameter","circle":5,"value":12}`.
 - A `tangent` between a line and an arc that share an end point makes them
   meet smoothly there, which is how slots and rounded corners are built.
 - Any constraint may carry `"label":[dx,dy]`: where the app draws a

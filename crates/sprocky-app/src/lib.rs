@@ -2,6 +2,7 @@
 
 mod app;
 mod chat;
+mod ghost;
 mod markdown;
 mod faces;
 mod sketch_ui;
