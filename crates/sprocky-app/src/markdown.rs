@@ -69,13 +69,12 @@ fn line(ui: &mut egui::Ui, text: &str, size: f32, all_bold: bool) {
         }
         job
     };
-    let galley = ui.fonts_mut(|f| f.layout_job(job(false)));
-    let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
-    ui.painter().galley(rect.min, galley, theme::text());
+    // A label, so the text can be selected and copied.
+    let shown = ui.add(egui::Label::new(job(false)).selectable(true).wrap());
     // There is no bold face: bold runs are drawn a second time a hair to the right.
     if all_bold || runs.iter().any(|r| r.1.bold) {
         let again = ui.fonts_mut(|f| f.layout_job(job(true)));
-        ui.painter().galley(rect.min + egui::vec2(0.55, 0.0), again, theme::text());
+        ui.painter().galley(shown.rect.min + egui::vec2(0.55, 0.0), again, theme::text());
     }
 }
 

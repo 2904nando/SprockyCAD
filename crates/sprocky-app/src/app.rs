@@ -3485,7 +3485,11 @@ impl eframe::App for App {
                 let drawn = self.chat.ui(ui, &mut self.engine, busy);
                 agents.changed |= drawn.changed;
                 agents.select = drawn.select.or(agents.select.take());
+                agents.open = drawn.open;
             });
+        }
+        for file in std::mem::take(&mut agents.open) {
+            self.open_path(file);
         }
         // A review begins: remember the body as it was, to show what changed against it. It ends: forget it.
         if self.chat.reviewing() != was_reviewing || self.chat.show_changes != self.show_changes {

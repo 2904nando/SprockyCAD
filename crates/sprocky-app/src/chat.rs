@@ -105,6 +105,8 @@ pub struct Outcome {
     /// The model changed: redraw it.
     pub changed: bool,
     pub select: Option<String>,
+    /// Part files dropped on the window, to open in tabs.
+    pub open: Vec<std::path::PathBuf>,
 }
 
 pub struct Chat {
@@ -121,6 +123,8 @@ pub struct Chat {
     items: Vec<Item>,
     input: String,
     attached: Vec<Picture>,
+    /// Text files to send along: their names and what they say.
+    files: Vec<(String, String)>,
     /// The pictures that went with the latest message, to attach again if it is retried.
     last_attached: Vec<Picture>,
     /// The attached picture whose scale is being set, and the first point if one has been clicked.
@@ -171,6 +175,7 @@ impl Chat {
             items: vec![],
             input: String::new(),
             attached: vec![],
+            files: vec![],
             last_attached: vec![],
             scaling: None,
             sent_pictures: vec![],
@@ -417,7 +422,7 @@ impl Chat {
 
     fn send(&mut self) {
         let text = std::mem::take(&mut self.input).trim().to_string();
-        if text.is_empty() && self.attached.is_empty() {
+        if text.is_empty() && self.attached.is_empty() && self.files.is_empty() {
             return;
         }
         if let Some(run) = &self.running {
@@ -444,6 +449,9 @@ impl Chat {
         // "Make this bigger" needs to know what "this" is.
         if let (true, Some((_, what))) = (self.with_selection, &self.selection) {
             parts.push(Part::Text(format!("(Selected in the app as this was sent: {what}.)")));
+        }
+        for (name, contents) in self.files.drain(..) {
+            parts.push(Part::Text(format!("(The person attached the file \"{name}\":)\n```\n{contents}\n```")));
         }
         let images = self.attached.len();
         self.scaling = None;
@@ -559,6 +567,7 @@ impl Chat {
 
     pub fn ui<K: Kernel>(&mut self, ui: &mut egui::Ui, engine: &mut Engine<K>, busy: bool) -> Outcome {
         let mut outcome = Outcome::default();
+        self.take_dropped(ui.ctx(), &mut outcome);
         egui::Panel::top("assistant head").frame(egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 10, top: 10, bottom: 8 })).show(ui, |ui| self.header(ui));
         egui::Panel::bottom("assistant foot").frame(egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 10 })).show(ui, |ui| {
             outcome.changed |= self.footer(ui, engine, busy);
@@ -604,6 +613,9 @@ impl Chat {
                         Item::Assistant(text) => {
                             ui.add_space(2.0);
                             crate::markdown::show(ui, text.trim_end());
+                            if (self.running.is_none() || index + 1 < self.items.len()) && ui.add(egui::Button::new(RichText::new(format!("{}  Copy", icon::COPY)).size(11.0).color(theme::faint())).frame(false)).on_hover_text("Copy this reply").clicked() {
+                                ui.ctx().copy_text(text.trim().to_string());
+                            }
                         }
                         Item::Step(step) => {
                             if step_card(ui, step, self.running.is_some() && index + 1 == self.items.len()) {
@@ -943,6 +955,21 @@ impl Chat {
             });
             ui.add_space(4.0);
         }
+        if !self.files.is_empty() {
+            let mut remove = None;
+            ui.horizontal_wrapped(|ui| {
+                for (i, (name, text)) in self.files.iter().enumerate() {
+                    ui.label(RichText::new(format!("{}  {}", icon::FILE_TEXT, short(name, 22))).size(12.0)).on_hover_text(format!("{} characters", text.chars().count()));
+                    if ui.add(egui::Button::new(RichText::new(icon::X).size(11.0).color(theme::muted())).frame(false)).on_hover_text("Remove this file").clicked() {
+                        remove = Some(i);
+                    }
+                }
+            });
+            if let Some(i) = remove {
+                self.files.remove(i);
+            }
+            ui.add_space(4.0);
+        }
         if !self.attached.is_empty() {
             let mut remove = None;
             ui.horizontal_wrapped(|ui| {
@@ -986,13 +1013,16 @@ impl Chat {
             let enter = field.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if self.settings.vision {
-                    if ui.add(egui::Button::new(RichText::new(icon::PAPERCLIP).size(15.0).color(theme::muted())).frame(false)).on_hover_text("Attach a drawing or photo for the assistant to model from").clicked() {
-                        self.attach();
-                    }
+                if ui.add(egui::Button::new(RichText::new(icon::PAPERCLIP).size(15.0).color(theme::muted())).frame(false)).on_hover_text("Attach a drawing, photo or text file. You can also drop files on the window.").clicked() {
+                    self.attach();
+                }
+                if ui.add(egui::Button::new(RichText::new(icon::CLIPBOARD_TEXT).size(15.0).color(theme::muted())).frame(false)).on_hover_text("Paste text or a picture from the clipboard").clicked() {
+                    self.focus_input = true;
+                    field.request_focus();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_send = !self.input.trim().is_empty() || !self.attached.is_empty();
+                    let can_send = !self.input.trim().is_empty() || !self.attached.is_empty() || !self.files.is_empty();
                     let send = ui.add_enabled(can_send, egui::Button::new(RichText::new(icon::PAPER_PLANE_TILT).size(15.0).color(if can_send { theme::on_accent() } else { theme::faint() })).fill(if can_send { theme::accent() } else { Color32::TRANSPARENT }).min_size(egui::vec2(30.0, 26.0)));
                     if send.on_hover_text(if running { "Send as a note  (Enter)" } else { "Send  (Enter)" }).clicked() || (enter && can_send) {
                         self.send();
@@ -1010,15 +1040,62 @@ impl Chat {
     }
 
     fn attach(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() else { return };
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "picture".into());
-        match std::fs::read(&path).map_err(|e| format!("Could not read {name}: {e}")).and_then(|bytes| Picture::load(&name, &bytes)) {
-            Ok(picture) => {
-                self.attached.push(picture);
-                // Straight to its scale: a picture with one is worth far more to the assistant.
-                self.scaling = Some((self.attached.len() - 1, None));
+        for path in rfd::FileDialog::new().pick_files().unwrap_or_default() {
+            self.take_file(&path);
+        }
+    }
+
+    /// Attach a file: a picture to look at, or text to read. Returns false for a part or assembly, which is opened instead.
+    fn take_file(&mut self, path: &std::path::Path) -> bool {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+        let kind = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
+        if kind == "json" && (name.ends_with(".sprocky.json") || name.ends_with(".assembly.json")) {
+            return false;
+        }
+        match std::fs::read(path) {
+            Err(e) => self.items.push(Item::Error(format!("Could not read {name}: {e}"))),
+            Ok(bytes) if matches!(kind.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") => match Picture::load(&name, &bytes) {
+                Ok(picture) => self.take_picture(picture),
+                Err(e) => self.items.push(Item::Error(e)),
+            },
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) if text.len() <= 200_000 => self.files.push((name, text)),
+                Ok(_) => self.items.push(Item::Info(format!("{name} is too long to send (over 200,000 characters)."))),
+                Err(_) => self.items.push(Item::Info(format!("{name} is not a picture or a text file, so the assistant cannot read it."))),
+            },
+        }
+        true
+    }
+
+    fn take_picture(&mut self, picture: Picture) {
+        if !self.settings.vision {
+            // A picture is no use unless pictures are sent.
+            self.settings.vision = true;
+            self.save_settings();
+            self.items.push(Item::Info("Pictures turned on, so the assistant can see what you attach. It needs a model that accepts images.".into()));
+        }
+        self.attached.push(picture);
+        // Straight to its scale: a picture with one is worth far more to the assistant.
+        self.scaling = Some((self.attached.len() - 1, None));
+    }
+
+    /// Pictures pasted from the clipboard and files dropped on the window.
+    fn take_dropped(&mut self, ctx: &egui::Context, outcome: &mut Outcome) {
+        let (pasted, dropped) = ctx.input(|i| (i.events.iter().filter_map(|e| if let egui::Event::PasteImage(image) = e { Some(image.clone()) } else { None }).collect::<Vec<_>>(), i.raw.dropped_files.clone()));
+        for image in pasted {
+            let rgba: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+            let mut png = std::io::Cursor::new(Vec::new());
+            let encoded = image::RgbaImage::from_raw(image.resolution()[0] as u32, image.resolution()[1] as u32, rgba).ok_or("the picture on the clipboard is damaged".to_string()).and_then(|i| image::DynamicImage::ImageRgba8(i).write_to(&mut png, image::ImageFormat::Png).map_err(|e| e.to_string()));
+            match encoded.and_then(|()| Picture::load("pasted picture.png", png.get_ref())) {
+                Ok(picture) => self.take_picture(picture),
+                Err(e) => self.items.push(Item::Error(e)),
             }
-            Err(e) => self.items.push(Item::Error(e)),
+        }
+        for file in dropped {
+            let path = file.path().to_path_buf();
+            if !path.as_os_str().is_empty() && !self.take_file(&path) {
+                outcome.open.push(path);
+            }
         }
     }
 
