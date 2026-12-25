@@ -64,6 +64,8 @@ struct Step {
     undone: bool,
     /// Who did it, when it was not the chat itself.
     from: Option<String>,
+    /// Which open document it was done in.
+    doc: u64,
 }
 
 enum Item {
@@ -93,8 +95,16 @@ struct Running {
     events: Receiver<FromWorker>,
 }
 
+/// Something only the app can do for an agent: it owns the tabs and the files.
+pub enum Ask {
+    NewPart(String),
+    SavePart(Option<String>),
+    /// Add parts and mates to the assembly (starting one if need be), or just read it.
+    Assemble(Value),
+}
+
 /// Changes waiting for the person's verdict.
-struct Review {
+pub struct Review {
     checkpoint: usize,
     changes: usize,
 }
@@ -111,6 +121,14 @@ pub struct Outcome {
 
 pub struct Chat {
     pub open: bool,
+    /// The document on screen, so steps and reviews stay with the one they belong to.
+    pub active_doc: u64,
+    /// Requests waiting for the app, each with the way to answer the agent.
+    pub asks: Vec<(Ask, Sender<ToolResult>)>,
+    /// How many other tabs have changes waiting for review.
+    pub other_reviews: usize,
+    /// The tab on screen is an assembly: part tools do not apply to it.
+    pub in_assembly: bool,
     /// The folder of the project being worked on. Its `.sprocky` folder keeps the notes and past sessions.
     pub project: Option<std::path::PathBuf>,
     /// The file this session is saved to, once it has something in it.
@@ -172,6 +190,10 @@ impl Chat {
             // Pictures of the app taken for its documentation start without the panel.
             open: settings.open && std::env::var_os("SPROCKY_DEMO").is_none(),
             show_changes: true,
+            active_doc: 0,
+            asks: vec![],
+            other_reviews: 0,
+            in_assembly: false,
             project: None,
             session_file: None,
             show_history: false,
@@ -229,7 +251,16 @@ impl Chat {
 
     /// This feature was made or changed by an agent and has not been kept yet.
     pub fn under_review(&self, feature: &str) -> bool {
-        self.review.is_some() && self.items.iter().any(|i| matches!(i, Item::Step(s) if !s.undone && s.checkpoint.is_some() && s.feature.as_deref() == Some(feature)))
+        self.review.is_some() && self.items.iter().any(|i| matches!(i, Item::Step(s) if !s.undone && s.doc == self.active_doc && s.checkpoint.is_some() && s.feature.as_deref() == Some(feature)))
+    }
+
+    /// The review of the document on screen, to keep with it while another is shown.
+    pub fn take_review(&mut self) -> Option<Review> {
+        self.review.take()
+    }
+
+    pub fn put_review(&mut self, review: Option<Review>) {
+        self.review = review;
     }
 
     /// A model is at work.
@@ -503,8 +534,12 @@ impl Chat {
             // An agent started elsewhere is at work: show what it does.
             self.open = true;
         }
-        let quiet = |title: &str, result: &ToolResult| Step { title: title.into(), detail: if result.ok { String::new() } else { result.text.clone() }, ok: result.ok, feature: None, checkpoint: None, undone: false, from: None };
+        let quiet = |title: &str, result: &ToolResult| Step { title: title.into(), detail: if result.ok { String::new() } else { result.text.clone() }, ok: result.ok, feature: None, checkpoint: None, undone: false, from: None, doc: 0 };
         let mut changed = false;
+        if self.in_assembly && matches!(request.tool.as_str(), "apply" | "look" | "print_check" | "save_part") {
+            let _ = request.reply.send(ToolResult::failed("The tab on screen is an assembly, which has no features of its own. Use `assemble` to add parts and mates (and `save_as` there to save it), or `new_part` to start another part."));
+            return false;
+        }
         let result = match request.tool.as_str() {
             "plan" => {
                 self.plan = request.args["blocks"].as_array().into_iter().flatten().map(|b| Block { title: b["title"].as_str().unwrap_or("Block").to_string(), detail: b["detail"].as_str().unwrap_or_default().to_string() }).collect();
@@ -531,7 +566,7 @@ impl Chat {
                     let (title, feature) = describe(&command);
                     // A sketch adds no material, so the body's size says nothing about it.
                     let silent = result.ok && command["feature"]["type"] == "sketch" && response["sketch"].is_null();
-                    self.items.push(Item::Step(Step { title, detail: if silent { String::new() } else { summarize(&response) }, ok: result.ok, feature, checkpoint: (result.ok && !reads).then_some(checkpoint), undone: false, from: from.clone() }));
+                    self.items.push(Item::Step(Step { title, detail: if silent { String::new() } else { summarize(&response) }, ok: result.ok, feature, checkpoint: (result.ok && !reads).then_some(checkpoint), undone: false, from: from.clone(), doc: self.active_doc }));
                     results.push(response);
                     ok = result.ok;
                     if !ok {
@@ -539,6 +574,34 @@ impl Chat {
                     }
                 }
                 ToolResult { ok, text: Value::Array(results).to_string(), pictures: vec![] }
+            }
+            "assemble" => {
+                let did = if request.args.as_object().is_none_or(|o| o.is_empty()) { "Read the assembly".to_string() } else { format!("Assembled: {} added, {} mated", count(request.args["add_parts"].as_array().map_or(0, Vec::len), "part"), count(request.args["mates"].as_array().map_or(0, Vec::len), "pair")) };
+                self.items.push(Item::Info(format!("{}  {did}", icon::STACK)));
+                self.asks.push((Ask::Assemble(request.args.clone()), request.reply));
+                return false;
+            }
+            "get_part" if self.in_assembly => {
+                self.asks.push((Ask::Assemble(json!({})), request.reply));
+                return false;
+            }
+            "new_part" | "save_part" => {
+                // The app does these: it answers once the tab or file exists.
+                let name = request.args["name"].as_str().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+                let (ask, title) = match (request.tool.as_str(), name) {
+                    ("new_part", Some(name)) => (Ask::NewPart(name.clone()), format!("Started a new part “{name}”")),
+                    ("new_part", None) => {
+                        let _ = request.reply.send(ToolResult::failed("Give the new part a name."));
+                        return false;
+                    }
+                    (_, name) => (Ask::SavePart(name.clone()), match name {
+                        Some(name) => format!("Saved the part as “{name}”"),
+                        None => "Saved the part".into(),
+                    }),
+                };
+                self.items.push(Item::Info(format!("{}  {title}", icon::FLOPPY_DISK)));
+                self.asks.push((ask, request.reply));
+                return false;
             }
             "remember" => {
                 let fact = request.args["fact"].as_str().unwrap_or_default().to_string();
@@ -659,9 +722,10 @@ impl Chat {
             false
         } else {
             let _ = engine.rollback(review.checkpoint);
+            let here = self.active_doc;
             for item in &mut self.items {
                 if let Item::Step(step) = item {
-                    step.undone |= step.checkpoint.is_some();
+                    step.undone |= step.checkpoint.is_some() && step.doc == here;
                 }
             }
             self.items.push(Item::Info("Discarded the changes.".into()));
@@ -676,9 +740,10 @@ impl Chat {
         let (checkpoint, title) = (*checkpoint, title.clone());
         let _ = engine.rollback(checkpoint);
         let mut dropped = 0;
+        let here = self.active_doc;
         for item in &mut self.items[index..] {
             if let Item::Step(step) = item {
-                if step.checkpoint.is_some() && !step.undone {
+                if step.checkpoint.is_some() && !step.undone && step.doc == here {
                     step.undone = true;
                     dropped += 1;
                 }
@@ -783,7 +848,7 @@ impl Chat {
                             if step_card(ui, step, self.running.is_some() && index + 1 == self.items.len()) {
                                 outcome.select = step.feature.clone();
                             }
-                            if step.checkpoint.is_some() && !step.undone && self.review.is_some() && !busy {
+                            if step.checkpoint.is_some() && !step.undone && step.doc == self.active_doc && self.review.is_some() && !busy {
                                 let card = ui.min_rect();
                                 let spot = egui::Rect::from_min_size(egui::pos2(card.right() - 26.0, ui.cursor().top() - 31.0), egui::vec2(22.0, 22.0));
                                 if ui.put(spot, egui::Button::new(RichText::new(icon::ARROW_COUNTER_CLOCKWISE).size(13.0).color(theme::muted())).frame(false)).on_hover_text("Go back to just before this step").clicked() {
@@ -821,7 +886,7 @@ impl Chat {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         let waiting = busy && self.requests_waiting();
-                        ui.label(RichText::new(if waiting { "Waiting for you to finish your edit…" } else { "Working…" }).color(theme::muted()));
+                        ui.label(RichText::new(if waiting { "Waiting for you to finish the sketch or feature you have open…" } else { "Working…" }).color(theme::muted()));
                     });
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
                 }
@@ -1137,6 +1202,10 @@ impl Chat {
             }
             ui.add_space(4.0);
         }
+        if self.other_reviews > 0 {
+            ui.label(RichText::new(format!("{}  {} with changes to review", icon::STACK, if self.other_reviews == 1 { "1 other tab".to_string() } else { format!("{} other tabs", self.other_reviews) })).size(12.0).color(theme::accent()));
+            ui.add_space(4.0);
+        }
         if !self.attached.is_empty() {
             let mut remove = None;
             ui.horizontal_wrapped(|ui| {
@@ -1349,7 +1418,7 @@ impl Chat {
         self.settings.vision = true;
         self.plan = [("Base plate", "60 × 40 × 8 mm, four 6 mm holes"), ("Upright", "A 6 mm wall, 60 mm tall, edge to edge"), ("Top tube", "20 mm outside, 14 mm bore, along the wall"), ("Windows", "Two openings in the wall to save weight")].iter().map(|(t, d)| Block { title: t.to_string(), detail: d.to_string() }).collect();
         self.active_block = 4;
-        let step = |title: &str, detail: &str, ok: bool, feature: Option<&str>| Item::Step(Step { title: title.into(), detail: detail.into(), ok, feature: feature.map(str::to_string), checkpoint: feature.map(|_| 0), undone: false, from: None });
+        let step = |title: &str, detail: &str, ok: bool, feature: Option<&str>| Item::Step(Step { title: title.into(), detail: detail.into(), ok, feature: feature.map(str::to_string), checkpoint: feature.map(|_| 0), undone: false, from: None, doc: 0 });
         self.items = vec![
             Item::User { text: "A bracket: 60 × 40 base with four holes, an upright wall, and a 20 mm tube across the top".into(), images: 0, history_at: 0 },
             Item::Plan,

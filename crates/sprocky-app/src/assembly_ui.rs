@@ -235,6 +235,64 @@ impl AssemblyDoc {
         self.seen = (face, selected_edges.to_vec());
     }
 
+    /// What an agent asked for: parts to add, mates to add or remove. Returns the assembly as it then stands.
+    /// If any of it cannot be done, nothing is changed.
+    pub fn agent(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        use serde_json::{json, Value};
+        let (before, loaded) = (self.assembly.clone(), self.loaded.len());
+        let mut work = || -> Result<(), String> {
+            for name in args["add_parts"].as_array().into_iter().flatten() {
+                let name = name.as_str().ok_or("`add_parts` is a list of part names")?;
+                let file = if name.ends_with(".json") { name.to_string() } else { format!("{name}.sprocky.json") };
+                let path = self.folder.join(&file);
+                if !path.exists() {
+                    return Err(format!("There is no saved part “{name}” in the project folder. Save it first with `save_part`."));
+                }
+                self.add_part(&path);
+                if let Some(why) = self.loaded.last().and_then(|l| l.error.clone()) {
+                    return Err(format!("“{name}” could not be used: {why}"));
+                }
+            }
+            if let Some(gone) = args["remove_mates"].as_array() {
+                self.assembly.mates.retain(|m| !gone.iter().any(|g| g.as_str() == Some(m.id.as_str())));
+            }
+            for mate in args["mates"].as_array().into_iter().flatten() {
+                let mut mate = mate.clone();
+                for side in ["a", "b"] {
+                    // A part may be named instead of numbered.
+                    if let Some(name) = mate[side]["part"].as_str() {
+                        let index = self.assembly.parts.iter().position(|p| p.id.eq_ignore_ascii_case(name)).ok_or_else(|| format!("There is no part “{name}” in the assembly. Its parts are: {}.", self.assembly.parts.iter().map(|p| p.id.as_str()).collect::<Vec<_>>().join(", ")))?;
+                        mate[side]["part"] = json!(index);
+                    }
+                }
+                if mate["id"].is_null() {
+                    mate["id"] = json!(format!("{} {}", mate["type"].as_str().unwrap_or("mate"), self.assembly.mates.len() + 1));
+                }
+                let mate: Mate = serde_json::from_value(mate).map_err(|e| format!("A mate is not in the right form ({e}). Each needs `type`, and `a` and `b` as {{\"part\": name, \"place\": {{\"type\": \"axis\"|\"plane\"|\"point\", ...}}}}."))?;
+                self.assembly.mates.push(mate);
+            }
+            Ok::<(), String>(())
+        };
+        if let Err(why) = work() {
+            self.assembly = before;
+            self.loaded.truncate(loaded);
+            return Err(why);
+        }
+        if self.assembly != before {
+            self.undo.push(before);
+        }
+        self.solve();
+        self.picks.clear();
+        Ok(json!({
+            "every_mate_holds": self.report.solved,
+            "ways_parts_can_still_move": self.report.freedom,
+            "unmet_mates": self.report.unmet,
+            "invalid_mates": self.report.invalid,
+            "parts": self.assembly.parts.iter().map(|p| json!({"id": p.id, "file": p.file, "fixed": p.fixed, "position": p.position, "rotation": p.rotation})).collect::<Vec<Value>>(),
+            "mates": self.assembly.mates.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        }))
+    }
+
     /// Add the first mate on offer for the two things picked.
     pub fn accept_offer(&mut self) {
         if let [a, b] = self.picks.clone().as_slice() {
@@ -460,6 +518,21 @@ mod tests {
         doc.save(&file).unwrap();
         let again = AssemblyDoc::open(&file).unwrap();
         assert!(again.report.solved && again.assembly.mates.len() == 1 && again.loaded.iter().all(|l| l.mesh.is_some()));
+
+        // An agent does the same by name, and a mistake changes nothing.
+        let mut built = AssemblyDoc::new(dir.clone());
+        let missing = built.agent(&serde_json::json!({"add_parts": ["plate", "bolt"]})).unwrap_err();
+        assert!(missing.contains("bolt") && built.assembly.parts.is_empty() && built.loaded.is_empty(), "{missing}");
+        let result = built
+            .agent(&serde_json::json!({"add_parts": ["plate", "pin"], "mates": [
+                {"type": "concentric", "a": {"part": "plate", "place": {"type": "axis", "at": [20, 15, 0], "direction": [0, 0, 1]}}, "b": {"part": "Pin", "place": {"type": "axis", "at": [0, 0, 0], "direction": [0, 0, 1]}}},
+                {"type": "coincident", "flip": true, "a": {"part": 0, "place": {"type": "plane", "at": [0, 0, 10], "normal": [0, 0, 1]}}, "b": {"part": 1, "place": {"type": "plane", "at": [0, 0, 30], "normal": [0, 0, 1]}}}]}))
+            .unwrap();
+        assert_eq!((result["every_mate_holds"].as_bool(), result["ways_parts_can_still_move"].as_u64()), (Some(true), Some(1)), "{result}");
+        let top = built.assembly.parts[1].point([0.0, 0.0, 30.0]);
+        assert!((top[0] - 20.0).abs() < 1e-4 && (top[1] - 15.0).abs() < 1e-4 && (top[2] - 10.0).abs() < 1e-4, "the pin's top is flush with the plate's: {top:?}");
+        assert!(built.agent(&serde_json::json!({"mates": [{"type": "parallel", "a": {"part": "lid", "place": {}}, "b": {"part": 0, "place": {}}}]})).unwrap_err().contains("lid"));
+        assert_eq!(built.assembly.mates.len(), 2);
 
         // Taking the plate out takes its mate with it; undo brings both back.
         doc.remove_part(0);

@@ -14,7 +14,7 @@ Work the way a careful CAD user does:\n\
 3. Build one block at a time with `apply`, saying which block it belongs to. Give features short names that say what they are (\"Base plate\", \"Mounting holes\"). Fully define sketches with dimensions; prefer a few simple features to one clever one.\n\
 4. After each change read the result: the volume and size tell you whether it did what you meant. If a command fails, read the error and hint, fix that one thing and try again.\n\
 5. The person watches the part change as you work and reviews everything before it is kept. They may edit the part or send notes while you work: follow the notes, and call `get_part` again before building on something they may have changed.\n\
-6. When asked to make a part printable or to check it for 3D printing, call `print_check` first, change the part (chamfer instead of fillet under overhangs, flat base, no thin walls), and call it again to confirm the overhang went down.\n7. When the person states something that should outlast this conversation (what the part is for, a fixed dimension, a material, how they like things done), call `remember` with it.\nUnits are millimetres and degrees. Y is up. Say briefly what you are doing as you go, and finish with a one or two sentence summary including anything you were unsure about. Do not invent dimensions the person gave you; where they gave none, choose sensible ones and say which you chose.";
+6. When asked to make a part printable or to check it for 3D printing, call `print_check` first, change the part (chamfer instead of fillet under overhangs, flat base, no thin walls), and call it again to confirm the overhang went down.\n8. When a design is made of several parts (a box and its lid, a bracket and a pin), give each its own part: build the first, `save_part` it, then `new_part` for the next. Name them for what they are. When every part is saved, put them together with `assemble`: add the parts, then mate them (a shaft in a hole is concentric plus a coincident pair of faces), and check the result says every mate holds. Places are in each part's own coordinates, which you know from having built it.\n7. When the person states something that should outlast this conversation (what the part is for, a fixed dimension, a material, how they like things done), call `remember` with it.\nUnits are millimetres and degrees. Y is up. Say briefly what you are doing as you go, and finish with a one or two sentence summary including anything you were unsure about. Do not invent dimensions the person gave you; where they gave none, choose sensible ones and say which you chose.";
 
 pub struct Tool {
     pub name: &'static str,
@@ -46,6 +46,25 @@ pub fn tools(with_look: bool) -> Vec<Tool> {
         name: "print_check",
         description: "How the part would 3D print (FDM) resting on each of its six sides: height, area touching the bed, and area of overhang steeper than 45° that would need support. Recommends the best way up. Use it before and after changing a part for printing.",
         schema: json!({"type": "object", "properties": {}}),
+    });
+    all.push(Tool {
+        name: "new_part",
+        description: "Start a new, empty part in its own tab, in the project folder. Use it when a design needs more than one part: one part per call, each built with `apply` and saved with `save_part`. The part you were working on stays open in its tab with its changes waiting for the person's review.",
+        schema: json!({"type": "object", "required": ["name"], "properties": {"name": {"type": "string", "description": "A short name for the part, e.g. \"Base plate\". It becomes the file name."}}}),
+    });
+    all.push(Tool {
+        name: "save_part",
+        description: "Save the part on screen to the project folder. Give `name` to save it under a new name; leave it out to save where it already is.",
+        schema: json!({"type": "object", "properties": {"name": {"type": "string"}}}),
+    });
+    all.push(Tool {
+        name: "assemble",
+        description: "Put saved parts together in an assembly and mate them. Opens an assembly tab if none is on screen. With no arguments it returns the assembly as it is. A mate joins a place on one part to a place on another, each in its own part's coordinates: {\"type\":\"point\",\"at\":[x,y,z]}, {\"type\":\"axis\",\"at\":[..],\"direction\":[..]} (a straight edge, or the centre line of a hole or shaft) or {\"type\":\"plane\",\"at\":[..],\"normal\":[..]} (a flat face; the normal points out of the material). Mate types: coincident (optional \"flip\":true for flush faces), concentric, parallel, perpendicular, distance (\"value\" mm), angle (\"value\" degrees). The first part added is fixed; the others move to satisfy the mates. The result says whether every mate holds and how many ways the parts can still move (0 = fully held).",
+        schema: json!({"type": "object", "properties": {
+            "add_parts": {"type": "array", "items": {"type": "string"}, "description": "Names of saved parts in the project folder, e.g. [\"Base plate\", \"Pin\"]"},
+            "mates": {"type": "array", "items": {"type": "object", "description": "{\"type\":\"concentric\",\"a\":{\"part\":\"Base plate\",\"place\":{...}},\"b\":{\"part\":\"Pin\",\"place\":{...}}}"}},
+            "remove_mates": {"type": "array", "items": {"type": "string"}},
+            "save_as": {"type": "string", "description": "Save the assembly under this name"}}}),
     });
     all.push(Tool {
         name: "remember",
@@ -165,6 +184,8 @@ pub fn run<K: Kernel>(engine: &mut Engine<K>, reach: Reach, tool: &str, args: &V
             Some(Err(e)) => ToolResult::failed(e),
             None => ToolResult::failed("There is no solid body yet."),
         },
+        // Tabs and the project folder belong to the app. On a file of its own, an agent saves with the `save` command.
+        "new_part" | "save_part" | "assemble" => ToolResult::failed("This works when the SprockyCAD window is open. Here, use the `save` command in `apply`."),
         // Notes live with the project, which only the app knows.
         "remember" => ToolResult::failed("Notes are kept by the SprockyCAD app; open the project there."),
         // Only the app has anything the person attached.

@@ -408,6 +408,9 @@ pub struct App {
     project: Option<PathBuf>,
     project_files: Vec<PathBuf>,
     project_listed: f64,
+    /// A number for the document on screen, and the next one to give out.
+    doc_id: u64,
+    next_doc: u64,
     /// The tab on screen is an assembly, not a part.
     assembly: Option<crate::assembly_ui::AssemblyDoc>,
     /// The open tabs are shown side by side.
@@ -431,6 +434,10 @@ struct Parked {
     expanded: std::collections::HashSet<String>,
     display: Display,
     assembly: Option<crate::assembly_ui::AssemblyDoc>,
+    id: u64,
+    /// The assistant's changes in it that are still waiting for review, and the body before them.
+    review: Option<crate::chat::Review>,
+    review_base: Option<sprocky_core::RenderMesh>,
     /// Its own renderer, still holding the last picture drawn of it, and that picture's size.
     scene: Option<SceneRenderer>,
     pictured: [u32; 2],
@@ -491,6 +498,8 @@ impl App {
             project: None,
             project_files: vec![],
             project_listed: f64::NEG_INFINITY,
+            doc_id: 0,
+            next_doc: 1,
             assembly: None,
             split: false,
             split_demo: 0,
@@ -591,6 +600,21 @@ impl App {
         format!("{name}{}", if self.modified { " •" } else { "" })
     }
 
+    /// Save the part on screen where an agent asked, and tell it how that went.
+    fn save_for_agent(&mut self, path: PathBuf) -> sprocky_ai::ToolResult {
+        let response = self.engine.apply(Command::Save { path: path.to_string_lossy().into_owned() });
+        match response.error {
+            None => {
+                let name = tab_title(&Some(path.clone()));
+                self.path = Some(path);
+                self.modified = false;
+                self.project_listed = f64::NEG_INFINITY;
+                sprocky_ai::ToolResult::ok(format!("Saved as “{name}” in the project folder."))
+            }
+            Some(e) => sprocky_ai::ToolResult::failed(e.message),
+        }
+    }
+
     // --- tabs -------------------------------------------------------------------
 
     fn active_tab(&self) -> usize {
@@ -601,8 +625,6 @@ impl App {
     fn held_here(&self) -> Option<&'static str> {
         if self.sketch.is_some() || self.editing.is_some() {
             Some("Finish or cancel what you are editing first.")
-        } else if self.chat.reviewing() {
-            Some("Keep or discard the assistant's changes first.")
         } else if self.chat.working() {
             Some("The assistant is still working on this part. Stop it, or wait.")
         } else {
@@ -616,7 +638,10 @@ impl App {
         self.hover_edge = None;
         self.hover_plane = None;
         self.plane_pick = false;
-        self.review_base = None;
+        let (review, review_base) = (self.chat.take_review(), self.review_base.take());
+        let id = std::mem::replace(&mut self.doc_id, self.next_doc);
+        self.next_doc += 1;
+        self.chat.active_doc = self.doc_id;
         self.last_mesh = None;
         self.faces = FaceMap::default();
         self.edges = EdgeMap::default();
@@ -633,6 +658,9 @@ impl App {
             expanded: std::mem::take(&mut self.expanded),
             display: self.display,
             assembly: self.assembly.take(),
+            id,
+            review,
+            review_base,
             pictured: self.last_size,
             scene: {
                 let fresh = self.render.as_ref().map(|r| SceneRenderer::new(&r.device));
@@ -652,6 +680,10 @@ impl App {
         self.expanded = doc.expanded;
         self.display = doc.display;
         self.assembly = doc.assembly;
+        self.doc_id = doc.id;
+        self.chat.active_doc = doc.id;
+        self.chat.put_review(doc.review);
+        self.review_base = doc.review_base;
         if doc.scene.is_some() {
             self.scene = doc.scene;
         }
@@ -3475,8 +3507,8 @@ impl eframe::App for App {
         if let Some(doc) = &mut self.assembly {
             doc.follow_selection(&self.faces, &self.edges, self.selected_face, &self.selected_edges);
         }
-        // The assistant's tools work on parts; while an assembly is on screen its changes wait.
-        let busy = self.sketch.is_some() || self.editing.is_some() || self.assembly.is_some();
+        self.chat.in_assembly = self.assembly.is_some();
+        let busy = self.sketch.is_some() || self.editing.is_some();
         self.chat.selection = self.selection_for_assistant();
         // Notes and sessions belong to the project: its folder, or the folder of the part on screen.
         self.chat.project = self.project.clone().or_else(|| self.path.as_ref().and_then(|p| p.parent().map(PathBuf::from)));
@@ -3490,12 +3522,93 @@ impl eframe::App for App {
                 agents.open = drawn.open;
             });
         }
+        self.chat.other_reviews = self.tabs.iter().flatten().filter(|d| d.review.is_some()).count();
+        // What an agent asked of the app itself: a new tab, a save.
+        for (ask, reply) in std::mem::take(&mut self.chat.asks) {
+            let clean = |name: &str| name.trim().trim_end_matches(".json").trim_end_matches(".sprocky").chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '-' }).collect::<String>();
+            let folder = self.chat.project.clone().filter(|f| !f.as_os_str().is_empty());
+            let result = match (ask, folder) {
+                (crate::chat::Ask::Assemble(args), folder) => {
+                    let reading = args.as_object().is_none_or(|o| o.is_empty());
+                    if self.assembly.is_none() && reading {
+                        sprocky_ai::ToolResult::failed("No assembly is open. Call `assemble` with `add_parts` to start one.")
+                    } else if self.assembly.is_none() && folder.is_none() {
+                        sprocky_ai::ToolResult::failed("There is no project folder yet, so there are no saved parts to assemble. Ask the person to choose one with “Open project folder…”, save the parts there, then try again.")
+                    } else {
+                        if self.assembly.is_none() {
+                            // Start one in a new tab; the part that was on screen keeps its review.
+                            let from = self.active_tab();
+                            self.tabs[from] = Some(self.park());
+                            self.tabs.push(None);
+                            let folder = folder.clone().unwrap_or_default();
+                            self.project.get_or_insert(folder.clone());
+                            self.assembly = Some(crate::assembly_ui::AssemblyDoc::new(folder));
+                            self.chat.in_assembly = true;
+                        }
+                        let doc = self.assembly.as_mut().expect("just made");
+                        let outcome = doc.agent(&args);
+                        let saved = match (&outcome, args["save_as"].as_str().map(clean).filter(|n| !n.is_empty())) {
+                            (Ok(_), Some(name)) => {
+                                let path = doc.folder.join(format!("{name}.assembly.json"));
+                                Some(doc.save(&path).map(|()| path))
+                            }
+                            _ => None,
+                        };
+                        if !reading {
+                            self.modified = true;
+                            self.refresh_mesh();
+                            self.fit(Some(iso_rotation()));
+                        }
+                        match (outcome, saved) {
+                            (Err(why), _) => sprocky_ai::ToolResult::failed(why),
+                            (Ok(_), Some(Err(why))) => sprocky_ai::ToolResult::failed(format!("The assembly was made but could not be saved: {why}")),
+                            (Ok(state), saved) => {
+                                if let Some(Ok(path)) = saved {
+                                    self.path = Some(path);
+                                    self.modified = false;
+                                    self.project_listed = f64::NEG_INFINITY;
+                                }
+                                sprocky_ai::ToolResult::ok(state.to_string())
+                            }
+                        }
+                    }
+                }
+                (crate::chat::Ask::SavePart(None), _) if self.path.is_some() && self.assembly.is_none() => {
+                    let path = self.path.clone().expect("checked");
+                    self.save_for_agent(path)
+                }
+                (_, None) => sprocky_ai::ToolResult::failed("There is no project folder yet. Ask the person to choose one with “Open project folder…” in the menu (or to save this part somewhere once), then try again."),
+                (crate::chat::Ask::SavePart(name), Some(folder)) => match name.map(|n| clean(&n)).filter(|n| !n.is_empty()) {
+                    Some(name) if self.assembly.is_none() => self.save_for_agent(folder.join(format!("{name}.sprocky.json"))),
+                    _ => sprocky_ai::ToolResult::failed("Give a name to save this part under."),
+                },
+                (crate::chat::Ask::NewPart(name), Some(folder)) => {
+                    let name = clean(&name);
+                    let path = folder.join(format!("{name}.sprocky.json"));
+                    if name.is_empty() || path.exists() || self.tabs.iter().flatten().any(|d| d.path.as_ref() == Some(&path)) {
+                        sprocky_ai::ToolResult::failed(format!("There is already a part called “{name}” in this project. Choose another name."))
+                    } else {
+                        // The agent's own request: the tab it was working in keeps its review and steps aside.
+                        let from = self.active_tab();
+                        self.tabs[from] = Some(self.park());
+                        self.tabs.push(None);
+                        self.path = Some(path);
+                        self.project.get_or_insert(folder);
+                        self.refresh_mesh();
+                        agents.changed = false;
+                        sprocky_ai::ToolResult::ok(format!("A new, empty part “{name}” is open in its own tab. Build it with `apply`, then `save_part`."))
+                    }
+                }
+            };
+            let _ = reply.send(result);
+        }
         for file in std::mem::take(&mut agents.open) {
             self.open_path(file);
         }
         // A review begins: remember the body as it was, to show what changed against it. It ends: forget it.
         if self.chat.reviewing() != was_reviewing || self.chat.show_changes != self.show_changes {
-            self.review_base = if !self.chat.reviewing() { None } else if was_reviewing { self.review_base.take() } else { self.last_mesh.clone() };
+            // (A review that came back with its tab already has its "before".)
+            self.review_base = if !self.chat.reviewing() { None } else if was_reviewing || self.review_base.is_some() { self.review_base.take() } else { self.last_mesh.clone() };
             self.show_changes = self.chat.show_changes;
             agents.changed = true;
         }

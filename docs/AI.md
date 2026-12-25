@@ -9,6 +9,9 @@ through the same few tools:
 | `get_part` | The part as it is: every feature in full, plus the body's volume, size and centre of mass. |
 | `plan` | The agent says which building blocks it will make the part from. Shown as a checklist. |
 | `apply` | Runs modelling commands in order; stops at the first that fails. A failed command changes nothing. |
+| `new_part`, `save_part` | Start a new part in its own tab in the project folder; save the part on screen. |
+| `assemble` | Put saved parts together in an assembly and mate them; with no arguments, read the assembly. |
+| `remember` | Keep a fact about the project for future sessions. |
 | `print_check` | How the part would 3D print resting on each of its six sides: height, bed contact, and overhang needing support. |
 | `look` | A picture of the part, for models that accept images. |
 | `attachments` | The drawings or photos the person attached, for agents that cannot be sent pictures directly (Claude Code). |
@@ -38,6 +41,20 @@ Ctrl/Cmd+J, closes and reopens it, and the app remembers which you left it.
   surface that was added green and surface laid bare by a cut red, against
   the part as it was before the assistant started. "Hide colours" shows the
   part as it will be.
+- **Several parts.** When a design needs more than one part, the assistant
+  starts each in its own tab, saves them into the project folder and puts
+  them together in an assembly. Each tab keeps its own changes to review; a
+  line above the message box says when other tabs have some. This needs a
+  project folder: open one from the menu, or save a part once.
+- **Memory.** Each project keeps a `.sprocky` folder with `notes.md` (facts
+  the assistant was told to remember, or chose to; plain text you can edit)
+  and every chat session. The clock button shows the notes and past
+  sessions; click one to read it or carry on from it. Notes are given to the
+  assistant at the start of each new session.
+- **Copy, paste and files.** Replies can be selected, and each has a Copy
+  button. Pictures paste from the clipboard; pictures and text files can be
+  dropped on the window or attached with the paperclip. A dropped part or
+  assembly file opens in a tab.
 - **Review.** Nothing is kept until you press Keep; Discard puts the part back
   as it was before the assistant started. Kept changes are one undo step.
   "Try again" under your message discards the attempt and asks afresh.
