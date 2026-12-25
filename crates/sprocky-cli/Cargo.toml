@@ -13,6 +13,7 @@ path = "src/main.rs"
 sprocky-core = { path = "../sprocky-core" }
 sprocky-occt = { path = "../sprocky-occt" }
 sprocky-app = { path = "../sprocky-app" }
+sprocky-ai = { path = "../sprocky-ai" }
 serde_json.workspace = true
 serde.workspace = true
 # Self-update: HTTPS download, checksum, and replacing the running binary.

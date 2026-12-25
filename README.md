@@ -23,6 +23,10 @@ irm https://raw.githubusercontent.com/2904nando/SprockyCAD/main/install.ps1 | ie
 
 Both install the newest build of the `main` channel and check its checksum.
 
+## AI
+
+A built-in assistant (Claude, DeepSeek, OpenAI, OpenRouter, Ollama, or your own Claude Code) builds and changes parts while you watch, and nothing is kept until you approve it. Outside agents connect with `sprocky mcp`. See [docs/AI.md](docs/AI.md).
+
 ## Update and channels
 
 ```

@@ -1,0 +1,72 @@
+# AI in SprockyCAD
+
+Every agent, whichever model runs it and however it connects, works on a part
+through the same five tools:
+
+| Tool | What it does |
+|---|---|
+| `guide` | Returns the modelling guide ([AGENTS.md](AGENTS.md)): every command, with examples. |
+| `get_part` | The part as it is: every feature in full, plus the body's volume, size and centre of mass. |
+| `plan` | The agent says which building blocks it will make the part from. Shown as a checklist. |
+| `apply` | Runs modelling commands in order; stops at the first that fails. A failed command changes nothing. |
+| `look` | A picture of the part, for models that accept images. |
+
+## The assistant (in the app)
+
+Open it with the sparkle button at the top right, or Ctrl/Cmd+J.
+
+- **Providers.** Claude (Anthropic's API) and anything that speaks the OpenAI
+  chat format: DeepSeek, OpenAI, OpenRouter, Ollama, LM Studio. The gear opens
+  the provider's name, address and API key; add as many as you like.
+- **Models.** Type any model name, or pick from the list the provider reports.
+- **Keys** are kept in the macOS Keychain, Windows Credential Manager, or on
+  Linux the desktop's password store (through `secret-tool`), falling back to a
+  file only you can read. `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY` and the like
+  are used when no key is saved.
+- **Watching and steering.** Each change appears in the view as it is made and
+  as a step in the chat. While the assistant works you can stop it, or send a
+  note that reaches it at its next step. The arrow on a step goes back to just
+  before it. Your own edits are allowed at any time; the assistant waits while
+  you are in a sketch or a feature panel.
+- **Review.** Nothing is kept until you press Keep; Discard puts the part back
+  as it was before the assistant started. Kept changes are one undo step.
+  "Try again" under your message discards the attempt and asks afresh.
+- **Pictures** (the eye). When on, the assistant looks at the part to check
+  its work, and you can attach a drawing or photo for it to model from. It
+  needs a model that accepts images and uses more of your allowance.
+- The assistant can only change the model. It cannot open, save or export
+  files, clear the part, or undo your work.
+
+### Your own Claude Code (opt-in, experimental)
+
+Settings → "Use my Claude Code" adds a provider that runs the `claude`
+program installed and signed in on your computer. SprockyCAD starts it with
+none of its own tools (no files, shell or web) and only the five part tools,
+and never sees your login. Pictures are not sent this way. Anthropic's terms
+for using a subscription outside its own apps have changed more than once;
+check that they allow this for you.
+
+## Agents you run yourself (MCP)
+
+`sprocky mcp` is an MCP server over stdin/stdout.
+
+- **With the app open** it works on the part on screen: you watch each change
+  and review it exactly as with the assistant.
+- **Otherwise** (or with `--file part.json`) it works on a part of its own, and
+  may also save, export, undo and clear.
+
+Claude Code:
+
+```sh
+claude mcp add sprocky -- sprocky mcp
+```
+
+Claude Desktop and other clients (`mcpServers` in their settings):
+
+```json
+{ "mcpServers": { "sprocky": { "command": "sprocky", "args": ["mcp"] } } }
+```
+
+The link to the open app listens on this computer only, on a port chosen at
+start, and needs a one-off password that is written to a file only you can
+read (`session.json` in the settings folder) and removed when the app closes.

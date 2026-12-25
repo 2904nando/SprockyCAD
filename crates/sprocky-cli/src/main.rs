@@ -94,6 +94,26 @@ fn main() -> ExitCode {
             update::check_in_background();
             finish(sprocky_app::run())
         }
+        ["mcp", rest @ ..] => {
+            // An MCP server for agents. With the app open it works on the part on screen, where the
+            // person reviews each change; otherwise on a part of its own, which `--file` loads.
+            let option = |name: &str| rest.iter().position(|a| *a == name).and_then(|i| rest.get(i + 1)).copied();
+            let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
+            let served = match (option("--file"), sprocky_ai::link::LinkHost::connect(option("--from").unwrap_or("An agent"))) {
+                (None, Some(mut app)) => sprocky_ai::mcp::serve(&mut app, stdin.lock(), stdout.lock()),
+                (file, _) => {
+                    if let Some(path) = file.filter(|p| std::path::Path::new(p).exists()) {
+                        let opened = engine.apply(Command::Open { path: path.to_string() });
+                        if let Some(e) = opened.error {
+                            eprintln!("sprocky: {path}: {}", e.message);
+                            return ExitCode::from(2);
+                        }
+                    }
+                    sprocky_ai::mcp::serve(&mut sprocky_ai::tools::EngineHost { engine }, stdin.lock(), stdout.lock())
+                }
+            };
+            finish(served.map_err(|e| e.to_string()))
+        }
         ["version"] | ["--version"] | ["-V"] => {
             update::print_version();
             ExitCode::SUCCESS
@@ -107,7 +127,7 @@ fn main() -> ExitCode {
         ["channel", name] => finish(update::switch_channel(name)),
         _ => {
             eprintln!(
-                "usage:\n  sprocky                      open the app\n  sprocky run <script.json>\n  sprocky serve\n  sprocky version\n  sprocky update [--force]\n  sprocky channel [stable | main | preview/<name>]"
+                "usage:\n  sprocky                      open the app\n  sprocky run <script.json>\n  sprocky serve\n  sprocky mcp [--file <part.json>]   MCP server for AI agents\n  sprocky version\n  sprocky update [--force]\n  sprocky channel [stable | main | preview/<name>]"
             );
             ExitCode::from(2)
         }

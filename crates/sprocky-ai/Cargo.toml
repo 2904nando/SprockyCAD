@@ -1,0 +1,22 @@
+[package]
+name = "sprocky-ai"
+description = "How AI agents work on a SprockyCAD part: the tools they get, an MCP server, and chat with model providers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sprocky-core = { path = "../sprocky-core" }
+serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "2", features = ["json"] }
+base64 = "0.22"
+
+# API keys live in the operating system's keychain.
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[dev-dependencies]
+sprocky-occt = { path = "../sprocky-occt" }

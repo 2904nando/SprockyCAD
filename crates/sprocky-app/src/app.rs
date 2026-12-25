@@ -7,6 +7,7 @@
 //!   right panel  the inspector, only while something is being edited
 //!   status bar   what the current tool expects next, and facts about the body
 
+use crate::chat::Chat;
 use crate::faces::{EdgeMap, FaceMap, CURVED};
 use crate::sketch_ui::{curve_outline, PatternKind, Relation, SketchSession, Tool};
 use std::f32::consts::FRAC_PI_2;
@@ -57,6 +58,8 @@ pub enum Action {
     Offset,
     NormalTo,
     ToggleTheme,
+    /// Open or close the assistant.
+    ToggleChat,
     /// Step to the next way of drawing the part.
     CycleDisplay,
     Show(Display),
@@ -139,6 +142,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::Show(Display::HiddenRemoved),
     Action::Show(Display::Wireframe),
     Action::ToggleTheme,
+    Action::ToggleChat,
     Action::New,
     Action::Open,
     Action::Save,
@@ -232,6 +236,7 @@ impl Action {
             Action::Show(Display::HiddenRemoved) => (icon::BOUNDING_BOX, "Hidden lines removed"),
             Action::Show(Display::Wireframe) => (icon::CUBE_TRANSPARENT, "Wireframe"),
             Action::ToggleTheme => (icon::MOON, "Dark / light theme"),
+            Action::ToggleChat => (icon::SPARKLE, "Assistant"),
             Action::Relate(Relation::Symmetric) => (icon::FLIP_HORIZONTAL, "Symmetric"),
             Action::Tool(Tool::Dimension) => (icon::RULER, "Dimension"),
             Action::Relate(Relation::Horizontal) => (icon::MINUS, "Horizontal"),
@@ -262,6 +267,7 @@ impl Action {
             Action::Undo => Some(KeyboardShortcut::new(cmd, Key::Z)),
             Action::Redo => Some(KeyboardShortcut::new(cmd | Modifiers::SHIFT, Key::Z)),
             Action::Palette => Some(KeyboardShortcut::new(cmd, Key::K)),
+            Action::ToggleChat => Some(KeyboardShortcut::new(cmd, Key::J)),
             Action::FinishSketch => Some(KeyboardShortcut::new(cmd, Key::Enter)),
             Action::Sketch => key(Key::S),
             Action::Extrude => key(Key::E),
@@ -325,6 +331,8 @@ pub struct App {
     render: Option<eframe::egui_wgpu::RenderState>,
     scene: Option<SceneRenderer>,
     scene_dirty: bool,
+    /// The assistant panel, and the door agents come in through.
+    chat: Chat,
     /// The row of display styles is showing next to its button.
     display_open: bool,
     /// The distance last accepted for an extrusion or cut in this part.
@@ -365,6 +373,7 @@ pub struct App {
     pub demo: Option<String>,
     pub shot: Option<PathBuf>,
     frames: u64,
+    shot_taken: bool,
 }
 
 impl App {
@@ -377,6 +386,7 @@ impl App {
             render,
             scene,
             scene_dirty: true,
+            chat: Chat::new(&cc.egui_ctx),
             last_size: [0, 0],
             camera: Camera::default(),
             path: None,
@@ -408,6 +418,7 @@ impl App {
             demo: std::env::var("SPROCKY_DEMO").ok(),
             shot: std::env::var_os("SPROCKY_SHOT").map(PathBuf::from),
             frames: 0,
+            shot_taken: false,
         }
     }
 
@@ -507,7 +518,7 @@ impl App {
             Action::Mirror => self.sketch.as_ref().is_some_and(|s| s.can_mirror()),
             Action::PatternLinear | Action::PatternCircular => self.sketch.as_ref().is_some_and(|s| s.can_pattern()),
             Action::NormalTo => sketching || self.selected_face.is_some() || self.selected_plane.is_some(),
-            Action::ToggleTheme | Action::CycleDisplay | Action::Show(_) => true,
+            Action::ToggleTheme | Action::ToggleChat | Action::CycleDisplay | Action::Show(_) => true,
             Action::Relate(r) => self.sketch.as_ref().is_some_and(|s| s.can_relate(r)),
             Action::Construction => self.sketch.as_ref().is_some_and(|s| s.has_curve_selected()),
             Action::DeleteInSketch => self.sketch.as_ref().is_some_and(|s| !s.selection.is_empty()),
@@ -590,6 +601,7 @@ impl App {
             Action::NormalTo => self.normal_to(),
             // Opens the row of styles; it stays until one is chosen.
             Action::CycleDisplay => self.display_open = !self.display_open,
+            Action::ToggleChat => self.chat.toggle(),
             // Asking for the style already showing goes back to the usual one, so W switches wireframe on and off.
             Action::Show(style) => {
                 self.display = if self.display == style { Display::ShadedEdges } else { style };
@@ -1176,6 +1188,11 @@ impl App {
                 let shortcut = ui.ctx().format_shortcut(&Action::Palette.shortcut().expect("has a shortcut"));
                 if bar_button(ui, icon::MAGNIFYING_GLASS, None, false, true, Some(theme::muted())).on_hover_text(format!("Search commands  ({shortcut})")).clicked() {
                     self.pending.push(Action::Palette);
+                }
+                let shortcut = ui.ctx().format_shortcut(&Action::ToggleChat.shortcut().expect("has a shortcut"));
+                let tint = if self.chat.reviewing() { theme::accent() } else { theme::muted() };
+                if bar_button(ui, icon::SPARKLE, None, self.chat.open, true, Some(tint)).on_hover_text(format!("Assistant: describe a part or a change  ({shortcut})")).clicked() {
+                    self.pending.push(Action::ToggleChat);
                 }
                 self.bar_action(ui, Action::Redo, "", false, false, None);
                 self.bar_action(ui, Action::Undo, "", false, false, None);
@@ -2415,6 +2432,9 @@ if open == Some(true) {
             "wireframe" => self.display = Display::Wireframe,
             "hidden" => self.display = Display::HiddenRemoved,
             "styles" => self.display_open = true,
+            "chat" => self.chat.demo(false),
+            "chatsettings" => self.chat.demo(true),
+            "chatempty" => self.chat.toggle(),
             "cut" => {
                 self.selected = Some("Cut1".into());
                 self.exec(Command::Delete { id: "Cut1".into() });
@@ -2595,6 +2615,10 @@ fn bar_rule(ui: &mut egui::Ui) {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        self.chat.close();
+    }
+
     /// Screenshot mode runs without a window manager, so nothing ever gives the window
     /// the keyboard: say it has it, so focused fields are drawn as they would be.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -2619,6 +2643,26 @@ impl eframe::App for App {
         egui::Panel::top("top bar").exact_size(theme::TOP_BAR).frame(bar).show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status bar").exact_size(theme::STATUS_BAR).frame(bar).show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("feature tree").exact_size(theme::SIDE_PANEL).resizable(false).frame(egui::Frame::new().fill(theme::panel())).show(ui, |ui| self.feature_tree(ui));
+        // Agents' changes arrive here; they wait while the person is in the middle of an edit of their own.
+        let busy = self.sketch.is_some() || self.editing.is_some();
+        let mut agents = self.chat.pump(&mut self.engine, busy);
+        if self.chat.open {
+            egui::Panel::right("assistant").exact_size(crate::chat::WIDTH).resizable(false).frame(egui::Frame::new().fill(theme::panel())).show(ui, |ui| {
+                let drawn = self.chat.ui(ui, &mut self.engine, busy);
+                agents.changed |= drawn.changed;
+                agents.select = drawn.select.or(agents.select.take());
+            });
+        }
+        if agents.changed {
+            self.modified = true;
+            if !self.engine.features().iter().any(|f| Some(&f.id) == self.selected.as_ref()) {
+                self.selected = None;
+            }
+            self.refresh_mesh();
+        }
+        if let Some(id) = agents.select.filter(|id| !busy && self.engine.features().iter().any(|f| f.id == *id)) {
+            self.selected = Some(id);
+        }
         if self.sketch.is_some() || self.editing.is_some() {
             egui::Panel::right("inspector").exact_size(theme::INSPECTOR).resizable(false).frame(egui::Frame::new().fill(theme::panel()).inner_margin(12)).show(ui, |ui| {
                 if self.sketch.is_some() {
@@ -2641,7 +2685,13 @@ impl eframe::App for App {
             self.camera.finish_animation();
             self.scene_dirty = true;
             ctx.request_repaint();
-            if self.frames == 8 {
+            // Normally the eighth frame; with SPROCKY_SHOT_DELAY, the first frame after that many seconds.
+            let due = match std::env::var("SPROCKY_SHOT_DELAY").ok().and_then(|s| s.parse::<f64>().ok()) {
+                Some(delay) => !self.shot_taken && self.now >= delay,
+                None => self.frames == 8,
+            };
+            if due {
+                self.shot_taken = true;
                 eprintln!("keyboard focus: {}", if ctx.memory(|m| m.focused()).is_some() { "in a field" } else { "none" });
                 if let Some(s) = &self.sketch {
                     eprintln!("part to snap to: {}", s.part_summary());
