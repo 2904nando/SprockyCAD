@@ -176,8 +176,8 @@ explanation rather than added.
 
 The display button under the view cube shows the style in use. A click opens the four styles in a row to its left; the row stays until one is chosen or the button is clicked again.
 
-The bottom button of the view controls steps through four ways of drawing
-the part; the menu lists them by name, and `W` switches wireframe on and off.
+There are four ways of drawing the part; the menu lists them by name too,
+and `W` switches wireframe on and off.
 
 | Style | Shows |
 |---|---|
