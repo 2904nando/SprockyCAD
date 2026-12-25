@@ -219,6 +219,11 @@ impl Chat {
         self.review.is_some() && self.items.iter().any(|i| matches!(i, Item::Step(s) if !s.undone && s.checkpoint.is_some() && s.feature.as_deref() == Some(feature)))
     }
 
+    /// A model is at work.
+    pub fn working(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// Changes are waiting for a verdict.
     pub fn reviewing(&self) -> bool {
         self.review.is_some()

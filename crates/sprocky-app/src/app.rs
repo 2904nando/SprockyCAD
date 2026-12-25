@@ -26,6 +26,10 @@ pub enum Action {
     Open,
     Save,
     SaveAs,
+    /// Work in a folder: its parts are listed and open as tabs.
+    OpenFolder,
+    CloseTab,
+    NextTab,
     ExportStl,
     ExportStep,
     Undo,
@@ -149,6 +153,9 @@ const ALL_ACTIONS: &[Action] = &[
     Action::Open,
     Action::Save,
     Action::SaveAs,
+    Action::OpenFolder,
+    Action::CloseTab,
+    Action::NextTab,
     Action::ExportStl,
     Action::ExportStep,
 ];
@@ -178,6 +185,9 @@ impl Action {
     fn info(self) -> (&'static str, &'static str) {
         match self {
             Action::New => (icon::FILE_PLUS, "New part"),
+            Action::OpenFolder => (icon::FOLDER, "Open project folder…"),
+            Action::CloseTab => (icon::X, "Close this tab"),
+            Action::NextTab => (icon::ARROW_RIGHT, "Next tab"),
             Action::Open => (icon::FOLDER_OPEN, "Open…"),
             Action::Save => (icon::FLOPPY_DISK, "Save"),
             Action::SaveAs => (icon::FLOPPY_DISK, "Save as…"),
@@ -263,6 +273,8 @@ impl Action {
         let key = |k| Some(KeyboardShortcut::new(Modifiers::NONE, k));
         match self {
             Action::New => Some(KeyboardShortcut::new(cmd, Key::N)),
+            Action::CloseTab => Some(KeyboardShortcut::new(cmd, Key::W)),
+            Action::NextTab => Some(KeyboardShortcut::new(Modifiers::CTRL, Key::Tab)),
             Action::Open => Some(KeyboardShortcut::new(cmd, Key::O)),
             Action::Save => Some(KeyboardShortcut::new(cmd, Key::S)),
             Action::SaveAs => Some(KeyboardShortcut::new(cmd | Modifiers::SHIFT, Key::S)),
@@ -382,6 +394,32 @@ pub struct App {
     pub shot: Option<PathBuf>,
     frames: u64,
     shot_taken: bool,
+    /// Every open document, in tab order. The one on screen is `None` here: its state is the app's own fields.
+    tabs: Vec<Option<Parked>>,
+    /// The folder being worked in, its parts, and when they were last listed.
+    project: Option<PathBuf>,
+    project_files: Vec<PathBuf>,
+    project_listed: f64,
+}
+
+/// A document that is open in a tab but not on screen.
+struct Parked {
+    engine: Engine<OcctKernel>,
+    camera: Camera,
+    path: Option<PathBuf>,
+    modified: bool,
+    selected: Option<String>,
+    selected_plane: Option<usize>,
+    selected_face: Option<u32>,
+    selected_edges: Vec<u32>,
+    last_distance: Option<f64>,
+    expanded: std::collections::HashSet<String>,
+    display: Display,
+}
+
+fn tab_title(path: &Option<PathBuf>) -> String {
+    let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
+    name.trim_end_matches(".json").trim_end_matches(".sprocky").to_string()
 }
 
 impl App {
@@ -430,6 +468,10 @@ impl App {
             shot: std::env::var_os("SPROCKY_SHOT").map(PathBuf::from),
             frames: 0,
             shot_taken: false,
+            tabs: vec![None],
+            project: None,
+            project_files: vec![],
+            project_listed: f64::NEG_INFINITY,
         }
     }
 
@@ -505,13 +547,237 @@ impl App {
         format!("{name}{}", if self.modified { " •" } else { "" })
     }
 
+    // --- tabs -------------------------------------------------------------------
+
+    fn active_tab(&self) -> usize {
+        self.tabs.iter().position(Option::is_none).unwrap_or(0)
+    }
+
+    /// Why the document on screen cannot be left just now, if it cannot.
+    fn held_here(&self) -> Option<&'static str> {
+        if self.sketch.is_some() || self.editing.is_some() {
+            Some("Finish or cancel what you are editing first.")
+        } else if self.chat.reviewing() {
+            Some("Keep or discard the assistant's changes first.")
+        } else if self.chat.working() {
+            Some("The assistant is still working on this part. Stop it, or wait.")
+        } else {
+            None
+        }
+    }
+
+    /// Take the document off the screen, leaving an empty one in its place.
+    fn park(&mut self) -> Parked {
+        self.hover_face = None;
+        self.hover_edge = None;
+        self.hover_plane = None;
+        self.plane_pick = false;
+        self.review_base = None;
+        self.last_mesh = None;
+        self.faces = FaceMap::default();
+        self.edges = EdgeMap::default();
+        Parked {
+            engine: std::mem::replace(&mut self.engine, Engine::new(OcctKernel)),
+            camera: std::mem::take(&mut self.camera),
+            path: self.path.take(),
+            modified: std::mem::take(&mut self.modified),
+            selected: self.selected.take(),
+            selected_plane: self.selected_plane.take(),
+            selected_face: self.selected_face.take(),
+            selected_edges: std::mem::take(&mut self.selected_edges),
+            last_distance: self.last_distance.take(),
+            expanded: std::mem::take(&mut self.expanded),
+            display: self.display,
+        }
+    }
+
+    fn show(&mut self, doc: Parked) {
+        self.engine = doc.engine;
+        self.camera = doc.camera;
+        self.path = doc.path;
+        self.modified = doc.modified;
+        self.selected = doc.selected;
+        self.selected_plane = doc.selected_plane;
+        self.last_distance = doc.last_distance;
+        self.expanded = doc.expanded;
+        self.display = doc.display;
+        self.refresh_mesh();
+        // The faces and edges are numbered afresh by the same mesh, so the selection still holds.
+        self.selected_face = doc.selected_face;
+        self.selected_edges = doc.selected_edges;
+    }
+
+    fn switch_tab(&mut self, to: usize) {
+        let from = self.active_tab();
+        if to == from || to >= self.tabs.len() {
+            return;
+        }
+        if let Some(why) = self.held_here() {
+            return self.toast(ToastKind::Info, why, None);
+        }
+        let Some(doc) = self.tabs[to].take() else { return };
+        self.tabs[from] = Some(self.park());
+        self.show(doc);
+    }
+
+    /// A new, empty part in a tab of its own.
+    fn new_tab(&mut self) {
+        if let Some(why) = self.held_here() {
+            return self.toast(ToastKind::Info, why, None);
+        }
+        let from = self.active_tab();
+        self.tabs[from] = Some(self.park());
+        self.tabs.push(None);
+        self.refresh_mesh();
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        let active = self.active_tab();
+        if index >= self.tabs.len() {
+            return;
+        }
+        if index == active {
+            if let Some(why) = self.held_here() {
+                return self.toast(ToastKind::Info, why, None);
+            }
+        }
+        let (modified, name) = match &self.tabs[index] {
+            Some(doc) => (doc.modified, tab_title(&doc.path)),
+            None => (self.modified, tab_title(&self.path)),
+        };
+        if modified && self.shot.is_none() {
+            let answer = rfd::MessageDialog::new().set_title("Close without saving?").set_description(format!("{name} has changes that have not been saved. Close it and lose them?")).set_buttons(rfd::MessageButtons::OkCancel).show();
+            if answer != rfd::MessageDialogResult::Ok {
+                return;
+            }
+        }
+        if index != active {
+            self.tabs.remove(index);
+            return;
+        }
+        drop(self.park());
+        if self.tabs.len() == 1 {
+            // The last one: leave an empty part rather than no window.
+            return self.refresh_mesh();
+        }
+        self.tabs.remove(active);
+        let next = active.min(self.tabs.len() - 1);
+        if let Some(doc) = self.tabs[next].take() {
+            self.show(doc);
+        }
+    }
+
+    /// Open a part: in the tab it already has, in this tab if it is empty, else in a new one.
+    fn open_path(&mut self, path: PathBuf) {
+        if let Some(open) = self.tabs.iter().position(|t| t.as_ref().is_some_and(|d| d.path.as_ref() == Some(&path))) {
+            return self.switch_tab(open);
+        }
+        if self.path.as_ref() == Some(&path) {
+            return;
+        }
+        let blank = self.path.is_none() && !self.modified && self.engine.features().is_empty();
+        if !blank {
+            if self.held_here().is_some() {
+                return self.new_tab(); // says why not
+            }
+            self.new_tab();
+        }
+        if self.exec(Command::Open { path: path.to_string_lossy().into_owned() }) {
+            self.last_distance = None;
+            self.path = Some(path);
+            self.modified = false;
+            self.selected = None;
+            self.fit(Some(iso_rotation()));
+        } else if !blank {
+            self.close_tab(self.active_tab());
+        }
+    }
+
+    /// The row of open documents under the toolbar.
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let active = self.active_tab();
+        let (mut go, mut close) = (None, None);
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let (path, modified) = match tab {
+                    Some(doc) => (&doc.path, doc.modified),
+                    None => (&self.path, self.modified),
+                };
+                let on = i == active;
+                let title = tab_title(path);
+                let text = RichText::new(format!("{}  {}{}", icon::CUBE, title, if modified { "  •" } else { "" })).size(12.5).color(if on { theme::text() } else { theme::muted() });
+                let button = ui.add(egui::Button::new(text).fill(if on { theme::viewport() } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if on { theme::border() } else { Color32::TRANSPARENT })).min_size(egui::vec2(0.0, 24.0)));
+                let button = button.on_hover_text(path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Not saved yet".into()));
+                if button.clicked() {
+                    go = Some(i);
+                }
+                if button.middle_clicked() || ui.add(egui::Button::new(RichText::new(icon::X).size(10.0).color(theme::faint())).frame(false)).on_hover_text("Close").clicked() {
+                    close = Some(i);
+                }
+                ui.add_space(4.0);
+            }
+            if ui.add(egui::Button::new(RichText::new(icon::PLUS).size(13.0).color(theme::muted())).frame(false)).on_hover_text("New part in a new tab").clicked() {
+                self.pending.push(Action::New);
+            }
+        });
+        if let Some(i) = close {
+            self.close_tab(i);
+        } else if let Some(i) = go {
+            self.switch_tab(i);
+        }
+    }
+
+    /// The parts in the project folder, above the feature tree.
+    fn project_list(&mut self, ui: &mut egui::Ui) {
+        let Some(folder) = self.project.clone() else { return };
+        if self.now - self.project_listed > 2.0 {
+            self.project_listed = self.now;
+            let mut files: Vec<PathBuf> = std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+            files.sort();
+            self.project_files = files;
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(format!("{}  {}", icon::FOLDER, folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())).size(12.0).color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(6.0);
+                if ui.add(egui::Button::new(RichText::new(icon::X).size(10.0).color(theme::faint())).frame(false)).on_hover_text("Stop showing this folder").clicked() {
+                    self.project = None;
+                }
+            });
+        });
+        let mut open = None;
+        for file in &self.project_files {
+            let here = self.path.as_ref() == Some(file);
+            let label = RichText::new(format!("{}  {}", icon::CUBE, tab_title(&Some(file.clone())))).color(if here { theme::text() } else { theme::muted() });
+            let row = ui.add(egui::Button::new(label).fill(if here { theme::accent_wash() } else { Color32::TRANSPARENT }).frame(here).min_size(egui::vec2(ui.available_width(), theme::ROW)).right_text(""));
+            if row.clicked() {
+                open = Some(file.clone());
+            }
+        }
+        if self.project_files.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new("No parts here yet. Save one into this folder.").size(12.0).color(theme::faint()));
+            });
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        if let Some(file) = open {
+            self.open_path(file);
+        }
+    }
+
     // --- actions ----------------------------------------------------------------
 
     fn enabled(&self, action: Action) -> bool {
         let sketching = self.sketch.is_some();
         let busy = sketching || self.editing.is_some();
         match action {
-            Action::New | Action::Open => !busy,
+            Action::New | Action::Open | Action::OpenFolder | Action::CloseTab => !busy,
+            Action::NextTab => !busy && self.tabs.len() > 1,
             Action::Save | Action::SaveAs => !busy && !self.engine.features().is_empty(),
             Action::ExportStl | Action::ExportStep => !busy && self.has_body(),
             Action::Undo => match &self.sketch {
@@ -548,38 +814,41 @@ impl App {
             return;
         }
         match action {
-            Action::New => {
-                if self.exec(Command::Clear) {
-                    self.last_distance = None;
-                    self.path = None;
-                    self.modified = false;
-                    self.selected = None;
-                    self.selected_plane = None;
-                    self.plane_pick = false;
-                    self.camera = Camera::default();
-                }
-            }
+            Action::New => self.new_tab(),
             Action::Open => {
-                if let Some(path) = rfd::FileDialog::new().add_filter("SprockyCAD part", &["json"]).pick_file() {
-                    if self.exec(Command::Open { path: path.to_string_lossy().into_owned() }) {
-                        self.last_distance = None;
-                        self.path = Some(path);
-                        self.modified = false;
-                        self.selected = None;
-                        self.fit(Some(iso_rotation()));
-                    }
+                let mut dialog = rfd::FileDialog::new().add_filter("SprockyCAD part", &["json"]);
+                if let Some(folder) = &self.project {
+                    dialog = dialog.set_directory(folder);
+                }
+                if let Some(path) = dialog.pick_file() {
+                    self.open_path(path);
                 }
             }
+            Action::OpenFolder => {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.project = Some(folder);
+                    self.project_listed = f64::NEG_INFINITY;
+                }
+            }
+            Action::CloseTab => self.close_tab(self.active_tab()),
+            Action::NextTab => self.switch_tab((self.active_tab() + 1) % self.tabs.len()),
             Action::Save | Action::SaveAs => {
                 let path = match (&self.path, action) {
                     (Some(p), Action::Save) => Some(p.clone()),
-                    _ => rfd::FileDialog::new().add_filter("SprockyCAD part", &["json"]).set_file_name("part.sprocky.json").save_file(),
+                    _ => {
+                        let mut dialog = rfd::FileDialog::new().add_filter("SprockyCAD part", &["json"]).set_file_name("part.sprocky.json");
+                        if let Some(folder) = &self.project {
+                            dialog = dialog.set_directory(folder);
+                        }
+                        dialog.save_file()
+                    }
                 };
                 if let Some(path) = path {
                     let was_modified = self.modified;
                     if self.exec(Command::Save { path: path.to_string_lossy().into_owned() }) {
                         self.path = Some(path);
                         self.modified = false;
+                        self.project_listed = f64::NEG_INFINITY;
                         self.toast(ToastKind::Good, "Saved", None);
                     } else {
                         self.modified = was_modified;
@@ -1350,6 +1619,7 @@ impl App {
     /// were built. A feature holds the sketch it was made from; open it with
     /// its arrow to reach the sketch.
     fn feature_tree(&mut self, ui: &mut egui::Ui) {
+        self.project_list(ui);
         let locked = self.sketch.is_some() || self.editing.is_some();
         ui.add_space(8.0);
         self.tree_hover_plane = None;
@@ -2703,6 +2973,13 @@ if open == Some(true) {
             "wireframe" => self.display = Display::Wireframe,
             "hidden" => self.display = Display::HiddenRemoved,
             "styles" => self.display_open = true,
+            "tabs" => {
+                self.project = Some(std::env::current_dir().unwrap_or_default().join("examples"));
+                self.new_tab();
+                self.modified = true;
+                self.new_tab();
+                self.switch_tab(0);
+            }
             "hole" => {
                 self.selected_face = self.faces.pick(Vec3::new(30.0, 20.0, 50.0), Vec3::NEG_Z).map(|hit| hit.0);
                 self.add_hole();
@@ -2924,6 +3201,7 @@ impl eframe::App for App {
 
         let bar = egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(8, 0));
         egui::Panel::top("top bar").exact_size(theme::TOP_BAR).frame(bar).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("tabs").exact_size(30.0).frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(8, 0))).show(ui, |ui| self.tab_bar(ui));
         egui::Panel::bottom("status bar").exact_size(theme::STATUS_BAR).frame(bar).show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("feature tree").exact_size(theme::SIDE_PANEL).resizable(false).frame(egui::Frame::new().fill(theme::panel())).show(ui, |ui| self.feature_tree(ui));
         // Agents' changes arrive here; they wait while the person is in the middle of an edit of their own.

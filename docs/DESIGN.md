@@ -173,6 +173,20 @@ explanation rather than added.
 | Ctrl/Cmd+`Z`, +Shift+`Z` | Undo, redo |
 | Ctrl/Cmd+`K` | Command search |
 
+## Projects and tabs
+
+Each open part has a tab under the toolbar; the dot marks unsaved changes.
+New part (Ctrl/Cmd+N) and the + open a new tab; opening a file uses the
+current tab only if it is empty. Ctrl/Cmd+W closes a tab (asking first if it
+has unsaved changes) and Ctrl+Tab moves to the next.
+
+"Open project folder…" in the menu shows that folder's parts above the
+feature tree; clicking one opens it in a tab, and Open and Save start in that
+folder. A project is just a folder of files.
+
+A tab cannot be left while a sketch or feature panel is open, or while the
+assistant is working or its changes are waiting for review.
+
 ## Measuring
 
 There is no measure mode: whatever is selected is measured, and the result is
