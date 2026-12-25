@@ -5,8 +5,7 @@ be driven by AI agents as easily as by people. GPL-3.0-or-later.
 
 **Status: early, and moving fast.** A desktop app with constraint sketching,
 extrude, cut, revolve, sweep, loft, shell, fillet, chamfer and patterns, four
-display styles, STL and STEP export, and a built-in AI assistant (on the
-`preview/ai` channel) that builds parts while you watch and review. No
+display styles, STL and STEP export, and a built-in AI assistant that builds parts while you watch and review. No
 assemblies, drawings or simulation yet. See [docs/IDEAS.md](docs/IDEAS.md) for
 where it could go next.
 
