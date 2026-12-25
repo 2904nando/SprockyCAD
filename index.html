@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SprockyCAD — open-source parametric CAD with an assistant built in</title>
+<meta name="description" content="SprockyCAD is a fast, open-source parametric 3D CAD for Windows, macOS and Linux. Sketch, extrude, cut, fillet — or describe the part and watch an AI assistant build it, step by step, for you to review.">
+<meta property="og:title" content="SprockyCAD">
+<meta property="og:description" content="Open-source parametric CAD with an assistant built in.">
+<meta property="og:image" content="img/assistant.png">
+<style>
+:root{--ink:#14181f;--soft:#5b6370;--faint:#8a919c;--line:#d9dde3;--paper:#f6f7f9;--card:#fff;--blue:#1668dc;--wash:#e8f0fd;--good:#1a8f4c;--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+@media (prefers-color-scheme:dark){:root{--ink:#e9ecf1;--soft:#a3abb8;--faint:#727a87;--line:#2b313b;--paper:#12151a;--card:#1a1e25;--blue:#5a9cf5;--wash:#182a45;--good:#4cc27c}}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:1120px;margin:0 auto;padding:0 24px}
+header.bar{display:flex;align-items:center;justify-content:space-between;padding:18px 0}
+.mark{display:flex;align-items:center;gap:10px;font-weight:650;letter-spacing:-.01em;color:var(--ink)}
+.mark svg{width:26px;height:26px}
+nav a{color:var(--soft);margin-left:22px;font-size:14.5px}
+.hero{padding:56px 0 28px;display:grid;gap:18px}
+.tag{font:12.5px var(--mono);color:var(--soft);letter-spacing:.04em;text-transform:uppercase}
+h1{font-size:clamp(34px,5.4vw,58px);line-height:1.06;letter-spacing:-.03em;margin:0;max-width:17ch;font-weight:680}
+h1 em{font-style:normal;color:var(--blue)}
+.lede{font-size:19px;color:var(--soft);max-width:58ch;margin:0}
+.cta{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:8px}
+.btn{display:inline-block;padding:11px 18px;border-radius:8px;font-weight:600;font-size:15px}
+.btn.solid{background:var(--blue);color:#fff}.btn.line{border:1px solid var(--line);color:var(--ink);background:var(--card)}
+.btn:hover{text-decoration:none;filter:brightness(1.06)}
+.shot{margin:34px 0 0;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--card);box-shadow:0 24px 60px -30px rgba(20,40,80,.35)}
+.shot img{display:block;width:100%;height:auto}
+figcaption{font:12.5px var(--mono);color:var(--faint);padding:9px 14px;border-top:1px solid var(--line)}
+section{padding:72px 0 0}
+h2{font-size:clamp(24px,3vw,32px);letter-spacing:-.02em;margin:0 0 8px;font-weight:660}
+.sub{color:var(--soft);max-width:62ch;margin:0 0 28px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:0;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--card)}
+.cell{padding:22px 22px 24px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);margin:0 -1px -1px 0}
+.cell h3{margin:0 0 6px;font-size:16px}
+.cell p{margin:0;color:var(--soft);font-size:14.5px}
+.dim{font:12px var(--mono);color:var(--blue);display:block;margin-bottom:10px}
+.steps{counter-reset:s;display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));padding:0;margin:0;list-style:none}
+.steps li{counter-increment:s;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px}
+.steps li::before{content:"0" counter(s);font:12px var(--mono);color:var(--blue);display:block;margin-bottom:8px}
+.steps b{display:block;margin-bottom:4px}
+.steps span{color:var(--soft);font-size:14.5px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:18px}
+.two .shot{margin:0}
+pre{margin:0;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;font:13.5px/1.55 var(--mono);color:var(--ink)}
+.os{font:12.5px var(--mono);color:var(--soft);margin:18px 0 6px}
+.note{background:var(--wash);border-radius:10px;padding:14px 16px;font-size:14.5px;margin-top:18px}
+table{width:100%;border-collapse:collapse;font-size:14.5px;background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+td,th{text-align:left;padding:10px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--soft);font-size:13px}
+tr:last-child td{border-bottom:0}
+td code,p code,li code{font:13px var(--mono);background:var(--wash);padding:1px 5px;border-radius:4px}
+@media (max-width:560px){nav a:not(:last-child){display:none}.hero{padding-top:28px}section{padding-top:52px}}
+footer{margin-top:88px;border-top:1px solid var(--line);padding:26px 0 40px;color:var(--faint);font-size:14px;display:flex;flex-wrap:wrap;gap:8px 24px;justify-content:space-between}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header class="bar">
+  <a class="mark" href="#"><svg viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M13 2.5 22.1 7.75v10.5L13 23.5 3.9 18.25V7.75z"/><path d="M13 13 3.9 7.75M13 13l9.1-5.25M13 13v10.5"/><circle cx="13" cy="13" r="2.2" fill="var(--blue)" stroke="none"/></svg>SprockyCAD</a>
+  <nav><a href="#assistant">Assistant</a><a href="#features">Features</a><a href="#install">Install</a><a href="https://github.com/2904nando/SprockyCAD">GitHub</a></nav>
+</header>
+
+<div class="hero">
+  <div class="tag">Open source · GPL-3.0 · Windows · macOS · Linux</div>
+  <h1>Parametric CAD that builds <em>with</em> you.</h1>
+  <p class="lede">Sketch, dimension, extrude, cut and fillet in a clean, fast modeller. Or describe the part and watch an assistant build it feature by feature, with every step yours to review, change or undo.</p>
+  <div class="cta"><a class="btn solid" href="#install">Install</a><a class="btn line" href="https://github.com/2904nando/SprockyCAD">Source on GitHub</a></div>
+</div>
+
+<figure class="shot"><img src="img/assistant.png" width="1440" height="900" alt="SprockyCAD with a bracket in the 3D view and the assistant panel listing building blocks and steps"><figcaption>A real part in the app. The conversation on the right is staged to show the panel.</figcaption></figure>
+
+<section id="assistant">
+  <h2>An assistant you can watch, steer and overrule</h2>
+  <p class="sub">The assistant uses the same commands you do, so what it makes is an ordinary feature tree you can edit by hand afterwards.</p>
+  <ol class="steps">
+    <li><b>It plans in building blocks</b><span>Base, additions, cuts, details. You see the plan as a checklist before anything is built.</span></li>
+    <li><b>It builds in front of you</b><span>Each feature appears in the 3D view as it is made, with its size and volume, or the reason it failed.</span></li>
+    <li><b>You steer as it goes</b><span>Send a note mid-build, stop it, step back to any point, or edit the part yourself. Select a face and say “this”.</span></li>
+    <li><b>Nothing is kept until you say so</b><span>Keep makes the whole run one undo step. Discard puts the part back exactly as it was.</span></li>
+  </ol>
+  <div class="note"><b>Bring your own model.</b> Claude, DeepSeek, OpenAI, OpenRouter, a local model through Ollama, or the Claude Code already signed in on your computer. Keys stay in your system keychain. The assistant can only change the model: it cannot open, save or export files.</div>
+</section>
+
+<section id="features">
+  <h2>The modelling you expect</h2>
+  <p class="sub">A feature tree, a constraint solver and the Open CASCADE kernel, in one small native program.</p>
+  <div class="grid">
+    <div class="cell"><span class="dim">⌀ sketch</span><h3>Constraint sketching</h3><p>Lines, arcs, circles, slots, polygons, splines and ellipses, with relations and driving dimensions. Points turn black as they become fully defined.</p></div>
+    <div class="cell"><span class="dim">⌖ snap</span><h3>Snaps that find things</h3><p>Midpoints, quadrants, centres, and the corners and edges of the solid you are sketching on.</p></div>
+    <div class="cell"><span class="dim">↥ features</span><h3>Extrude, cut, revolve, sweep, loft</h3><p>Blind, mid-plane, through-all and up-to-face. Shell, fillet and chamfer by picking edges. Linear, circular and mirror patterns.</p></div>
+    <div class="cell"><span class="dim">▱ planes</span><h3>Sketch on any flat face</h3><p>Double-click a face to sketch on it. Offset planes, flip and “normal to” are one click away.</p></div>
+    <div class="cell"><span class="dim">◫ display</span><h3>Four ways to see the part</h3><p>Shaded with edges, shaded, hidden lines removed, and wireframe with hidden edges dashed.</p></div>
+    <div class="cell"><span class="dim">⇩ export</span><h3>STL and STEP</h3><p>Export for printing or for other CAD. Parts are plain JSON files you can diff and version.</p></div>
+    <div class="cell"><span class="dim">⚙ agents</span><h3>Made for agents too</h3><p>One JSON command layer drives everything. <code>sprocky mcp</code> lets Claude Code, Claude Desktop and other agents work on the part you have open.</p></div>
+    <div class="cell"><span class="dim">≈ small</span><h3>Light on its feet</h3><p>A single native binary written in Rust. It redraws only when something changes and rebuilds only the features that did.</p></div>
+  </div>
+</section>
+
+<section>
+  <div class="two">
+    <figure class="shot"><img loading="lazy" src="img/sketch.png" width="1440" height="900" alt="A sketch on a face of a part, with relations and dimensions listed"><figcaption>Sketching on a face, snapped to the solid</figcaption></figure>
+    <figure class="shot"><img loading="lazy" src="img/wireframe.png" width="1440" height="900" alt="The bracket in wireframe with hidden edges dashed"><figcaption>Wireframe with hidden edges dashed</figcaption></figure>
+    <figure class="shot"><img loading="lazy" src="img/curves.png" width="1440" height="900" alt="A sketch with splines and an ellipse"><figcaption>Splines and ellipses</figcaption></figure>
+    <figure class="shot"><img loading="lazy" src="img/dark.png" width="1440" height="900" alt="The bracket in the dark theme"><figcaption>Dark theme</figcaption></figure>
+  </div>
+</section>
+
+<section id="install">
+  <h2>Install</h2>
+  <p class="sub">One command. It downloads the newest build for your machine and checks its checksum; <code>sprocky update</code> keeps it current.</p>
+  <div class="os">macOS and Linux</div>
+  <pre>curl -fsSL https://raw.githubusercontent.com/2904nando/SprockyCAD/main/install.sh | sh</pre>
+  <div class="os">Windows (PowerShell)</div>
+  <pre>irm https://raw.githubusercontent.com/2904nando/SprockyCAD/main/install.ps1 | iex</pre>
+  <div class="os">Then</div>
+  <pre>sprocky                       # open the app
+sprocky channel preview/ai    # switch to the build with the assistant
+sprocky update</pre>
+  <div class="note"><b>Early days.</b> SprockyCAD is young and moving fast. The assistant currently ships on the <code>preview/ai</code> channel; the stable channel has the modeller. Assemblies, drawings and simulation are not here yet. Bug reports are very welcome.</div>
+</section>
+
+<section>
+  <h2>Connect your own agent</h2>
+  <p class="sub">With the app open, an outside agent works on the part on screen and you review its changes the same way.</p>
+  <table>
+    <tr><th>Client</th><th>How</th></tr>
+    <tr><td>Claude Code</td><td><code>claude mcp add sprocky -- sprocky mcp</code></td></tr>
+    <tr><td>Claude Desktop and others</td><td>Add <code>{"command": "sprocky", "args": ["mcp"]}</code> to the client's MCP servers</td></tr>
+    <tr><td>Scripts</td><td><code>sprocky run part.json</code> or <code>sprocky serve</code> for one JSON command per line</td></tr>
+  </table>
+</section>
+
+<footer><span>SprockyCAD · GPL-3.0-or-later · built on Open CASCADE</span><span><a href="https://github.com/2904nando/SprockyCAD">GitHub</a> · <a href="https://github.com/2904nando/SprockyCAD/blob/preview/ai/docs/AI.md">AI docs</a> · <a href="https://github.com/2904nando/SprockyCAD/issues">Report a bug</a></span></footer>
+</div>
+</body>
+</html>
