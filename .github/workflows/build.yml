@@ -97,7 +97,7 @@ jobs:
             *linux*) packaging/linux.sh "$bin" dist ;;
             *windows*)
               choco install innosetup -y --no-progress
-              "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "//DVersion=$version" "//DBin=$(cygpath -w "$bin.exe")" "//DOut=$(cygpath -w "$PWD/dist")" packaging/windows.iss ;;
+              "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "//DVersion=$version" "//DBin=$(cygpath -w "$PWD/$bin.exe")" "//DOut=$(cygpath -w "$PWD/dist")" packaging/windows.iss ;;
           esac
           ls -la dist
 
