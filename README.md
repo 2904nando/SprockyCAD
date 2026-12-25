@@ -3,9 +3,14 @@
 An open-source parametric 3D CAD, built to be fast on ordinary hardware and to
 be driven by AI agents as easily as by people. GPL-3.0-or-later.
 
-**Status: milestone 1.** The headless core works: sketch profiles, extrude,
-extruded cut, incremental rebuild, undo/redo, save/open, STL and STEP export,
-PNG snapshots, installers and self-update. There is no window yet.
+**Status: early, and moving fast.** A desktop app with constraint sketching,
+extrude, cut, revolve, sweep, loft, shell, fillet, chamfer and patterns, four
+display styles, STL and STEP export, and a built-in AI assistant (on the
+`preview/ai` channel) that builds parts while you watch and review. No
+assemblies, drawings or simulation yet. See [docs/IDEAS.md](docs/IDEAS.md) for
+where it could go next.
+
+![SprockyCAD with the assistant panel](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/assistant.png)
 
 ## Install
 
