@@ -182,6 +182,32 @@ impl Kernel for OcctKernel {
         result.map_err(|e| format!("{e:?}"))
     }
 
+    fn reattach(&self, before: &Solid, after: &Solid, points: &[Vec3], faces: bool) -> Vec<Vec3> {
+        // For a point: the nearest spot on each edge (or face) of a body, and which way it runs (or faces) there.
+        let nearest = |solid: &Solid, p: DVec3| -> Vec<(DVec3, DVec3)> { if faces { solid.iter_face().map(|f| f.project(p)).collect() } else { solid.iter_edge().map(|e| e.project(p)).collect() } };
+        points
+            .iter()
+            .map(|point| {
+                let p = v(*point);
+                let now = nearest(after, p);
+                if now.iter().any(|(at, _)| (*at - p).length() < 0.05) {
+                    return *point; // still there
+                }
+                let Some((_, way)) = nearest(before, p).into_iter().find(|(at, _)| (*at - p).length() < 0.05) else { return *point };
+                // The one that runs the same way (an edge has no front or back; a face does) and is nearest.
+                let same = |other: &DVec3| if faces { other.normalize_or_zero().dot(way.normalize_or_zero()) > 0.985 } else { other.normalize_or_zero().dot(way.normalize_or_zero()).abs() > 0.985 };
+                let mut like: Vec<(f64, DVec3)> = now.iter().filter(|(_, w)| same(w)).map(|(at, _)| ((*at - p).length(), *at)).collect();
+                like.sort_by(|a, b| a.0.total_cmp(&b.0));
+                match like.as_slice() {
+                    // Two equally near: no telling which was meant.
+                    [first, second, ..] if second.0 - first.0 < 1e-6 => *point,
+                    [first, ..] => [first.1.x, first.1.y, first.1.z],
+                    [] => *point,
+                }
+            })
+            .collect()
+    }
+
     fn props(&self, solid: &Solid) -> BodyProps {
         let [min, max] = solid.bounding_box();
         let c = solid.center();

@@ -53,6 +53,13 @@ pub struct RebuildStats {
     pub recomputed: usize,
     pub reused: usize,
     pub micros: u64,
+    /// Features whose edges or faces had moved and were found again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reattached: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The compact summary returned after every command. It is deliberately small:

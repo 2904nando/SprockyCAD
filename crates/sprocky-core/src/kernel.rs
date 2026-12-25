@@ -82,6 +82,14 @@ pub trait Kernel {
     /// Round (`round`) or bevel the edges passing through the points in `near`.
     /// Fails with a message starting "no edge" when a point is not on any edge.
     fn blend(&self, solid: &Self::Solid, near: &[Vec3], size: f64, round: bool) -> Result<Self::Solid, String>;
+    /// Where references into `before` have gone in `after`. Each of `points` was on an
+    /// edge (or, with `faces`, a face) of `before`; where nothing of `after` passes
+    /// through it any more, give a point on the edge or face that took its place, if
+    /// it is clear which that is. Points that still hold, or cannot be placed, come
+    /// back unchanged.
+    fn reattach(&self, _before: &Self::Solid, _after: &Self::Solid, points: &[Vec3], _faces: bool) -> Vec<Vec3> {
+        points.to_vec()
+    }
     fn props(&self, solid: &Self::Solid) -> BodyProps;
     /// The same, taking more care over bodies with free-form faces, where the quick way can be a little out.
     fn measure(&self, solid: &Self::Solid) -> BodyProps {

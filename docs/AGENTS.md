@@ -181,6 +181,22 @@ Patterns and mirrors repeat what an earlier `extrude` or `revolve` did
 loft sketch holds exactly one outline; put them on different planes, for
 example `"plane":{"offset":{"plane":"xy","distance":30}}`.
 
+### `hole`
+
+```json
+{"id":"mount","type":"hole","plane":{"offset":{"plane":"xy","distance":12}},
+ "centers":[[10,10],[50,10]],"diameter":5.5,"counterbore":{"diameter":10,"depth":5.7}}
+{"id":"flat head","type":"hole","plane":"xy","centers":[[30,20]],"diameter":4.5,
+ "depth":8,"countersink":{"diameter":9.4,"angle":90},"reverse":true}
+```
+
+Drills one hole at each of `centers` (in the plane's coordinates), going
+against the plane's normal; `"reverse":true` drills along it instead. Put the
+plane on the face being drilled. Without `depth` the hole goes right through.
+`counterbore` (`diameter`, `depth`) or `countersink` (`diameter`, `angle`,
+90 if left out) shapes the top; use one or neither. Prefer this to sketching
+circles and cutting them when the holes are for screws.
+
 ### `fillet` and `chamfer`
 
 ```json
@@ -191,6 +207,11 @@ example `"plane":{"offset":{"plane":"xy","distance":30}}`.
 Each entry of `edges` is any point lying on the edge meant (its middle, for
 a straight edge). A point on no edge fails with `edge_not_found`; a size the
 geometry cannot take fails with `fillet_failed` or `chamfer_failed`.
+
+If an earlier feature is changed later and an edge moves, the fillet or
+chamfer follows it where it is clear which edge was meant, and the stored
+point is updated (the response's `rebuild.reattached` counts these). The same
+holds for a shell's open faces.
 
 ## Current limits
 

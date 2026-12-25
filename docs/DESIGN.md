@@ -130,6 +130,7 @@ Modify tools work on what is already drawn:
 | Sweep | Moves the closed outline of one sketch along the chain of lines and arcs drawn in another. The outline should sit at the start of the path, square to it. The two newest sketches are used; the panel lets you swap them. |
 | Loft | Joins the outlines of two or more sketches with a smooth skin, or flat sides. Draw them on planes at different heights with "Offset from plane" in the sketch panel. |
 | Pattern, Mirror | Select an extrude, cut or revolve in the tree, then Pattern (linear, or circular under the arrow) or Mirror. Copies follow the original when it changes. |
+| Hole | Click a flat face, then Hole. Plain, counterbored or countersunk; pick a screw size (M3 to M12) or type the diameter; right through or to a depth. Positions are X and Y on the face; "Another hole" adds more. |
 | Shell | Click the face to open, then Shell. The part is hollowed, leaving walls of the thickness you type; the outside keeps its size. |
 
 Edges light up under the pointer and take priority over the face behind
@@ -171,6 +172,28 @@ explanation rather than added.
 | Ctrl/Cmd+`Enter` | Finish the sketch |
 | Ctrl/Cmd+`Z`, +Shift+`Z` | Undo, redo |
 | Ctrl/Cmd+`K` | Command search |
+
+## Measuring
+
+There is no measure mode: whatever is selected is measured, and the result is
+shown at the left of the status bar.
+
+| Selected | Shown |
+|---|---|
+| A straight edge | Its length |
+| A circular edge | Diameter, radius and circumference (radius and length for an arc) |
+| Two straight edges | The distance between them if parallel; otherwise the angle and nearest approach |
+| Two circular edges | Centre to centre |
+| A face | Its area |
+
+## References that follow the part
+
+A fillet, chamfer or shell names its edges and faces by a point on each. When
+an earlier feature changes and an edge or face moves, the feature finds it
+again: the nearest one that runs (or faces) the same way, compared with the
+part as it was. The stored point is updated. If two candidates are equally
+near, nothing is guessed and the feature reports that its edge has gone.
+Round edges that move are not followed yet, nor is "up to face".
 
 ## Display styles
 

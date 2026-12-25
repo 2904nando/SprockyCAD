@@ -103,6 +103,25 @@ pub enum FeatureKind {
     /// Hollows the body, leaving walls of `thickness`. Each entry of `open`
     /// is a point on a face to remove, which becomes an opening.
     Shell { thickness: f64, open: Vec<Vec3> },
+    /// Drills holes straight into the body from a plane, one at each of `centers`
+    /// (in the plane's coordinates). They go against the plane's normal, which is
+    /// into the material when the plane lies on the face being drilled.
+    Hole {
+        plane: Plane,
+        centers: Vec<Vec2>,
+        diameter: f64,
+        /// How deep, from the plane. Left out: right through the body.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<f64>,
+        /// A wider flat-bottomed recess at the top, for a screw head.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counterbore: Option<Counterbore>,
+        /// A cone at the top, for a countersunk screw head.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        countersink: Option<Countersink>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reverse: bool,
+    },
     /// Rounds edges of the body. Each entry of `edges` is any point on the edge meant.
     Fillet { edges: Vec<Vec3>, radius: f64 },
     /// Bevels edges of the body, taking `distance` off each neighbouring face.
@@ -120,6 +139,7 @@ impl FeatureKind {
             FeatureKind::Extrude { .. } => "extrude",
             FeatureKind::Revolve { .. } => "revolve",
             FeatureKind::Shell { .. } => "shell",
+            FeatureKind::Hole { .. } => "hole",
             FeatureKind::LinearPattern { .. } => "linear_pattern",
             FeatureKind::CircularPattern { .. } => "circular_pattern",
             FeatureKind::Mirror { .. } => "mirror",
@@ -174,6 +194,25 @@ pub struct Profile {
     pub outer: Loop,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holes: Vec<Loop>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Counterbore {
+    pub diameter: f64,
+    pub depth: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Countersink {
+    /// Across the top of the cone.
+    pub diameter: f64,
+    /// The cone's full angle in degrees; 90 for metric screws, 82 for inch.
+    #[serde(default = "ninety")]
+    pub angle: f64,
+}
+
+fn ninety() -> f64 {
+    90.0
 }
 
 /// A closed 2D curve in sketch coordinates.
@@ -394,6 +433,26 @@ pub fn validate(features: &mut [Feature]) -> Result<(), SprockyError> {
                     if !features[..i].iter().any(|f| &f.id == sketch && matches!(f.kind, FeatureKind::Sketch { .. })) {
                         return Err(SprockyError::new("bad_reference", format!("no sketch named '{sketch}' before this feature")).feature(&id));
                     }
+                }
+            }
+            FeatureKind::Hole { plane, centers, diameter, depth, counterbore, countersink, .. } => {
+                plane.frame()?;
+                let positive = |v: f64| v.is_finite() && v > 0.0;
+                let problem = if centers.is_empty() || !centers.iter().flatten().all(|v| v.is_finite()) {
+                    Some("a hole needs at least one centre")
+                } else if !positive(*diameter) || depth.is_some_and(|d| !positive(d)) {
+                    Some("the diameter and depth must be positive")
+                } else if counterbore.is_some() && countersink.is_some() {
+                    Some("a hole is counterbored or countersunk, not both")
+                } else if counterbore.is_some_and(|c| !positive(c.depth) || !(c.diameter > *diameter) || depth.is_some_and(|d| c.depth >= d)) {
+                    Some("a counterbore must be wider than the hole and shallower than it")
+                } else if countersink.is_some_and(|c| !(c.diameter > *diameter) || !(c.angle > 0.0 && c.angle < 180.0)) {
+                    Some("a countersink must be wider than the hole, with an angle between 0 and 180 degrees")
+                } else {
+                    None
+                };
+                if let Some(problem) = problem {
+                    return Err(SprockyError::new("invalid_hole", problem).feature(&id).hint("e.g. {\"type\":\"hole\",\"plane\":\"xy\",\"centers\":[[10,10]],\"diameter\":5}"));
                 }
             }
             FeatureKind::Shell { thickness, open } => {

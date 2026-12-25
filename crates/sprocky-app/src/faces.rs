@@ -21,7 +21,7 @@ pub struct FaceMap {
     /// A face number for every triangle. `CURVED` marks triangles on curved surfaces.
     pub triangle_face: Vec<u32>,
     pub faces: Vec<Face>,
-    triangles: Vec<[Vec3; 3]>,
+    pub triangles: Vec<[Vec3; 3]>,
 }
 
 pub const CURVED: u32 = u32::MAX;

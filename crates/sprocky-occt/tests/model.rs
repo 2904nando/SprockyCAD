@@ -1,6 +1,6 @@
 //! End-to-end tests through the command layer, checked against analytic values.
 
-use sprocky_core::{Command, Engine, Response};
+use sprocky_core::{Command, Engine, FeatureKind, Response};
 use sprocky_occt::OcctKernel;
 use std::f64::consts::PI;
 
@@ -379,4 +379,76 @@ fn fillet_takes_edges_on_opposite_faces_together() {
     ok(&mut engine, r#"{"cmd":"delete","id":"round"}"#);
     let tube = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"tube","type":"shell","thickness":2,"open":[[10,10,20],[10,10,0]]}}"#).state.body.unwrap();
     assert!((tube.volume - (8000.0 - 16.0 * 16.0 * 20.0)).abs() < 1e-6, "{}", tube.volume);
+}
+
+#[test]
+fn holes_are_drilled_plain_counterbored_and_countersunk() {
+    let mut engine = Engine::new(OcctKernel);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[0,0],"max":[60,40]}}]}}"#);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"plate","type":"extrude","sketch":"s","extent":{"type":"blind","distance":10},"op":"add"}}"#);
+    let top = r#"{"offset":{"plane":"xy","distance":10}}"#;
+    // Two plain 6 mm holes right through, drilled down from the top face.
+    let r = ok(&mut engine, &format!(r#"{{"cmd":"add","feature":{{"id":"through","type":"hole","plane":{top},"centers":[[10,10],[50,10]],"diameter":6}}}}"#));
+    let plain = 24000.0 - 2.0 * PI * 9.0 * 10.0;
+    assert!((r.state.body.unwrap().volume - plain).abs() < 0.5);
+    // A blind one, 4 deep.
+    let r = ok(&mut engine, &format!(r#"{{"cmd":"add","feature":{{"id":"blind","type":"hole","plane":{top},"centers":[[30,10]],"diameter":8,"depth":4}}}}"#));
+    let blind = plain - PI * 16.0 * 4.0;
+    assert!((r.state.body.unwrap().volume - blind).abs() < 0.5);
+    // A counterbore: 5 mm through, opened to 10 mm for the top 3 mm.
+    let r = ok(&mut engine, &format!(r#"{{"cmd":"add","feature":{{"id":"cbore","type":"hole","plane":{top},"centers":[[10,30]],"diameter":5,"counterbore":{{"diameter":10,"depth":3}}}}}}"#));
+    let cbore = blind - PI * 6.25 * 10.0 - PI * (25.0 - 6.25) * 3.0;
+    assert!((r.state.body.unwrap().volume - cbore).abs() < 0.5);
+    // A 90° countersink from 5 to 10 mm: a cone frustum 2.5 deep on top of the 5 mm hole.
+    let r = ok(&mut engine, &format!(r#"{{"cmd":"add","feature":{{"id":"csink","type":"hole","plane":{top},"centers":[[50,30]],"diameter":5,"countersink":{{"diameter":10}}}}}}"#));
+    let frustum = PI * 2.5 / 3.0 * (25.0 + 12.5 + 6.25);
+    let csink = cbore - PI * 6.25 * 10.0 - (frustum - PI * 6.25 * 2.5);
+    let body = r.state.body.unwrap();
+    assert!((body.volume - csink).abs() < 0.5, "{} vs {csink}", body.volume);
+    assert_eq!((body.bbox_min, body.bbox_max), ([0.0, 0.0, 0.0], [60.0, 40.0, 10.0]), "nothing sticks out");
+
+    // Nonsense is refused with a reason.
+    let bad = send(&mut engine, &format!(r#"{{"cmd":"add","feature":{{"id":"bad","type":"hole","plane":{top},"centers":[[30,30]],"diameter":5,"counterbore":{{"diameter":4,"depth":3}}}}}}"#));
+    assert_eq!(bad.error.unwrap().code, "invalid_hole");
+}
+
+#[test]
+fn fillets_and_shells_follow_their_edges_and_faces_when_the_part_changes() {
+    let mut engine = Engine::new(OcctKernel);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[0,0],"max":[60,40]}}]}}"#);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"plate","type":"extrude","sketch":"s","extent":{"type":"blind","distance":10},"op":"add"}}"#);
+    // Round one upright corner, named by a point on its edge.
+    let r = ok(&mut engine, r#"{"cmd":"add","feature":{"id":"round","type":"fillet","edges":[[60,0,5]],"radius":4}}"#);
+    let corner = (16.0 - PI * 4.0) * 10.0;
+    assert!((r.state.body.unwrap().volume - (24000.0 - corner)).abs() < 0.5);
+
+    // Make the plate 80 long. The corner has moved 20 mm; the fillet goes with it.
+    let r = ok(&mut engine, r#"{"cmd":"update","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[0,0],"max":[80,40]}}]}}"#);
+    assert!((r.state.body.unwrap().volume - (32000.0 - corner)).abs() < 0.5);
+    assert_eq!(r.state.rebuild.reattached, 1);
+    let FeatureKind::Fillet { edges, .. } = &engine.features()[2].kind else { panic!() };
+    assert!((edges[0][0] - 80.0).abs() < 1e-6 && edges[0][1].abs() < 1e-6, "the reference now names the edge where it is: {edges:?}");
+    // Having moved once, it is found directly from then on.
+    let r = ok(&mut engine, r#"{"cmd":"update","feature":{"id":"round","type":"fillet","edges":[[80,0,5]],"radius":5}}"#);
+    assert_eq!(r.state.rebuild.reattached, 0);
+    // Undo puts back both the size and where the fillet pointed.
+    ok(&mut engine, r#"{"cmd":"undo"}"#);
+    ok(&mut engine, r#"{"cmd":"undo"}"#);
+    let FeatureKind::Fillet { edges, .. } = &engine.features()[2].kind else { panic!() };
+    assert_eq!(edges[0], [60.0, 0.0, 5.0]);
+
+    // A shell open at the top keeps its opening when the plate gets thicker.
+    ok(&mut engine, r#"{"cmd":"delete","id":"round"}"#);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"hollow","type":"shell","thickness":2,"open":[[30,20,10]]}}"#);
+    let r = ok(&mut engine, r#"{"cmd":"update","feature":{"id":"plate","type":"extrude","sketch":"s","extent":{"type":"blind","distance":14},"op":"add"}}"#);
+    assert!((r.state.body.unwrap().volume - (60.0 * 40.0 * 14.0 - 56.0 * 36.0 * 12.0)).abs() < 0.5);
+    assert_eq!(r.state.rebuild.reattached, 1);
+
+    // When it is not clear which edge was meant, nothing is guessed: after this change four upright
+    // corners are all the same distance from where the edge was.
+    ok(&mut engine, r#"{"cmd":"delete","id":"hollow"}"#);
+    ok(&mut engine, r#"{"cmd":"add","feature":{"id":"side","type":"fillet","edges":[[60,0,7]],"radius":1}}"#);
+    let unclear = send(&mut engine, r#"{"cmd":"update","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[50,-10],"max":[70,10]}}]}}"#);
+    assert_eq!(unclear.error.as_ref().map(|e| e.code.as_str()), Some("edge_not_found"), "{unclear:?}");
+    assert_eq!(engine.features().len(), 3, "and the part is left as it was");
 }

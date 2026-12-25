@@ -240,31 +240,40 @@ impl<K: Kernel> Engine<K> {
 
     /// Recompute `next`, reusing every leading feature whose inputs are unchanged.
     /// Nothing in `self` is touched unless the whole rebuild succeeds.
-    fn rebuild(&mut self, next: Vec<Feature>) -> Result<(), SprockyError> {
+    fn rebuild(&mut self, mut next: Vec<Feature>) -> Result<(), SprockyError> {
         let started = Instant::now();
         let mut cache: Vec<Cached<K::Solid>> = Vec::with_capacity(next.len());
         let mut stats = RebuildStats::default();
         let mut key = 0u64;
         let mut body: Option<Rc<K::Solid>> = None;
 
-        for (index, feature) in next.iter().enumerate() {
-            let mut hasher = DefaultHasher::new();
-            key.hash(&mut hasher);
-            serde_json::to_string(feature).expect("feature serializes").hash(&mut hasher);
-            key = hasher.finish();
-
+        for index in 0..next.len() {
+            let chained = |feature: &Feature| {
+                let mut hasher = DefaultHasher::new();
+                key.hash(&mut hasher);
+                serde_json::to_string(feature).expect("feature serializes").hash(&mut hasher);
+                hasher.finish()
+            };
+            let mut this = chained(&next[index]);
             match self.cache.get(index) {
-                Some(old) if old.key == key => {
+                Some(old) if old.key == this => {
                     body = old.body.clone();
                     stats.reused += 1;
                 }
                 _ => {
-                    if !feature.suppressed {
-                        body = self.evaluate(feature, &next[..index], body).map_err(|e| e.feature(&feature.id))?;
+                    if !next[index].suppressed {
+                        // What came before has changed: the edges and faces this refers to may have moved.
+                        if let Some(found) = self.reattached(&next[index], body.as_deref()) {
+                            next[index] = found;
+                            this = chained(&next[index]);
+                            stats.reattached += 1;
+                        }
+                        body = self.evaluate(&next[index], &next[..index], body).map_err(|e| e.feature(&next[index].id))?;
                     }
                     stats.recomputed += 1;
                 }
             }
+            key = this;
             cache.push(Cached { key, body: body.clone() });
         }
 
@@ -289,6 +298,28 @@ impl<K: Kernel> Engine<K> {
         self.stats = stats;
         self.rebuilt = true;
         Ok(())
+    }
+
+    /// A fillet, chamfer or shell names its edges and faces by a point on each. When an
+    /// earlier feature changes, those may move. Compare the body this feature was last
+    /// built on with the one it is about to be built on, and follow them. `None` when
+    /// nothing needed to move.
+    fn reattached(&self, feature: &Feature, input: Option<&K::Solid>) -> Option<Feature> {
+        let after = input?;
+        let was_at = self.features.iter().position(|f| f.id == feature.id)?;
+        let before = was_at.checked_sub(1).and_then(|i| self.cache.get(i)).and_then(|c| c.body.as_deref())?;
+        let mut found = feature.clone();
+        let (points, faces) = match &mut found.kind {
+            FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } => (edges, false),
+            FeatureKind::Shell { open, .. } => (open, true),
+            _ => return None,
+        };
+        let moved = self.kernel.reattach(before, after, points, faces);
+        if moved == *points {
+            return None;
+        }
+        *points = moved;
+        Some(found)
     }
 
     fn evaluate(&self, feature: &Feature, earlier: &[Feature], body: Option<Rc<K::Solid>>) -> Result<Option<Rc<K::Solid>>, SprockyError> {
@@ -385,6 +416,37 @@ impl<K: Kernel> Engine<K> {
                     pieces.push(self.kernel.revolve(&frame, profile, origin, direction, turn).map_err(|m| SprockyError::new("revolve_failed", m).hint("the outline must be closed and must not cross the axis"))?);
                 }
                 return Ok(Tools::Pieces(pieces, *op));
+            }
+            FeatureKind::Hole { plane, centers, diameter, depth, counterbore, countersink, reverse } => {
+                let current = body.as_deref().ok_or_else(no_body)?;
+                let frame = plane.frame()?;
+                let into = frame.normal.map(|n| if *reverse { n } else { -n });
+                // Each hole is one outline (radius across, depth down) turned about its axis.
+                let (min, max) = (self.kernel.props(current).bbox_min, self.kernel.props(current).bbox_max);
+                let through = (0..3).map(|k| (max[k] - min[k]).powi(2)).sum::<f64>().sqrt() * 2.0 + 10.0;
+                let (r, bottom) = (diameter / 2.0, depth.unwrap_or(through));
+                let mut outline = vec![[0.0, 0.0]];
+                if let Some(c) = counterbore {
+                    outline.extend([[c.diameter / 2.0, 0.0], [c.diameter / 2.0, c.depth], [r, c.depth]]);
+                } else if let Some(c) = countersink {
+                    let cone = (c.diameter / 2.0 - r) / (c.angle.to_radians() / 2.0).tan();
+                    if cone >= bottom {
+                        return Err(SprockyError::new("invalid_hole", "the countersink is deeper than the hole").hint("make the hole deeper, or the countersink narrower"));
+                    }
+                    outline.extend([[c.diameter / 2.0, 0.0], [r, cone]]);
+                } else {
+                    outline.push([r, 0.0]);
+                }
+                outline.extend([[r, bottom], [0.0, bottom]]);
+                let profile = Profile { outer: crate::model::Loop::Polygon { points: outline }, holes: vec![] };
+                let mut pieces = Vec::with_capacity(centers.len());
+                for centre in centers {
+                    let origin = frame.to_3d(*centre);
+                    let (x, y) = (frame.x, into);
+                    let side = Frame { origin, x, y, normal: [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]] };
+                    pieces.push(self.kernel.revolve(&side, &profile, origin, into, std::f64::consts::TAU).map_err(|m| SprockyError::new("hole_failed", m))?);
+                }
+                return Ok(Tools::Pieces(pieces, Op::Cut));
             }
             FeatureKind::Shell { thickness, open } => {
                 let current = body.as_deref().ok_or_else(no_body)?;

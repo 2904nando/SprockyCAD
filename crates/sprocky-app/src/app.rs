@@ -50,6 +50,7 @@ pub enum Action {
     Chamfer,
     Revolve,
     Shell,
+    Hole,
     Sweep,
     Loft,
     FeatureLinear,
@@ -86,6 +87,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::Fillet,
     Action::Chamfer,
     Action::Shell,
+    Action::Hole,
     Action::SketchFront,
     Action::SketchTop,
     Action::SketchRight,
@@ -219,6 +221,7 @@ impl Action {
             Action::Fillet => (icon::ARROW_ELBOW_DOWN_RIGHT, "Fillet edges"),
             Action::Revolve => (icon::ARROWS_CLOCKWISE, "Revolve"),
             Action::Shell => (icon::BOUNDING_BOX, "Shell"),
+            Action::Hole => (icon::CROSSHAIR, "Hole"),
             Action::Sweep => (icon::WAVE_SINE, "Sweep"),
             Action::Loft => (icon::STACK, "Loft"),
             Action::FeatureLinear => (icon::DOTS_THREE, "Linear pattern of a feature"),
@@ -520,7 +523,7 @@ impl App {
                 None => self.editing.is_none() && self.engine.can_redo(),
             },
             Action::Sketch | Action::SketchFront | Action::SketchTop | Action::SketchRight => !busy,
-            Action::Fillet | Action::Chamfer | Action::Shell => !busy && self.has_body(),
+            Action::Fillet | Action::Chamfer | Action::Shell | Action::Hole => !busy && self.has_body(),
             Action::Revolve => !busy && !self.sketch_ids().is_empty(),
             Action::Sweep | Action::Loft => !busy && self.sketch_ids().len() >= 2,
             Action::FeatureLinear | Action::FeatureCircular | Action::FeatureMirror => !busy && self.seed().is_some(),
@@ -625,6 +628,7 @@ impl App {
             Action::Chamfer => self.add_blend(false),
             Action::Revolve => self.add_revolve(),
             Action::Shell => self.add_shell(),
+            Action::Hole => self.add_hole(),
             Action::Sweep => self.add_sweep(),
             Action::Loft => self.add_loft(),
             Action::FeatureLinear | Action::FeatureCircular | Action::FeatureMirror => self.add_repeat(action),
@@ -964,6 +968,94 @@ impl App {
         }
     }
 
+    /// Drill into the selected flat face, starting with one hole at its middle.
+    fn add_hole(&mut self) {
+        let face = self.selected_face.filter(|f| self.faces.faces.get(*f as usize).is_some_and(|face| face.normal != Vec3::ZERO));
+        let Some((face, plane)) = face.and_then(|f| Some((f, self.faces.sketch_plane(f)?))) else {
+            self.toast(ToastKind::Info, "Select the face to drill into first.", Some("Click a flat face of the part, then Hole.".into()));
+            return;
+        };
+        let Ok(frame) = plane.frame() else { return };
+        // The middle of the face, by area.
+        let (mut sum, mut total) = (Vec3::ZERO, 0.0f32);
+        for (triangle, _) in self.faces.triangles.iter().zip(&self.faces.triangle_face).filter(|(_, f)| **f == face) {
+            let area = (triangle[1] - triangle[0]).cross(triangle[2] - triangle[0]).length();
+            sum += (triangle[0] + triangle[1] + triangle[2]) / 3.0 * area;
+            total += area;
+        }
+        let middle = sum / total.max(1e-9);
+        let along = |axis: [f64; 3]| (0..3).map(|k| (middle[k] as f64 - frame.origin[k]) * axis[k]).sum::<f64>();
+        let centre = [(along(frame.x) * 100.0).round() / 100.0, (along(frame.y) * 100.0).round() / 100.0];
+        self.add_and_edit("Hole", FeatureKind::Hole { plane, centers: vec![centre], diameter: 5.5, depth: None, counterbore: None, countersink: None, reverse: false });
+    }
+
+    /// What the selection measures: the length of an edge, the size of a circle, the
+    /// distance and angle between two edges, the area of a face.
+    fn measurement(&self) -> Option<String> {
+        let mm = |v: f32| crate::sketch_ui::format_value((v as f64 * 100.0).round() / 100.0);
+        // An edge as its pieces, its length, and its circle (centre, radius, closed) if it is round.
+        let edge = |id: u32| {
+            let pieces: Vec<(Vec3, Vec3)> = self.edges.lines(id).collect();
+            let length: f32 = pieces.iter().map(|(a, b)| a.distance(*b)).sum();
+            let round = (pieces.len() >= 4).then(|| {
+                let (a, b, c) = (pieces[0].0, pieces[pieces.len() / 3].1, pieces[2 * pieces.len() / 3].1);
+                let (ab, ac) = (b - a, c - a);
+                let n = ab.cross(ac);
+                let centre = a + (n.cross(ab) * ac.length_squared() + ac.cross(n) * ab.length_squared()) / (2.0 * n.length_squared().max(1e-12));
+                let radius = centre.distance(a);
+                let fits = pieces.iter().all(|p| (p.1.distance(centre) - radius).abs() < radius * 3e-3 + 1e-4);
+                fits.then(|| (centre, radius, pieces[0].0.distance(pieces[pieces.len() - 1].1) < radius * 1e-3 + 1e-4))
+            });
+            (pieces, length, round.flatten())
+        };
+        match self.selected_edges.as_slice() {
+            [one] => {
+                let (pieces, length, round) = edge(*one);
+                Some(match round {
+                    Some((_, r, true)) => format!("Circle  ⌀ {} mm   R {} mm   around {} mm", mm(2.0 * r), mm(r), mm(std::f32::consts::TAU * r)),
+                    Some((_, r, false)) => format!("Arc  R {} mm   length {} mm", mm(r), mm(length)),
+                    None if pieces.len() == 1 => format!("Length {} mm", mm(length)),
+                    None => format!("Curve length {} mm", mm(length)),
+                })
+            }
+            [first, second] => {
+                let (a, _, round_a) = edge(*first);
+                let (b, _, round_b) = edge(*second);
+                if let (Some((ca, ..)), Some((cb, ..))) = (round_a, round_b) {
+                    return Some(format!("Centre to centre {} mm", mm(ca.distance(cb))));
+                }
+                // The nearest approach, taking each piece's ends against the other's pieces.
+                let to_piece = |p: Vec3, (s, e): (Vec3, Vec3)| {
+                    let d = e - s;
+                    p.distance(s + d * ((p - s).dot(d) / d.length_squared().max(1e-12)).clamp(0.0, 1.0))
+                };
+                let mut gap = f32::MAX;
+                for x in &a {
+                    for y in &b {
+                        gap = gap.min(to_piece(x.0, *y)).min(to_piece(x.1, *y)).min(to_piece(y.0, *x)).min(to_piece(y.1, *x));
+                    }
+                }
+                if let ([x], [y]) = (a.as_slice(), b.as_slice()) {
+                    let (dx, dy) = ((x.1 - x.0).normalize_or_zero(), (y.1 - y.0).normalize_or_zero());
+                    let angle = dx.dot(dy).abs().clamp(0.0, 1.0).acos().to_degrees();
+                    if angle < 0.01 {
+                        // Parallel: how far apart the two lines run.
+                        let across = (y.0 - x.0) - dx * (y.0 - x.0).dot(dx);
+                        return Some(format!("Parallel, {} mm apart", mm(across.length())));
+                    }
+                    return Some(format!("Angle {}°   nearest {} mm", mm(angle), mm(gap)));
+                }
+                Some(format!("Nearest {} mm", mm(gap)))
+            }
+            [] => {
+                let face = self.selected_face?;
+                let area: f32 = self.faces.triangles.iter().zip(&self.faces.triangle_face).filter(|(_, f)| **f == face).map(|(t, _)| (t[1] - t[0]).cross(t[2] - t[0]).length() / 2.0).sum();
+                Some(format!("Area {} mm²", mm(area)))
+            }
+            _ => None,
+        }
+    }
+
     fn add_and_edit(&mut self, base: &str, kind: FeatureKind) {
         let checkpoint = self.engine.checkpoint();
         let id = self.fresh_name(base);
@@ -1207,6 +1299,7 @@ impl App {
                 self.bar_action(ui, Action::Fillet, "Fillet", true, false, None);
                 self.bar_action(ui, Action::Chamfer, "Chamfer", true, false, None);
                 self.bar_action(ui, Action::Shell, "Shell", true, false, None);
+                self.bar_action(ui, Action::Hole, "Hole", true, false, None);
                 bar_rule(ui);
                 self.bar_action(ui, Action::FeatureLinear, "Pattern", true, false, None);
                 self.bar_more(ui, "pattern", &[Action::FeatureLinear, Action::FeatureCircular]);
@@ -1321,6 +1414,7 @@ if open == Some(true) {
                     FeatureKind::Chamfer { .. } => icon::POLYGON,
                     FeatureKind::Revolve { .. } => icon::ARROWS_CLOCKWISE,
                     FeatureKind::Shell { .. } => icon::BOUNDING_BOX,
+                    FeatureKind::Hole { .. } => icon::CROSSHAIR,
                     FeatureKind::LinearPattern { .. } => icon::DOTS_THREE,
                     FeatureKind::CircularPattern { .. } => icon::CIRCLES_THREE,
                     FeatureKind::Mirror { .. } => icon::FLIP_HORIZONTAL,
@@ -1756,10 +1850,122 @@ if open == Some(true) {
         self.finish_inspector(ui, changed, decision);
     }
 
+    fn hole_inspector(&mut self, ui: &mut egui::Ui) {
+        let Some(edit) = &mut self.editing else { return };
+        let before = edit.draft.clone();
+        let mut decision = Self::inspector_header(ui, icon::CROSSHAIR, &edit.draft.id, "Hole: drills into a face", edit.error.is_none(), "Keep the hole  (Enter)", "Discard it  (Esc)");
+        let FeatureKind::Hole { centers, diameter, depth, counterbore, countersink, reverse, .. } = &mut edit.draft.kind else { return };
+        let mut focus = edit.focus;
+        let mut number = |ui: &mut egui::Ui, label: &str, value: &mut f64, suffix: &str, first: bool| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).color(theme::muted()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let field = ui.add(egui::DragValue::new(value).speed(0.1).range(0.01..=1.0e5).custom_formatter(|v, _| crate::sketch_ui::format_value(v)).custom_parser(crate::sketch_ui::parse_value).suffix(suffix).update_while_editing(false).min_size(egui::vec2(120.0, theme::HIT)));
+                    if first && focus {
+                        field.request_focus();
+                        if ui.input(|i| i.focused) {
+                            ui.ctx().request_repaint();
+                        }
+                        focus = !field.has_focus();
+                    }
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        decision = Some(true);
+                    }
+                });
+            });
+        };
+
+        Self::section(ui, "Type");
+        // 0 plain, 1 counterbored, 2 countersunk.
+        let mut kind = if counterbore.is_some() { 1 } else if countersink.is_some() { 2 } else { 0 };
+        let was = kind;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut kind, 0, "Plain");
+            ui.selectable_value(&mut kind, 1, "Counterbore");
+            ui.selectable_value(&mut kind, 2, "Countersink");
+        });
+        if kind != was {
+            *counterbore = (kind == 1).then_some(sprocky_core::Counterbore { diameter: (*diameter * 1.8 * 2.0).round() / 2.0, depth: *diameter });
+            *countersink = (kind == 2).then_some(sprocky_core::Countersink { diameter: (*diameter * 2.0 * 2.0).round() / 2.0, angle: 90.0 });
+        }
+        // Clearance holes for metric screws (ISO 273, medium fit), with typical head recesses.
+        // (name, hole, counterbore diameter and depth for a socket head, countersink diameter for a flat head)
+        const SCREWS: [(&str, f64, f64, f64, f64); 7] = [("M3", 3.4, 6.5, 3.4, 6.7), ("M4", 4.5, 8.0, 4.6, 9.4), ("M5", 5.5, 10.0, 5.7, 11.5), ("M6", 6.6, 11.0, 6.8, 13.5), ("M8", 9.0, 15.0, 9.0, 18.0), ("M10", 11.0, 18.0, 11.0, 22.0), ("M12", 13.5, 20.0, 13.0, 26.5)];
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("For a screw").color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let current = SCREWS.iter().find(|s| (s.1 - *diameter).abs() < 1e-9).map_or("Custom", |s| s.0);
+                egui::ComboBox::from_id_salt("screw size").width(104.0).selected_text(current).show_ui(ui, |ui| {
+                    for (name, hole, bore, bore_depth, sink) in SCREWS {
+                        if ui.selectable_label(current == name, format!("{name}  ·  {hole} mm")).clicked() {
+                            *diameter = hole;
+                            if let Some(c) = counterbore {
+                                (c.diameter, c.depth) = (bore, bore_depth);
+                            }
+                            if let Some(c) = countersink {
+                                c.diameter = sink;
+                            }
+                        }
+                    }
+                });
+            });
+        });
+        number(ui, "Diameter", diameter, " mm", true);
+        if let Some(c) = counterbore {
+            number(ui, "Counterbore diameter", &mut c.diameter, " mm", false);
+            number(ui, "Counterbore depth", &mut c.depth, " mm", false);
+        }
+        if let Some(c) = countersink {
+            number(ui, "Countersink diameter", &mut c.diameter, " mm", false);
+            number(ui, "Countersink angle", &mut c.angle, "°", false);
+        }
+
+        Self::section(ui, "Depth");
+        let mut through = depth.is_none();
+        if ui.checkbox(&mut through, "Right through").changed() {
+            *depth = (!through).then_some((*diameter * 2.0).max(1.0));
+        }
+        if let Some(d) = depth {
+            number(ui, "Depth", d, " mm", false);
+        }
+        ui.checkbox(reverse, "Drill the other way");
+
+        Self::section(ui, "Positions on the face");
+        let mut remove = None;
+        let only = centers.len() == 1;
+        for (i, centre) in centers.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{}", i + 1)).color(theme::muted()));
+                for (axis, value) in ["X", "Y"].iter().zip(centre.iter_mut()) {
+                    ui.add(egui::DragValue::new(value).speed(0.25).prefix(format!("{axis} ")).custom_formatter(|v, _| crate::sketch_ui::format_value(v)).custom_parser(crate::sketch_ui::parse_value).update_while_editing(false).min_size(egui::vec2(88.0, theme::HIT)));
+                }
+                if !only && ui.add(egui::Button::new(RichText::new(icon::X).color(theme::muted())).frame(false)).on_hover_text("Remove this hole").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            centers.remove(i);
+        }
+        if ui.button(format!("{}  Another hole", icon::PLUS)).on_hover_text("Adds one beside the last; set where it goes with X and Y").clicked() {
+            let last = centers.last().copied().unwrap_or([0.0, 0.0]);
+            centers.push([last[0] + (*diameter * 3.0).round().max(5.0), last[1]]);
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("X and Y are measured on the face, from the point of it nearest the model's origin.").size(12.0).color(theme::muted()));
+
+        edit.focus = focus;
+        let changed = edit.draft != before;
+        self.finish_inspector(ui, changed, decision);
+    }
+
     /// The panel for features set by one number: fillet, chamfer, shell, revolve.
     fn blend_inspector(&mut self, ui: &mut egui::Ui) {
         if self.editing.as_ref().is_some_and(|e| matches!(e.draft.kind, FeatureKind::LinearPattern { .. } | FeatureKind::CircularPattern { .. } | FeatureKind::Mirror { .. } | FeatureKind::Sweep { .. } | FeatureKind::Loft { .. })) {
             return self.repeat_inspector(ui);
+        }
+        if self.editing.as_ref().is_some_and(|e| matches!(e.draft.kind, FeatureKind::Hole { .. })) {
+            return self.hole_inspector(ui);
         }
         let Some(edit) = &mut self.editing else { return };
         let before = edit.draft.clone();
@@ -1836,6 +2042,11 @@ if open == Some(true) {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.add_space(4.0);
+            // Whatever is selected is measured, with nothing to switch on.
+            if let (true, Some(measured)) = (self.sketch.is_none() && self.editing.is_none(), self.measurement()) {
+                ui.label(RichText::new(format!("{}  {measured}", icon::RULER)).color(theme::text()));
+                ui.separator();
+            }
             let hint = if let Some(s) = &self.sketch {
                 s.hint()
             } else if self.editing.as_ref().is_some_and(|e| e.pick_face) {
@@ -2492,6 +2703,18 @@ if open == Some(true) {
             "wireframe" => self.display = Display::Wireframe,
             "hidden" => self.display = Display::HiddenRemoved,
             "styles" => self.display_open = true,
+            "hole" => {
+                self.selected_face = self.faces.pick(Vec3::new(30.0, 20.0, 50.0), Vec3::NEG_Z).map(|hit| hit.0);
+                self.add_hole();
+                if let Some(FeatureKind::Hole { centers, counterbore, .. }) = self.editing.as_mut().map(|e| &mut e.draft.kind) {
+                    *centers = vec![[10.0, 8.0], [50.0, 8.0], [30.0, 32.0]];
+                    *counterbore = Some(sprocky_core::Counterbore { diameter: 10.0, depth: 5.7 });
+                }
+                self.apply_draft();
+            }
+            "measure" => {
+                self.selected_edges = self.edges.find([0.0, 20.0, 12.0]).into_iter().chain(self.edges.find([60.0, 20.0, 12.0])).collect();
+            }
             "chat" => self.chat.demo(false),
             "chatsettings" => self.chat.demo(true),
             "chatempty" => self.chat.toggle(),
