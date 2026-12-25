@@ -126,6 +126,8 @@ pub enum Attach {
     Line(Id),
     /// Somewhere on a circle or arc.
     Circle(Id),
+    /// The right, top, left or bottom point (0 to 3) of a circle or arc.
+    Quadrant(Id, u8),
     /// A corner, edge midpoint or hole centre of the part: the point is fixed there. Carries what to call it.
     Part(&'static str),
     /// Somewhere along an edge of the part: the point lands on it but is not tied to it.
@@ -409,6 +411,21 @@ fn new_constraint(g: &mut SketchGeometry, kind: K) -> Id {
     g.constraints.push(Constraint { id, kind, label: None });
     id
 }
+/// The directions of the four quadrant points of a circle: right, top, left, bottom.
+const QUADRANTS: [V2; 4] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+
+/// Keep `point` on the circle and level with (or straight above) its centre, so it stays at that quadrant.
+fn tie_to_quadrant(g: &mut SketchGeometry, point: Id, circle: Id, k: u8) {
+    let centre = g.curves.iter().find(|c| c.id == circle).and_then(|c| match c.kind {
+        CurveKind::Circle { center, .. } | CurveKind::Arc { center, .. } => Some(center),
+        _ => None,
+    });
+    new_constraint(g, K::PointOnCircle { point, circle });
+    if let Some(b) = centre {
+        new_constraint(g, if k % 2 == 0 { K::HorizontalPoints { a: point, b } } else { K::VerticalPoints { a: point, b } });
+    }
+}
+
 fn pid(g: &mut SketchGeometry, a: Anchor) -> Id {
     if let Some(id) = a.id {
         return id;
@@ -419,6 +436,7 @@ fn pid(g: &mut SketchGeometry, a: Anchor) -> Id {
         Attach::Midpoint(line) => drop(new_constraint(g, K::Midpoint { point, line })),
         Attach::Line(line) => drop(new_constraint(g, K::PointOnLine { point, line })),
         Attach::Circle(circle) => drop(new_constraint(g, K::PointOnCircle { point, circle })),
+        Attach::Quadrant(circle, k) => tie_to_quadrant(g, point, circle, k),
         Attach::Part(_) => drop(new_constraint(g, K::Fixed { point })),
         Attach::PartEdge => {}
     }
@@ -870,6 +888,18 @@ impl SketchSession {
                     let r = length(sub(first[0], c));
                     if pieces.iter().all(|p| (length(sub(p[1], c)) - r).abs() < r * 2e-3 + 1e-6) {
                         mark(&mut self.part_marks, c, "Centre");
+                        // Its right, top, left and bottom points, where the edge really passes through them.
+                        for d in QUADRANTS {
+                            let at = add(c, mul(d, r));
+                            let on_edge = pieces.iter().any(|[a, b]| {
+                                let along = sub(*b, *a);
+                                let t = (dot(sub(at, *a), along) / dot(along, along).max(1e-18)).clamp(0.0, 1.0);
+                                length(sub(at, add(*a, mul(along, t)))) < r * 0.02
+                            });
+                            if on_edge {
+                                mark(&mut self.part_marks, at, "Quadrant");
+                            }
+                        }
                     }
                 }
             }
@@ -880,7 +910,7 @@ impl SketchSession {
     /// How many of each kind of catch point the part offers (for checking).
     pub fn part_summary(&self) -> String {
         let count = |what: &str| self.part_marks.iter().filter(|m| m.1 == what).count();
-        format!("{} corners, {} edge midpoints, {} centres, {} edge pieces", count("Corner"), count("Edge midpoint"), count("Centre"), self.part_edges.len())
+        format!("{} corners, {} edge midpoints, {} centres, {} quadrants, {} edge pieces", count("Corner"), count("Edge midpoint"), count("Centre"), count("Quadrant"), self.part_edges.len())
     }
 
     /// Move the sketch plane `distance` off the plane or face it was started on, along its normal.
@@ -1304,6 +1334,26 @@ impl SketchSession {
     /// What lies under `pos` that a point could be tied to: an existing point,
     /// the middle of a line, or a place along a line, circle or arc. Points in
     /// `skip` and curves in `skip_curves` are ignored (the thing being dragged).
+    /// The right, top, left and bottom points of a circle; for an arc, those that lie on the drawn part.
+    fn quadrants(&self, curve: Id) -> Vec<(u8, V2)> {
+        let Some(kind) = self.geo.curves.iter().find(|c| c.id == curve).map(|c| c.kind.clone()) else { return vec![] };
+        let (CurveKind::Circle { center, .. } | CurveKind::Arc { center, .. }) = kind else { return vec![] };
+        let (Some(c), Some(r)) = (self.geo.point(center), self.geo.radius(curve)) else { return vec![] };
+        let mut found = vec![];
+        for (k, d) in QUADRANTS.iter().enumerate() {
+            let at = add(c, mul(*d, r));
+            if let CurveKind::Arc { start, end, .. } = kind {
+                let (Some(s), Some(e)) = (self.geo.point(start), self.geo.point(end)) else { continue };
+                let turn = |p: V2| (angle_of(sub(p, c)) - angle_of(sub(s, c))).rem_euclid(TAU);
+                if turn(at) > turn(e) {
+                    continue;
+                }
+            }
+            found.push((k as u8, at));
+        }
+        found
+    }
+
     fn attach_at(&self, pos: Pos2, camera: &Camera, rect: Rect, skip: &[Id], skip_curves: &[Id]) -> Option<Anchor> {
         let near = |at: V2, reach: f32| self.to_screen(at, camera, rect).is_some_and(|s| s.distance(pos) < reach);
         for (id, at) in self.geo.points.iter().map(|p| (p.id, p.at)).chain([(ORIGIN, [0.0, 0.0])]) {
@@ -1317,6 +1367,13 @@ impl SketchSession {
                 let mid = mul(add(a, b), 0.5);
                 if near(mid, 9.0) {
                     return Some(Anchor { id: None, at: mid, on: Attach::Midpoint(curve.id) });
+                }
+            }
+        }
+        for curve in curves() {
+            for (k, at) in self.quadrants(curve.id) {
+                if near(at, 9.0) {
+                    return Some(Anchor { id: None, at, on: Attach::Quadrant(curve.id, k) });
                 }
             }
         }
@@ -1468,6 +1525,7 @@ impl SketchSession {
             (None, Attach::Midpoint(line)) => drop(new_constraint(&mut self.geo, K::Midpoint { point, line })),
             (None, Attach::Line(line)) => drop(new_constraint(&mut self.geo, K::PointOnLine { point, line })),
             (None, Attach::Circle(circle)) => drop(new_constraint(&mut self.geo, K::PointOnCircle { point, circle })),
+            (None, Attach::Quadrant(circle, k)) => tie_to_quadrant(&mut self.geo, point, circle, k),
             (None, Attach::Part(_)) => {
                 if let Some(p) = self.geo.points.iter_mut().find(|p| p.id == point) {
                     p.at = target.at;
@@ -2122,6 +2180,7 @@ impl SketchSession {
                     let what = match (target.id, target.on) {
                         (Some(_), _) => "Merge points",
                         (None, Attach::Midpoint(_)) => "Midpoint",
+                        (None, Attach::Quadrant(..)) => "Quadrant",
                         (None, Attach::Part(what)) => what,
                         (None, Attach::PartEdge) => "On edge",
                         _ => "On curve",
@@ -2150,6 +2209,18 @@ impl SketchSession {
             for (at, _) in &self.part_marks {
                 if let Some(s) = screen(*at).filter(|s| s.distance(pos) < 70.0) {
                     painter.rect_stroke(Rect::from_center_size(s, egui::vec2(6.0, 6.0)), 0.0, Stroke::new(1.0, theme::muted()), egui::StrokeKind::Middle);
+                }
+            }
+        }
+
+        // Circles and arcs offer their four quadrant points: show them on the ones near the pointer.
+        if let (Some(pos), true) = (pointer, self.tool.draws() || self.drag.is_some()) {
+            for curve in &self.geo.curves {
+                for (_, at) in self.quadrants(curve.id) {
+                    if let Some(s) = screen(at).filter(|s| s.distance(pos) < 70.0) {
+                        let h = 3.5;
+                        painter.add(egui::Shape::closed_line(vec![s + egui::vec2(0.0, -h), s + egui::vec2(h, 0.0), s + egui::vec2(0.0, h), s + egui::vec2(-h, 0.0)], Stroke::new(1.2, theme::muted())));
+                    }
                 }
             }
         }
@@ -2187,6 +2258,11 @@ impl SketchSession {
                         painter.line_segment([cursor - egui::vec2(5.0, 5.0), cursor + egui::vec2(5.0, 5.0)], mark);
                         painter.line_segment([cursor - egui::vec2(5.0, -5.0), cursor + egui::vec2(5.0, -5.0)], mark);
                         if matches!(here.on, Attach::Line(_)) { "On line" } else { "On curve" }
+                    }
+                    (None, Attach::Quadrant(..)) => {
+                        let h = 6.5;
+                        painter.add(egui::Shape::closed_line(vec![cursor + egui::vec2(0.0, -h), cursor + egui::vec2(h, 0.0), cursor + egui::vec2(0.0, h), cursor + egui::vec2(-h, 0.0)], mark));
+                        "Quadrant"
                     }
                     (None, Attach::Part(what)) => {
                         painter.rect_stroke(Rect::from_center_size(cursor, egui::vec2(11.0, 11.0)), 1.0, mark, egui::StrokeKind::Middle);
@@ -3610,19 +3686,34 @@ mod tests {
         let on = catch(&s, [31.0, 0.5]);
         assert!(on.on == Attach::Line(base) && on.at[1].abs() < 1e-9 && (on.at[0] - 31.0).abs() < 1e-3, "{on:?}");
         assert_eq!(catch(&s, [39.7, -0.4]).id, Some(s.geo.points[0].id));
-        let rim = catch(&s, [60.0, 30.4]);
-        assert!(rim.on == Attach::Circle(circle) && (rim.at[1] - 30.0).abs() < 1e-3, "{rim:?}");
+        let rim = catch(&s, [67.2, 27.2]);
+        assert!(rim.on == Attach::Circle(circle) && (length(sub(rim.at, [60.0, 20.0])) - 10.0).abs() < 1e-6 && (rim.at[0] - rim.at[1] - 40.0).abs() < 1e-3, "{rim:?}");
+        // Near the top, right, left or bottom of the circle: exactly that point.
+        for (k, near, exact) in [(0u8, [70.3, 20.4], [70.0, 20.0]), (1, [60.3, 30.4], [60.0, 30.0]), (2, [49.7, 19.6], [50.0, 20.0]), (3, [59.6, 10.3], [60.0, 10.0])] {
+            let q = catch(&s, near);
+            assert_eq!((q.at, q.on), (exact, Attach::Quadrant(circle, k)));
+        }
         assert_eq!(catch(&s, [10.0, 25.0]).on, Attach::None);
         // Free space level with a point lines up with it, and says which point.
         let lined = s.snap(screen(&s, &camera, rect, [25.0, 20.4]), &camera, rect).unwrap();
         assert_eq!((lined.here.at[1], lined.aligned[1]), (20.0, Some([60.0, 20.0])));
 
         // A line from the midpoint to the circle keeps both ends attached.
-        for p in [[20.3, 0.4], [60.0, 30.4]] {
+        for p in [[20.3, 0.4], [67.2, 27.2]] {
             let pos = screen(&s, &camera, rect, p);
             s.place(pos, &camera, rect);
         }
         s.escape();
+        // And one from the top of the circle stays at the top when the circle moves.
+        for p in [[60.3, 30.4], [90.0, 45.0]] {
+            let pos = screen(&s, &camera, rect, p);
+            s.place(pos, &camera, rect);
+        }
+        s.escape();
+        let CurveKind::Circle { center, .. } = s.geo.curves[1].kind else { panic!() };
+        s.report = sketch::solve(&mut s.geo, Some((center, [64.0, 26.0])));
+        let (top, c, r) = (s.line_ends(s.geo.curves[3].id).unwrap().0, s.geo.point(center).unwrap(), s.geo.radius(circle).unwrap());
+        assert!((top[0] - c[0]).abs() < 1e-5 && (top[1] - c[1] - r).abs() < 1e-5, "{top:?} {c:?} {r}");
         assert!(s.geo.constraints.iter().any(|c| matches!(c.kind, K::Midpoint { line, .. } if line == base)));
         assert!(s.geo.constraints.iter().any(|c| matches!(c.kind, K::PointOnCircle { circle: c2, .. } if c2 == circle)));
         // Stretch the base line: the new line's start stays in its middle.
@@ -3843,6 +3934,10 @@ mod tests {
         assert_eq!(s.part_marks.iter().filter(|m| m.1 == "Corner").count(), 4, "front and back corners coincide once flattened");
         assert_eq!(s.part_marks.iter().filter(|m| m.1 == "Edge midpoint").count(), 4);
         assert_eq!(s.part_marks.iter().filter(|m| m.1 == "Centre").count(), 1);
+        assert_eq!(s.part_marks.iter().filter(|m| m.1 == "Quadrant").count(), 4);
+        s.set_tool(Tool::Line);
+        let top = s.snap(screen(&s, &camera, rect, [20.2, 26.3]), &camera, rect).unwrap().here;
+        assert_eq!((top.on, top.at[0] as f32, top.at[1] as f32), (Attach::Part("Quadrant"), 20.0, 26.0));
 
         s.set_tool(Tool::Line);
         let catch = |s: &SketchSession, at: V2| s.snap(screen(s, &camera, rect, at), &camera, rect).unwrap().here;

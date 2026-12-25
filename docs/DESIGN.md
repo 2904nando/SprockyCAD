@@ -97,7 +97,8 @@ Clicks catch what is already there, and say so next to the pointer:
 | A point | Is that point |
 | The middle of a line (every line shows a small marker there) | Stays at the middle |
 | Anywhere else on a line, circle or arc | Stays on it |
-| A corner of the part, the middle of a straight edge, the centre of a hole or round edge | Is fixed there |
+| The right, top, left or bottom point of a circle or arc | Stays at that point of the circle |
+| A corner of the part, the middle of a straight edge, the centre of a hole or round edge, or one of its four quadrant points | Is fixed there |
 | Anywhere else on an edge of the part | Lands on it (but is not tied to it) |
 | Level with, or straight above, another point | Lines up with it (a dashed guide shows which) |
 
@@ -123,7 +124,7 @@ Modify tools work on what is already drawn:
 
 | Feature | How |
 |---|---|
-| Extrude, Cut | From a sketch: blind, mid plane, through all, or **up to face** (pick the flat face to stop at; the direction is found for you, and a tilted face gives a tilted end). |
+| Extrude, Cut | From a sketch: blind, mid plane, through all, or **up to face** (pick the flat face to stop at; the direction is found for you, and a tilted face gives a tilted end). Both open as blind with the distance box focused and its value selected; the distance starts at the last one used in the part, else 10 mm. |
 | Revolve | Turns a sketch about its centerline: draw the outline and one centerline in the same sketch. Angle up to a full turn; adds or cuts. |
 | Fillet, Chamfer | Click edges of the part (Shift-click adds), then the button. Type the size; click more edges to add or remove them while the panel is open. |
 | Sweep | Moves the closed outline of one sketch along the chain of lines and arcs drawn in another. The outline should sit at the start of the path, square to it. The two newest sketches are used; the panel lets you swap them. |
@@ -172,6 +173,8 @@ explanation rather than added.
 | Ctrl/Cmd+`K` | Command search |
 
 ## Display styles
+
+The display button under the view cube shows the style in use. A click opens the four styles in a row to its left; the row stays until one is chosen or the button is clicked again.
 
 The bottom button of the view controls steps through four ways of drawing
 the part; the menu lists them by name, and `W` switches wireframe on and off.

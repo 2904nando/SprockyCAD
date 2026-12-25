@@ -325,6 +325,10 @@ pub struct App {
     render: Option<eframe::egui_wgpu::RenderState>,
     scene: Option<SceneRenderer>,
     scene_dirty: bool,
+    /// The row of display styles is showing next to its button.
+    display_open: bool,
+    /// The distance last accepted for an extrusion or cut in this part.
+    last_distance: Option<f64>,
     last_size: [u32; 2],
     camera: Camera,
     path: Option<PathBuf>,
@@ -392,6 +396,8 @@ impl App {
             selected_edges: vec![],
             corner_choice: Tool::Fillet,
             display: Display::ShadedEdges,
+            display_open: false,
+            last_distance: None,
             expanded: Default::default(),
             ctx: cc.egui_ctx.clone(),
             group_choice: TOOL_GROUPS.iter().map(|g| g.1[0]).collect(),
@@ -516,6 +522,7 @@ impl App {
         match action {
             Action::New => {
                 if self.exec(Command::Clear) {
+                    self.last_distance = None;
                     self.path = None;
                     self.modified = false;
                     self.selected = None;
@@ -527,6 +534,7 @@ impl App {
             Action::Open => {
                 if let Some(path) = rfd::FileDialog::new().add_filter("SprockyCAD part", &["json"]).pick_file() {
                     if self.exec(Command::Open { path: path.to_string_lossy().into_owned() }) {
+                        self.last_distance = None;
                         self.path = Some(path);
                         self.modified = false;
                         self.selected = None;
@@ -580,15 +588,8 @@ impl App {
                 (None, None) => self.plane_pick = !self.plane_pick,
             },
             Action::NormalTo => self.normal_to(),
-            Action::CycleDisplay => {
-                self.display = match self.display {
-                    Display::ShadedEdges => Display::Shaded,
-                    Display::Shaded => Display::HiddenRemoved,
-                    Display::HiddenRemoved => Display::Wireframe,
-                    Display::Wireframe => Display::ShadedEdges,
-                };
-                self.scene_dirty = true;
-            }
+            // Opens the row of styles; it stays until one is chosen.
+            Action::CycleDisplay => self.display_open = !self.display_open,
             // Asking for the style already showing goes back to the usual one, so W switches wireframe on and off.
             Action::Show(style) => {
                 self.display = if self.display == style { Display::ShadedEdges } else { style };
@@ -746,6 +747,16 @@ impl App {
         }
     }
 
+    /// The distance a new extrusion or cut starts with: the last one accepted in this
+    /// session, else the newest one in the part, else 10 mm.
+    fn default_distance(&self) -> f64 {
+        let in_part = self.engine.features().iter().rev().find_map(|f| match &f.kind {
+            FeatureKind::Extrude { extent: Extent::Blind { distance } | Extent::Symmetric { distance }, .. } => Some(*distance),
+            _ => None,
+        });
+        self.last_distance.or(in_part).unwrap_or(10.0)
+    }
+
     fn add_extrude(&mut self, op: Op) {
         // Use the selected sketch, else the newest one.
         let sketches = self.sketch_ids();
@@ -753,10 +764,12 @@ impl App {
         let id = self.fresh_name(if op == Op::Cut { "Cut" } else { "Extrude" });
         let checkpoint = self.engine.checkpoint();
         let volume_before = self.engine.state().body.map(|b| b.volume);
-        // Try the likeliest settings first; a cut usually goes through, one way or the other.
+        // A set distance comes first: the last one used in this part, else 10 mm. A cut tries
+        // both ways, since only one of them goes into the body.
+        let distance = self.default_distance();
         let attempts: Vec<(Extent, bool)> = match op {
-            Op::Cut => vec![(Extent::ThroughAll, false), (Extent::ThroughAll, true), (Extent::Blind { distance: 5.0 }, true), (Extent::Blind { distance: 5.0 }, false)],
-            _ => vec![(Extent::Blind { distance: 10.0 }, false)],
+            Op::Cut => vec![(Extent::Blind { distance }, false), (Extent::Blind { distance }, true), (Extent::ThroughAll, false), (Extent::ThroughAll, true)],
+            _ => vec![(Extent::Blind { distance }, false)],
         };
         let mut last_error = None;
         for (extent, reverse) in attempts {
@@ -956,6 +969,9 @@ impl App {
     fn finish_edit(&mut self, keep: bool) {
         let Some(edit) = self.editing.take() else { return };
         if keep && edit.error.is_none() {
+            if let FeatureKind::Extrude { extent: Extent::Blind { distance } | Extent::Symmetric { distance }, .. } = &edit.draft.kind {
+                self.last_distance = Some(*distance);
+            }
             self.engine.squash_undo(edit.checkpoint);
         } else {
             let _ = self.engine.rollback(edit.checkpoint);
@@ -1514,11 +1530,19 @@ if open == Some(true) {
                             .min_size(egui::vec2(120.0, theme::HIT)),
                     );
                     // The distance is what you came here to type: the keyboard goes there first.
+                    // It starts with the whole value selected, so typing replaces it.
                     if edit.focus {
                         field.request_focus();
-                        ui.ctx().request_repaint();
+                        // A window in the background cannot take the keyboard: wait for it without redrawing.
+                        if ui.input(|i| i.focused) {
+                            ui.ctx().request_repaint();
+                        }
                         if field.has_focus() {
                             edit.focus = false;
+                            let mut state = egui::TextEdit::load_state(ui.ctx(), field.id).unwrap_or_default();
+                            let end = egui::text::CCursor::new(crate::sketch_ui::format_value(*distance).chars().count());
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
+                            state.store(ui.ctx(), field.id);
                         }
                     }
                     // Enter in the box accepts the value and the feature in one go.
@@ -2096,26 +2120,57 @@ if open == Some(true) {
         response.on_hover_text("Click an axis to look along it");
 
         let mut y = area.bottom() + 8.0;
+        // The size the buttons above came out at, so the style buttons match them.
+        let mut size = egui::vec2(theme::HIT, theme::HIT);
         for action in [Action::Fit, Action::ViewIso, Action::NormalTo, Action::ToggleProjection, Action::CycleDisplay] {
             let slot = Rect::from_min_size(Pos2::new(rect.right() - 58.0 - theme::HIT / 2.0, y), egui::vec2(theme::HIT, theme::HIT));
-            let (mut glyph, name) = action.info();
+            let (glyph, name) = action.info();
             let active = action == Action::ToggleProjection && !self.camera.orthographic;
-            let mut tip = match action.shortcut() {
+            let tip = match action.shortcut() {
                 Some(s) => format!("{name}  ({})", ui.ctx().format_shortcut(&s)),
                 None => name.to_string(),
             };
-            if action == Action::CycleDisplay {
-                // The button shows the style in use; a click steps to the next.
-                let (now_glyph, now) = Action::Show(self.display).info();
-                glyph = now_glyph;
-                tip = format!("Display: {now}. Click for the next style  (W for wireframe)");
-            }
-            let button = egui::Button::new(RichText::new(glyph).size(16.0)).selected(active).fill(theme::veil(true));
             if !self.enabled(action) {
-                y += 0.0;
                 continue;
             }
-            if ui.put(slot, button).on_hover_text(tip).clicked() {
+            if action == Action::CycleDisplay {
+                // The button shows the style in use. A click opens the four styles in a row
+                // to its left, and they stay until one is chosen (or the button is clicked again).
+                let (_, now) = Action::Show(self.display).info();
+                let slot = Rect::from_center_size(slot.center(), size);
+                let fill = |on: bool| if on { theme::accent_wash() } else { theme::veil(true) };
+                let main = ui.put(slot, egui::Button::new("").min_size(size).fill(fill(self.display_open)));
+                display_icon(ui.painter(), slot.center(), self.display, theme::text());
+                if main.on_hover_text(format!("Display style: {now}")).clicked() {
+                    self.display_open = !self.display_open;
+                }
+                let open = ui.ctx().animate_bool_with_time(ui.scope_id().with("display styles"), self.display_open, 0.12);
+                if open > 0.0 {
+                    let styles = [Display::Wireframe, Display::HiddenRemoved, Display::Shaded, Display::ShadedEdges];
+                    for (i, style) in styles.into_iter().enumerate() {
+                        let offset = (i + 1) as f32 * (size.x + 4.0) * open;
+                        let place = slot.translate(egui::vec2(-offset, 0.0));
+                        let choice = Action::Show(style);
+                        let tip = match choice.shortcut() {
+                            Some(s) => format!("{}  ({})", choice.info().1, ui.ctx().format_shortcut(&s)),
+                            None => choice.info().1.to_string(),
+                        };
+                        let button = ui.put(place, egui::Button::new("").min_size(size).fill(fill(self.display == style)));
+                        display_icon(ui.painter(), place.center(), style, theme::text().gamma_multiply(open));
+                        if button.on_hover_text(tip).clicked() && self.display_open {
+                            self.display = style;
+                            self.scene_dirty = true;
+                            self.display_open = false;
+                        }
+                    }
+                }
+                y += theme::HIT + 4.0;
+                continue;
+            }
+            let button = egui::Button::new(RichText::new(glyph).size(16.0)).selected(active).fill(theme::veil(true));
+            let placed = ui.put(slot, button);
+            size = placed.rect.size();
+            if placed.on_hover_text(tip).clicked() {
                 self.pending.push(action);
             }
             y += theme::HIT + 4.0;
@@ -2359,6 +2414,13 @@ if open == Some(true) {
             "empty" => self.tree_hover_plane = None,
             "wireframe" => self.display = Display::Wireframe,
             "hidden" => self.display = Display::HiddenRemoved,
+            "styles" => self.display_open = true,
+            "cut" => {
+                self.selected = Some("Cut1".into());
+                self.exec(Command::Delete { id: "Cut1".into() });
+                self.last_distance = Some(4.0);
+                self.add_extrude(Op::Cut);
+            }
             "curves" => {
                 self.exec(Command::Clear);
                 self.start_sketch(None, Plane::Xy, SketchGeometry::default());
@@ -2533,6 +2595,14 @@ fn bar_rule(ui: &mut egui::Ui) {
 }
 
 impl eframe::App for App {
+    /// Screenshot mode runs without a window manager, so nothing ever gives the window
+    /// the keyboard: say it has it, so focused fields are drawn as they would be.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if self.shot.is_some() {
+            raw_input.focused = true;
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.now = ctx.input(|i| i.time);
@@ -2583,6 +2653,31 @@ impl eframe::App for App {
                     window.send_viewport_cmd(egui::ViewportCommand::Close);
                 })));
             }
+        }
+    }
+}
+
+/// A small cube drawn the way each display style shows a part, for the style buttons.
+fn display_icon(painter: &egui::Painter, center: Pos2, style: Display, color: Color32) {
+    let r = 8.0;
+    let corner = |k: usize| center + egui::Vec2::angled(std::f32::consts::TAU * (k as f32 / 6.0 - 0.25)) * r;
+    // Corners run clockwise from the top; the nearest corner of the cube sits at the centre.
+    let (top, upper_right, lower_right, bottom, lower_left, upper_left) = (corner(0), corner(1), corner(2), corner(3), corner(4), corner(5));
+    let line = Stroke::new(1.3, color);
+    if matches!(style, Display::ShadedEdges | Display::Shaded) {
+        for (face, strength) in [([top, upper_right, center, upper_left], 0.22), ([upper_left, center, bottom, lower_left], 0.45), ([center, upper_right, lower_right, bottom], 0.7)] {
+            painter.add(egui::Shape::convex_polygon(face.to_vec(), color.gamma_multiply(strength), Stroke::NONE));
+        }
+    }
+    if style != Display::Shaded {
+        painter.add(egui::Shape::closed_line(vec![top, upper_right, lower_right, bottom, lower_left, upper_left], line));
+        for end in [upper_left, upper_right, bottom] {
+            painter.line_segment([center, end], line);
+        }
+    }
+    if style == Display::Wireframe {
+        for end in [top, lower_left, lower_right] {
+            painter.extend(egui::Shape::dashed_line(&[center, end], Stroke::new(1.0, color.gamma_multiply(0.75)), 2.0, 1.8));
         }
     }
 }
