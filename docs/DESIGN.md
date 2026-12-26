@@ -213,6 +213,15 @@ part as it was. The stored point is updated. If two candidates are equally
 near, nothing is guessed and the feature reports that its edge has gone.
 Round edges that move are not followed yet, nor is "up to face".
 
+## Section view
+
+The section button under the view cube (or X) cuts the view open with a
+plane, for parts and assemblies alike. The bar at the bottom of the view
+chooses the axis the cut is square to, slides it along the part, and flips
+which side is taken away. Cut material is shown in one flat colour. It only
+changes what is drawn: the model is untouched, and what is hidden can still
+be clicked.
+
 ## Display styles
 
 The display button under the view cube shows the style in use. A click opens the four styles in a row to its left; the row stays until one is chosen or the button is clicked again.

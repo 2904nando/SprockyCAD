@@ -180,6 +180,10 @@ struct Uniforms {
     highlight: [f32; 4],
     hover_color: [f32; 4],
     select_color: [f32; 4],
+    /// The colour of body edges where faces are drawn as paper; alpha 0 leaves them as they are.
+    wire: [f32; 4],
+    /// A section plane: what lies where `dot(xyz, position) + w > 0` is not drawn.
+    clip: [f32; 4],
 }
 
 #[repr(C)]
@@ -215,6 +219,8 @@ struct Uniforms {
     highlight: vec4<f32>,
     hover_color: vec4<f32>,
     select_color: vec4<f32>,
+    wire: vec4<f32>,
+    clip: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
@@ -223,6 +229,7 @@ struct MeshOut {
     @location(0) normal: vec3<f32>,
     @location(1) @interpolate(flat) face: f32,
     @location(2) @interpolate(flat) change: f32,
+    @location(3) world: vec3<f32>,
 };
 
 @vertex
@@ -232,11 +239,18 @@ fn vs_mesh(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @lo
     out.normal = (u.view * vec4<f32>(normal, 0.0)).xyz;
     out.face = face;
     out.change = change;
+    out.world = position;
     return out;
 }
 
 @fragment
 fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let cutting = dot(u.clip.xyz, u.clip.xyz) > 0.25;
+    if (cutting && dot(u.clip.xyz, in.world) + u.clip.w > 0.0) { discard; }
+    if (cutting && !front) {
+        // Seen through the cut: the inside of the material, in one flat colour so it reads as a cut face.
+        return vec4<f32>(mix(u.base_color.rgb, vec3<f32>(0.90, 0.47, 0.30), 0.62), 1.0);
+    }
     var n = normalize(in.normal);
     if (!front) { n = -n; }
     // A key light from the upper left plus a headlight, so no face ever goes black.
@@ -265,6 +279,7 @@ struct LineOut {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec4<f32>,
     @location(1) along: f32,
+    @location(2) world: vec3<f32>,
 };
 
 @vertex
@@ -285,12 +300,20 @@ fn vs_line(@location(0) a: vec3<f32>, @location(1) b: vec3<f32>, @location(2) co
     out.position = vec4<f32>(c.xy + offset / half * c.w, c.z - 0.0006 * c.w, c.w);
     out.color = color;
     out.along = mix(along.x, along.y, corner.y);
+    out.world = mix(a, b, corner.y);
     return out;
 }
 
 @fragment
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color.rgb, in.color.a * u.viewport.w);
+    if (dot(u.clip.xyz, u.clip.xyz) > 0.25 && dot(u.clip.xyz, in.world) + u.clip.w > 0.0) { discard; }
+    return vec4<f32>(edge_colour(in.color.rgb), in.color.a * u.viewport.w);
+}
+
+// Body edges are a neutral grey chosen to sit on shaded faces. On paper-coloured faces they take the wire colour, or they vanish on a dark background.
+fn edge_colour(rgb: vec3<f32>) -> vec3<f32> {
+    if (u.wire.a > 0.5 && abs(rgb.r - rgb.g) < 0.04 && abs(rgb.g - rgb.b) < 0.06) { return u.wire.rgb; }
+    return rgb;
 }
 
 // Edges behind the part: dashed and lighter. highlight.w is model units per pixel.
@@ -298,7 +321,8 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
 fn fs_line_hidden(in: LineOut) -> @location(0) vec4<f32> {
     let period = max(u.highlight.w, 0.000001) * 11.0;
     if (fract(in.along / period) > 0.55) { discard; }
-    return vec4<f32>(in.color.rgb, in.color.a * u.viewport.w * 0.6);
+    if (dot(u.clip.xyz, u.clip.xyz) > 0.25 && dot(u.clip.xyz, in.world) + u.clip.w > 0.0) { discard; }
+    return vec4<f32>(edge_colour(in.color.rgb), in.color.a * u.viewport.w * 0.6);
 }
 "#;
 
@@ -525,7 +549,7 @@ impl SceneRenderer {
     /// `presence` fades the body toward the background (1 = normal); sketch mode
     /// uses it so the sketch reads clearly on top.
     /// `faces` are the face under the pointer and the selected face, to tint.
-    pub fn render(&mut self, render: &egui_wgpu::RenderState, camera: &Camera, size: [u32; 2], pixels_per_point: f32, presence: f32, faces: [Option<u32>; 2], display: Display) -> egui::TextureId {
+    pub fn render(&mut self, render: &egui_wgpu::RenderState, camera: &Camera, size: [u32; 2], pixels_per_point: f32, presence: f32, faces: [Option<u32>; 2], display: Display, section: Option<(Vec3, Vec3)>) -> egui::TextureId {
         let size = [size[0].max(1), size[1].max(1)];
         self.ensure_targets(render, size);
         let targets = self.targets.as_ref().expect("targets were just created");
@@ -541,6 +565,12 @@ impl SceneRenderer {
             highlight: [faces[0].map_or(-1.0, |f| f as f32), faces[1].map_or(-1.0, |f| f as f32), if matches!(display, Display::HiddenRemoved | Display::Wireframe) { 1.0 } else { 0.0 }, 2.0 * camera.half_height() / size[1] as f32],
             hover_color: tint(crate::theme::accent(), 0.22),
             select_color: tint(crate::theme::accent(), 0.50),
+            wire: {
+                let ink = crate::theme::text();
+                [ink.r() as f32 / 255.0, ink.g() as f32 / 255.0, ink.b() as f32 / 255.0, if matches!(display, Display::HiddenRemoved | Display::Wireframe) && presence >= 1.0 { 1.0 } else { 0.0 }]
+            },
+            // A point on the plane and the direction of what is cut away.
+            clip: section.map_or([0.0, 0.0, 0.0, -1.0], |(at, away)| [away.x, away.y, away.z, -away.dot(at)]),
         };
         let bg = crate::theme::viewport();
         let mut uniforms = uniforms;

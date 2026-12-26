@@ -34,6 +34,8 @@ pub enum Action {
     NextTab,
     /// Show the open tabs side by side.
     ToggleSplit,
+    /// Cut the view open with a plane to see inside.
+    ToggleSection,
     ExportStl,
     ExportStep,
     Undo,
@@ -162,6 +164,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::CloseTab,
     Action::NextTab,
     Action::ToggleSplit,
+    Action::ToggleSection,
     Action::ExportStl,
     Action::ExportStep,
 ];
@@ -196,6 +199,7 @@ impl Action {
             Action::CloseTab => (icon::X, "Close this tab"),
             Action::NextTab => (icon::ARROW_RIGHT, "Next tab"),
             Action::ToggleSplit => (icon::SQUARES_FOUR, "Tabs side by side"),
+            Action::ToggleSection => (icon::SQUARE_HALF, "Section view"),
             Action::Open => (icon::FOLDER_OPEN, "Open…"),
             Action::Save => (icon::FLOPPY_DISK, "Save"),
             Action::SaveAs => (icon::FLOPPY_DISK, "Save as…"),
@@ -296,6 +300,7 @@ impl Action {
             Action::Extrude => key(Key::E),
             Action::Cut => key(Key::X),
             Action::Fit => key(Key::F),
+            Action::ToggleSection => key(Key::X),
             Action::ViewFront => key(Key::Num1),
             Action::ViewTop => key(Key::Num2),
             Action::ViewRight => key(Key::Num3),
@@ -415,9 +420,22 @@ pub struct App {
     assembly: Option<crate::assembly_ui::AssemblyDoc>,
     /// The open tabs are shown side by side.
     split: bool,
+    /// The view is cut open by a plane.
+    section: Option<Section>,
     assembly_demo: bool,
     /// Steps of the side-by-side picture for the documentation still to do.
     split_demo: u8,
+}
+
+/// A plane cutting the view open: square to one of the model's axes, somewhere along the part.
+#[derive(Clone, Copy, PartialEq)]
+struct Section {
+    /// 0, 1, 2 for X, Y, Z.
+    axis: usize,
+    /// Which side is taken away.
+    flip: bool,
+    /// Where along the part, from -1 (one end) to 1 (the other).
+    at: f32,
 }
 
 /// A document that is open in a tab but not on screen.
@@ -503,6 +521,7 @@ impl App {
             next_doc: 1,
             assembly: None,
             split: false,
+            section: None,
             split_demo: 0,
             assembly_demo: false,
         }
@@ -942,7 +961,7 @@ impl App {
             return match action {
                 Action::Undo => doc.can_undo(),
                 Action::Save | Action::SaveAs => !doc.assembly.parts.is_empty(),
-                Action::New | Action::NewAssembly | Action::Open | Action::OpenFolder | Action::CloseTab | Action::ToggleSplit | Action::Palette | Action::ToggleChat | Action::ToggleTheme | Action::CycleDisplay | Action::Show(_) | Action::Fit | Action::ViewFront | Action::ViewTop | Action::ViewRight | Action::ViewIso => true,
+                Action::New | Action::NewAssembly | Action::Open | Action::OpenFolder | Action::CloseTab | Action::ToggleSplit | Action::ToggleSection | Action::Palette | Action::ToggleChat | Action::ToggleTheme | Action::CycleDisplay | Action::Show(_) | Action::Fit | Action::ViewFront | Action::ViewTop | Action::ViewRight | Action::ViewIso => true,
                 Action::NextTab => self.tabs.len() > 1,
                 _ => false,
             };
@@ -953,6 +972,7 @@ impl App {
             Action::New | Action::NewAssembly | Action::Open | Action::OpenFolder | Action::CloseTab => !busy,
             Action::NextTab => !busy && self.tabs.len() > 1,
             Action::ToggleSplit => self.tabs.len() > 1 || self.split,
+            Action::ToggleSection => self.section.is_some() || self.last_mesh.is_some(),
             Action::Save | Action::SaveAs => !busy && !self.engine.features().is_empty(),
             Action::ExportStl | Action::ExportStep => !busy && self.has_body(),
             Action::Undo => match &self.sketch {
@@ -1043,6 +1063,13 @@ impl App {
             Action::CloseTab => self.close_tab(self.active_tab()),
             Action::NextTab => self.switch_tab((self.active_tab() + 1) % self.tabs.len()),
             Action::ToggleSplit => self.split = !self.split,
+            Action::ToggleSection => {
+                self.section = match self.section {
+                    Some(_) => None,
+                    None => Some(Section { axis: 0, flip: false, at: 0.0 }),
+                };
+                self.scene_dirty = true;
+            }
             Action::Save | Action::SaveAs => {
                 let path = match (&self.path, action) {
                     (Some(p), Action::Save) => Some(p.clone()),
@@ -2632,8 +2659,18 @@ if open == Some(true) {
         // The 3D image, redrawn only when something changed.
         let ppp = ui.ctx().pixels_per_point();
         let size = [(rect.width() * ppp).round() as u32, (rect.height() * ppp).round() as u32];
+        // The section plane sits within the body's extent along its axis; the far side (or the near, flipped) is taken away.
+        let section = self.section.filter(|_| !sketching).and_then(|s| {
+            let mesh = self.last_mesh.as_ref()?;
+            let (low, high) = mesh.positions.iter().fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p[s.axis]), h.max(p[s.axis])));
+            let mut at = Vec3::ZERO;
+            at[s.axis] = (low + high) / 2.0 + s.at * (high - low) / 2.0;
+            let mut away = Vec3::ZERO;
+            away[s.axis] = if s.flip { -1.0 } else { 1.0 };
+            Some((at, away))
+        });
         if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
-            let texture = if self.scene_dirty || size != self.last_size { Some(scene.render(render, &self.camera, size, ppp, if sketching { 0.22 } else { 1.0 }, [self.hover_face.filter(|_| !sketching), self.selected_face.filter(|_| !sketching)], self.display)) } else { scene.texture() };
+            let texture = if self.scene_dirty || size != self.last_size { Some(scene.render(render, &self.camera, size, ppp, if sketching { 0.22 } else { 1.0 }, [self.hover_face.filter(|_| !sketching), self.selected_face.filter(|_| !sketching)], self.display, section)) } else { scene.texture() };
             self.scene_dirty = false;
             self.last_size = size;
             if let Some(texture) = texture {
@@ -2657,6 +2694,29 @@ if open == Some(true) {
 
         self.origin_triad(ui, rect);
         self.view_controls(ui, rect);
+        // The section's controls, along the bottom of the view.
+        if let Some(mut section) = self.section.filter(|_| !sketching) {
+            let before = section;
+            let bar = Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - 30.0), egui::vec2(430.0, 36.0));
+            ui.painter().rect(bar, 8.0, theme::raised(), Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink2(egui::vec2(10.0, 4.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
+                ui.label(RichText::new(format!("{}  Section", icon::SQUARE_HALF)).color(theme::muted()));
+                for (k, name) in ["X", "Y", "Z"].iter().enumerate() {
+                    ui.selectable_value(&mut section.axis, k, *name).on_hover_text(format!("Cut square to the {name} axis"));
+                }
+                ui.add(egui::Slider::new(&mut section.at, -1.0..=1.0).show_value(false)).on_hover_text("Where the cut is, from one end of the part to the other");
+                if ui.button("Flip").on_hover_text("Take away the other side").clicked() {
+                    section.flip = !section.flip;
+                }
+                if ui.add(egui::Button::new(RichText::new(icon::X).color(theme::muted())).frame(false)).on_hover_text("Close the section  (X)").clicked() {
+                    self.pending.push(Action::ToggleSection);
+                }
+            });
+            if section != before {
+                self.section = Some(section);
+                self.scene_dirty = true;
+            }
+        }
         self.mode_banner(ui, rect);
         if self.engine.features().is_empty() && !sketching && !self.plane_pick && self.assembly.is_none() {
             self.welcome(ui, rect);
@@ -2885,7 +2945,7 @@ if open == Some(true) {
         let mut y = area.bottom() + 8.0;
         // The size the buttons above came out at, so the style buttons match them.
         let mut size = egui::vec2(theme::HIT, theme::HIT);
-        for action in [Action::Fit, Action::ViewIso, Action::NormalTo, Action::ToggleProjection, Action::CycleDisplay] {
+        for action in [Action::Fit, Action::ViewIso, Action::NormalTo, Action::ToggleProjection, Action::ToggleSection, Action::CycleDisplay] {
             let slot = Rect::from_min_size(Pos2::new(rect.right() - 58.0 - theme::HIT / 2.0, y), egui::vec2(theme::HIT, theme::HIT));
             let (glyph, name) = action.info();
             let active = action == Action::ToggleProjection && !self.camera.orthographic;
@@ -3449,6 +3509,16 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.now = ctx.input(|i| i.time);
         self.frames += 1;
+        // For pictures: SPROCKY_STYLE picks the display style.
+        if self.shot.is_some() && self.frames == 6 {
+            match std::env::var("SPROCKY_STYLE").as_deref() {
+                Ok("wireframe") => self.display = Display::Wireframe,
+                Ok("hidden") => self.display = Display::HiddenRemoved,
+                Ok("section") => self.section = Some(Section { axis: 0, flip: false, at: -0.35 }),
+                _ => {}
+            }
+            self.scene_dirty = true;
+        }
         if self.assembly_demo && self.frames == 4 {
             // Click the rim of a hole in the plate, then the rim of the pin, as a person would.
             let rims: Vec<u32> = (0..2000u32).filter(|e| self.edges.lines(*e).count() >= 8).collect();
