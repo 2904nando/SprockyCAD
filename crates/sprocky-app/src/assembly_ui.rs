@@ -17,6 +17,8 @@ struct Loaded {
     error: Option<String>,
     /// The largest dimension, for setting new parts down beside the others.
     size: f64,
+    /// What an agent is told about the part's shape: its extent, and the holes, shafts and flat faces it can be mated by.
+    shape: serde_json::Value,
 }
 
 /// Something clicked on a part to mate with: where it is in that part's own coordinates.
@@ -48,15 +50,85 @@ fn load(path: &Path) -> Loaded {
     let mut engine = Engine::new(OcctKernel);
     let opened = engine.apply(Command::Open { path: path.to_string_lossy().into_owned() });
     if let Some(e) = opened.error {
-        return Loaded { mesh: None, error: Some(e.message), size: 20.0 };
+        return Loaded { mesh: None, error: Some(e.message), size: 20.0, shape: serde_json::Value::Null };
     }
     let size = opened.state.body.map_or(20.0, |b| (0..3).map(|k| b.bbox_max[k] - b.bbox_min[k]).fold(0.0, f64::max));
     match engine.render_mesh((size * 0.0015).clamp(0.01, 0.5)) {
-        Some(Ok(mesh)) => Loaded { mesh: Some(mesh), error: None, size },
-        Some(Err(e)) => Loaded { mesh: None, error: Some(e), size },
-        None => Loaded { mesh: None, error: Some("this part has no solid body".into()), size },
+        Some(Ok(mesh)) => {
+            let features: Vec<String> = engine.features().iter().map(|f| format!("{} ({})", f.id, f.kind.type_name())).collect();
+            let shape = describe(&mesh, features);
+            Loaded { mesh: Some(mesh), error: None, size, shape }
+        }
+        Some(Err(e)) => Loaded { mesh: None, error: Some(e), size, shape: serde_json::Value::Null },
+        None => Loaded { mesh: None, error: Some("this part has no solid body".into()), size, shape: serde_json::Value::Null },
     }
 }
+
+/// A part's shape in the terms mates use: every hole and shaft as an axis, and its larger flat faces as planes, in the part's own coordinates.
+fn describe(mesh: &RenderMesh, features: Vec<String>) -> serde_json::Value {
+    use serde_json::json;
+    let r = |v: f32| (v as f64 * 1000.0).round() / 1000.0;
+    let p = |v: Vec3| json!([r(v.x), r(v.y), r(v.z)]);
+    let (low, high) = mesh.positions.iter().fold((Vec3::MAX, Vec3::MIN), |(l, h), q| (l.min(Vec3::from(*q)), h.max(Vec3::from(*q))));
+    // Round edges, gathered by the line they are centred on and their size: one entry per hole or shaft.
+    let mut round: Vec<(Vec3, Vec3, f32, f32, f32)> = vec![]; // a point on the axis, its direction, radius, and how far along the axis it runs
+    for pieces in crate::faces::EdgeMap::build(mesh).all() {
+        if pieces.len() < 6 || pieces[0].0.distance(pieces[pieces.len() - 1].1) > 1e-3 {
+            continue;
+        }
+        let (a, b, c) = (pieces[0].0, pieces[pieces.len() / 3].1, pieces[2 * pieces.len() / 3].1);
+        let (ab, ac) = (b - a, c - a);
+        let n = ab.cross(ac);
+        let centre = a + (n.cross(ab) * ac.length_squared() + ac.cross(n) * ab.length_squared()) / (2.0 * n.length_squared().max(1e-12));
+        let radius = centre.distance(a);
+        if !pieces.iter().all(|q| (q.1.distance(centre) - radius).abs() < radius * 3e-3 + 1e-4) {
+            continue;
+        }
+        let mut dir = n.normalize_or_zero();
+        // One direction per line, whichever way the edge happened to run.
+        if dir.x + dir.y * 1.0001 + dir.z * 1.0002 < 0.0 {
+            dir = -dir;
+        }
+        match round.iter_mut().find(|(at, d, rad, ..)| d.dot(dir) > 0.999 && (*rad - radius).abs() < 1e-3 && (centre - *at).cross(*d).length() < 1e-3) {
+            Some((at, d, _, from, to)) => {
+                let along = (centre - *at).dot(*d);
+                (*from, *to) = (from.min(along), to.max(along));
+            }
+            None => round.push((centre, dir, radius, 0.0, 0.0)),
+        }
+    }
+    round.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let round_count = round.len();
+    let axes: Vec<_> = round.iter().take(60).map(|(at, d, radius, from, to)| json!({"place": {"type": "axis", "at": p(*at + *d * *from), "direction": p(*d)}, "diameter": r(radius * 2.0), "length": r(to - from)})).collect();
+    // Flat faces, largest first.
+    let faces = crate::faces::FaceMap::build(mesh);
+    let mut flat: Vec<(f32, Vec3, Vec3)> = vec![];
+    for (index, face) in faces.faces.iter().enumerate().filter(|(_, f)| f.normal != Vec3::ZERO) {
+        let (mut area, mut centre) = (0.0, Vec3::ZERO);
+        for (t, _) in faces.triangles.iter().zip(&faces.triangle_face).filter(|(_, f)| **f == index as u32) {
+            let a = (t[1] - t[0]).cross(t[2] - t[0]).length() / 2.0;
+            area += a;
+            centre += (t[0] + t[1] + t[2]) / 3.0 * a;
+        }
+        if area > 1e-6 {
+            // A point that is really on the face: the middle of its largest triangle would do, but the weighted middle may fall in a hole, so use a triangle's own middle.
+            let on = faces.point_on(index as u32).map(|q| Vec3::new(q[0] as f32, q[1] as f32, q[2] as f32)).unwrap_or(centre / area);
+            flat.push((area, on, face.normal));
+        }
+    }
+    flat.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let planes: Vec<_> = flat.iter().take(16).map(|(area, at, n)| json!({"place": {"type": "plane", "at": p(*at), "normal": p(*n)}, "area_mm2": r(*area)})).collect();
+    json!({
+        "extent": {"min": p(low), "max": p(high)},
+        "features": features,
+        "holes_and_shafts": axes,
+        "more_round_edges_not_listed": round_count.saturating_sub(60),
+        "flat_faces_largest_first": planes,
+    })
+}
+
+/// One colour per part in pictures for agents, and their names.
+const TINTS: [([f32; 3], &str); 8] = [([0.36, 0.55, 0.86], "blue"), ([0.93, 0.56, 0.22], "orange"), ([0.33, 0.70, 0.42], "green"), ([0.84, 0.33, 0.33], "red"), ([0.62, 0.45, 0.80], "purple"), ([0.25, 0.71, 0.74], "teal"), ([0.85, 0.75, 0.25], "yellow"), ([0.60, 0.60, 0.64], "grey")];
 
 fn conjugate(q: assembly::Quat) -> assembly::Quat {
     [q[0], -q[1], -q[2], -q[3]]
@@ -288,9 +360,72 @@ impl AssemblyDoc {
             "ways_parts_can_still_move": self.report.freedom,
             "unmet_mates": self.report.unmet,
             "invalid_mates": self.report.invalid,
-            "parts": self.assembly.parts.iter().map(|p| json!({"id": p.id, "file": p.file, "fixed": p.fixed, "position": p.position, "rotation": p.rotation})).collect::<Vec<Value>>(),
+            "note": "Each part's `shape` is in that part's own coordinates, which is what a mate's places use: `holes_and_shafts` are ready-made axis places and `flat_faces_largest_first` ready-made plane places. A face's normal points out of the material.",
+            "parts": self.assembly.parts.iter().zip(&self.loaded).enumerate().map(|(i, (p, l))| json!({"id": p.id, "file": p.file, "fixed": p.fixed, "position": p.position, "rotation": p.rotation, "colour_in_pictures": TINTS[i % TINTS.len()].1, "shape": l.shape})).collect::<Vec<Value>>(),
             "mates": self.assembly.mates.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
         }))
+    }
+
+    /// A picture of the assembly for an agent, each part in its own colour, as a PNG. `view` is where to look from.
+    pub fn picture(&mut self, view: Option<[f64; 3]>) -> Option<Vec<u8>> {
+        let (mesh, owner) = self.merged();
+        let mesh = mesh?;
+        let (w, h) = (800usize, 600usize);
+        let from = view.map(|v| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32)).filter(|v| v.length() > 1e-6).unwrap_or(Vec3::new(1.0, 0.8, 1.0)).normalize();
+        let forward = -from;
+        let up = if forward.cross(Vec3::Y).length() < 1e-3 { Vec3::Z } else { Vec3::Y };
+        let right = forward.cross(up).normalize();
+        let up = right.cross(forward);
+        let flat: Vec<(f32, f32, f32)> = mesh.positions.iter().map(|q| Vec3::from(*q)).map(|q| (q.dot(right), q.dot(up), q.dot(forward))).collect();
+        let (mut low, mut high) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+        for (x, y, _) in &flat {
+            low = (low.0.min(*x), low.1.min(*y));
+            high = (high.0.max(*x), high.1.max(*y));
+        }
+        let scale = ((w as f32 - 60.0) / (high.0 - low.0).max(1e-6)).min((h as f32 - 60.0) / (high.1 - low.1).max(1e-6));
+        let to_px = |x: f32, y: f32| ((x - (low.0 + high.0) / 2.0) * scale + w as f32 / 2.0, h as f32 / 2.0 - (y - (low.1 + high.1) / 2.0) * scale);
+        let mut pixels = vec![[246u8, 247, 249]; w * h];
+        let mut depth = vec![f32::MAX; w * h];
+        let light = (from + up * 0.5 + right * 0.3).normalize();
+        for (t, tri) in mesh.indices.chunks_exact(3).enumerate() {
+            let v = [0, 1, 2].map(|k| flat[tri[k] as usize]);
+            let s = v.map(|q| to_px(q.0, q.1));
+            let area = (s[1].0 - s[0].0) * (s[2].1 - s[0].1) - (s[2].0 - s[0].0) * (s[1].1 - s[0].1);
+            if area.abs() < 1e-6 {
+                continue;
+            }
+            let normal = Vec3::from(mesh.normals[tri[0] as usize]).normalize_or_zero();
+            let lit = 0.38 + 0.62 * normal.dot(light).abs();
+            let tint = TINTS[owner[t] as usize % TINTS.len()].0;
+            let colour = tint.map(|c| (c * lit * 255.0).clamp(0.0, 255.0) as u8);
+            let (x0, x1) = (s.iter().map(|q| q.0).fold(f32::MAX, f32::min).floor().max(0.0) as usize, s.iter().map(|q| q.0).fold(f32::MIN, f32::max).ceil().min(w as f32 - 1.0) as usize);
+            let (y0, y1) = (s.iter().map(|q| q.1).fold(f32::MAX, f32::min).floor().max(0.0) as usize, s.iter().map(|q| q.1).fold(f32::MIN, f32::max).ceil().min(h as f32 - 1.0) as usize);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let b0 = ((s[1].0 - px) * (s[2].1 - py) - (s[2].0 - px) * (s[1].1 - py)) / area;
+                    let b1 = ((s[2].0 - px) * (s[0].1 - py) - (s[0].0 - px) * (s[2].1 - py)) / area;
+                    let b2 = 1.0 - b0 - b1;
+                    if b0 < -1e-4 || b1 < -1e-4 || b2 < -1e-4 {
+                        continue;
+                    }
+                    let z = b0 * v[0].2 + b1 * v[1].2 + b2 * v[2].2;
+                    if z < depth[y * w + x] {
+                        depth[y * w + x] = z;
+                        pixels[y * w + x] = colour;
+                    }
+                }
+            }
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        let image = image::RgbImage::from_raw(w as u32, h as u32, pixels.into_iter().flatten().collect())?;
+        image::DynamicImage::ImageRgb8(image).write_to(&mut png, image::ImageFormat::Png).ok()?;
+        Some(png.into_inner())
+    }
+
+    /// Which colour each part has in pictures.
+    pub fn colours(&self) -> String {
+        self.assembly.parts.iter().enumerate().map(|(i, p)| format!("{} is {}", p.id, TINTS[i % TINTS.len()].1)).collect::<Vec<_>>().join(", ")
     }
 
     /// Add the first mate on offer for the two things picked.
@@ -533,6 +668,19 @@ mod tests {
         assert!((top[0] - 20.0).abs() < 1e-4 && (top[1] - 15.0).abs() < 1e-4 && (top[2] - 10.0).abs() < 1e-4, "the pin's top is flush with the plate's: {top:?}");
         assert!(built.agent(&serde_json::json!({"mates": [{"type": "parallel", "a": {"part": "lid", "place": {}}, "b": {"part": 0, "place": {}}}]})).unwrap_err().contains("lid"));
         assert_eq!(built.assembly.mates.len(), 2);
+        // The agent is told each part's shape in the terms mates use: the plate's hole is listed as an axis, its big faces as planes.
+        let plate_shape = &result["parts"][0]["shape"];
+        let hole = &plate_shape["holes_and_shafts"][0];
+        assert_eq!((hole["diameter"].as_f64(), hole["length"].as_f64(), &hole["place"]["direction"]), (Some(10.0), Some(10.0), &serde_json::json!([0.0, 0.0, 1.0])), "{hole}");
+        assert_eq!((hole["place"]["at"][0].as_f64(), hole["place"]["at"][1].as_f64()), (Some(20.0), Some(15.0)));
+        assert!((plate_shape["flat_faces_largest_first"][0]["area_mm2"].as_f64().unwrap() - (2400.0 - std::f64::consts::PI * 25.0)).abs() < 3.0);
+        assert_eq!(plate_shape["extent"]["max"], serde_json::json!([60.0, 40.0, 10.0]));
+        assert_eq!(result["parts"][1]["colour_in_pictures"], "orange");
+        // And it can look: a picture with both parts' colours in it.
+        let png = built.picture(None).unwrap();
+        let seen = image::load_from_memory(&png).unwrap().to_rgb8();
+        let has = |near: [f32; 3]| seen.pixels().any(|p| (0..3).all(|k| (p.0[k] as f32 / 255.0 - near[k] * 0.9).abs() < 0.2));
+        assert!(png.starts_with(b"\x89PNG") && has(TINTS[0].0) && has(TINTS[1].0));
 
         // Taking the plate out takes its mate with it; undo brings both back.
         doc.remove_part(0);

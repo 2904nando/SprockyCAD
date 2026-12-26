@@ -101,6 +101,8 @@ pub enum Ask {
     SavePart(Option<String>),
     /// Add parts and mates to the assembly (starting one if need be), or just read it.
     Assemble(Value),
+    /// A picture of the assembly on screen.
+    LookAtAssembly(Value),
 }
 
 /// Changes waiting for the person's verdict.
@@ -536,7 +538,12 @@ impl Chat {
         }
         let quiet = |title: &str, result: &ToolResult| Step { title: title.into(), detail: if result.ok { String::new() } else { result.text.clone() }, ok: result.ok, feature: None, checkpoint: None, undone: false, from: None, doc: 0 };
         let mut changed = false;
-        if self.in_assembly && matches!(request.tool.as_str(), "apply" | "look" | "print_check" | "save_part") {
+        if self.in_assembly && request.tool == "look" {
+            self.items.push(Item::Step(Step { title: "Looked at the assembly".into(), detail: String::new(), ok: true, feature: None, checkpoint: None, undone: false, from: from.clone(), doc: self.active_doc }));
+            self.asks.push((Ask::LookAtAssembly(request.args.clone()), request.reply));
+            return false;
+        }
+        if self.in_assembly && matches!(request.tool.as_str(), "apply" | "print_check" | "save_part") {
             let _ = request.reply.send(ToolResult::failed("The tab on screen is an assembly, which has no features of its own. Use `assemble` to add parts and mates (and `save_as` there to save it), or `new_part` to start another part."));
             return false;
         }

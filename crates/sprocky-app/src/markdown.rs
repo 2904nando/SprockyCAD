@@ -118,6 +118,8 @@ pub fn classify(raw: &str) -> Line<'_> {
 }
 
 pub fn show(ui: &mut egui::Ui, text: &str) {
+    // The text face has no arrows; the icon face does.
+    let text = &text.replace(['→', '⇒', '➜'], egui_phosphor::regular::ARROW_RIGHT).replace('←', egui_phosphor::regular::ARROW_LEFT).replace('↔', egui_phosphor::regular::ARROWS_LEFT_RIGHT);
     let mut code: Option<Vec<&str>> = None;
     let mut paragraph: Vec<&str> = vec![];
     let end_paragraph = |ui: &mut egui::Ui, paragraph: &mut Vec<&str>| {

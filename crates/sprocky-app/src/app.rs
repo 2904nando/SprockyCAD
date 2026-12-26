@@ -3530,6 +3530,13 @@ impl eframe::App for App {
             let clean = |name: &str| name.trim().trim_end_matches(".json").trim_end_matches(".sprocky").chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '-' }).collect::<String>();
             let folder = self.chat.project.clone().filter(|f| !f.as_os_str().is_empty());
             let result = match (ask, folder) {
+                (crate::chat::Ask::LookAtAssembly(args), _) => {
+                    let view = serde_json::from_value::<[f64; 3]>(args["view"].clone()).ok();
+                    match self.assembly.as_mut().and_then(|doc| Some((doc.picture(view)?, doc.colours()))) {
+                        Some((png, colours)) => sprocky_ai::ToolResult { ok: true, text: format!("A picture of the assembly. {colours}."), pictures: vec![sprocky_ai::tools::Picture::png(&png)] },
+                        None => sprocky_ai::ToolResult::failed("There is nothing in the assembly to draw yet."),
+                    }
+                }
                 (crate::chat::Ask::Assemble(args), folder) => {
                     let reading = args.as_object().is_none_or(|o| o.is_empty());
                     if self.assembly.is_none() && reading {

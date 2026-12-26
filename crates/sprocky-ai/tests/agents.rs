@@ -341,11 +341,11 @@ fn claude_code_is_started_with_only_the_part_tools_and_its_stream_is_read() {
     .unwrap();
     assert_eq!(said, "Hello there.", "the text is shown once, as it streams");
     assert_eq!(outcome.session.as_deref(), Some("abc"));
-    assert_eq!(std::fs::read_to_string(dir.join("prompt")).unwrap(), "Make a plate", "with pictures off, the attached one is not mentioned");
+    assert!(std::fs::read_to_string(dir.join("prompt")).unwrap().starts_with("Make a plate"));
     let args: Vec<String> = std::fs::read_to_string(dir.join("args")).unwrap().lines().map(str::to_string).collect();
     let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("{flag} missing")) + 1].clone();
     assert_eq!(after("--tools"), "", "none of Claude Code's own tools");
-    assert_eq!(after("--allowedTools"), "mcp__sprocky__guide,mcp__sprocky__get_part,mcp__sprocky__plan,mcp__sprocky__apply,mcp__sprocky__print_check,mcp__sprocky__new_part,mcp__sprocky__save_part,mcp__sprocky__assemble,mcp__sprocky__remember");
+    assert_eq!(after("--allowedTools"), "mcp__sprocky__guide,mcp__sprocky__get_part,mcp__sprocky__plan,mcp__sprocky__apply,mcp__sprocky__print_check,mcp__sprocky__new_part,mcp__sprocky__save_part,mcp__sprocky__assemble,mcp__sprocky__remember,mcp__sprocky__attachments,mcp__sprocky__look", "Claude Code may always look at the part and at attached pictures");
     assert_eq!((after("--model"), after("--resume")), ("opus".to_string(), "earlier".to_string()));
     assert!(args.contains(&"--strict-mcp-config".to_string()));
     let servers: Value = serde_json::from_str(&after("--mcp-config")).unwrap();

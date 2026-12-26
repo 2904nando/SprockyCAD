@@ -423,7 +423,7 @@ fn claude_code(turn: Turn, notes: &Receiver<String>, stop: &AtomicBool, emit: &m
     let mut prompt: String = turn.history.last().map(|m| m.parts.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect::<Vec<_>>().join("\n\n")).unwrap_or_default();
     // Pictures cannot ride along with the prompt; Claude Code fetches them with a tool instead.
     let attached = turn.history.last().map_or(0, |m| m.parts.iter().filter(|p| matches!(p, Part::Image { .. })).count());
-    if turn.vision && attached > 0 {
+    if attached > 0 {
         prompt.push_str(&format!("\n\n(The person attached {attached} picture{} to this message. Call `attachments` to see {}.)", if attached == 1 { "" } else { "s" }, if attached == 1 { "it" } else { "them" }));
     }
     let mut history = turn.history.clone();
@@ -432,9 +432,10 @@ fn claude_code(turn: Turn, notes: &Receiver<String>, stop: &AtomicBool, emit: &m
         let (program, path) = claude_program();
         let mut command = std::process::Command::new(program);
         command.env("PATH", path);
-        command.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config", "--mcp-config", &servers, "--append-system-prompt", &system(turn.vision)]);
+        command.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config", "--mcp-config", &servers, "--append-system-prompt", &system(true)]);
         command.arg("--tools").arg("");
-        command.arg("--allowedTools").arg(tools::tools(turn.vision).iter().map(|t| mcp_name(t.name)).collect::<Vec<_>>().join(","));
+        // Claude Code can always look: it takes pictures as tool results, on the person's own plan.
+        command.arg("--allowedTools").arg(tools::tools(true).iter().map(|t| mcp_name(t.name)).collect::<Vec<_>>().join(","));
         if !turn.model.is_empty() && turn.model != "default" {
             command.args(["--model", &turn.model]);
         }
