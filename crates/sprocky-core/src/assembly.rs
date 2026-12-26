@@ -844,6 +844,36 @@ mod tests {
     }
 
     #[test]
+    fn a_cycloidal_disc_orbits_and_creeps_backwards() {
+        // An input shaft with an eccentric 2 mm off its centre; a ten-lobed disc rides on the eccentric.
+        let mut assembly = Assembly { parts: vec![part("housing", true, [0.0; 3])], ..Default::default() };
+        let shaft = hinged(&mut assembly, "shaft", [0.0; 3]);
+        assembly.parts.push(part("disc", false, [2.0, 0.0, 3.0]));
+        let disc = 2;
+        assembly.mates.extend([
+            mate("disc on the eccentric", MateKind::Concentric, (shaft, axis([2.0, 0.0, 0.0], Z)), (disc, axis([0.0; 3], Z))),
+            mate("disc level", MateKind::Coincident { flip: true }, (0, plane([0.0, 0.0, 3.0], Z)), (disc, plane([0.0; 3], Z))),
+            // The ring pins turn it back one lobe for each turn of the shaft.
+            mate("lobes on ring pins", MateKind::Gear { ratio: -0.1 }, (shaft, axis([0.0; 3], Z)), (disc, axis([0.0; 3], Z))),
+        ]);
+        let report = solve(&mut assembly);
+        assert!(report.solved && report.freedom == 1, "{report:?}");
+        let turned = |a: &Assembly| {
+            let d = a.parts[disc].direction(X);
+            d[1].atan2(d[0]).to_degrees()
+        };
+        // Half a turn in: the disc's centre has swung to the other side, and it has turned 18° the other way.
+        advance(&mut assembly, &turn_of(shaft), 180.0);
+        assert!(close(assembly.parts[disc].position, [-2.0, 0.0, 3.0]), "{:?}", assembly.parts[disc].position);
+        assert!((turned(&assembly) + 18.0).abs() < 1e-5, "{}", turned(&assembly));
+        // Ten turns of the shaft bring the disc once round, backwards, to where it began.
+        advance(&mut assembly, &turn_of(shaft), 180.0 + 360.0 * 4.0);
+        assert!((turned(&assembly).abs() - 180.0).abs() < 1e-4, "five turns in, half way round: {}", turned(&assembly));
+        advance(&mut assembly, &turn_of(shaft), 360.0 * 5.0);
+        assert!(turned(&assembly).abs() < 1e-4 && close(assembly.parts[disc].position, [2.0, 0.0, 3.0]), "{} {:?}", turned(&assembly), assembly.parts[disc].position);
+    }
+
+    #[test]
     fn a_crank_pushes_a_slider() {
         // Crank: turns at the origin, with a pin 10 mm out. Rod: 40 mm between its eyes. Slider: runs along x.
         let mut assembly = Assembly { parts: vec![part("base", true, [0.0; 3])], ..Default::default() };
