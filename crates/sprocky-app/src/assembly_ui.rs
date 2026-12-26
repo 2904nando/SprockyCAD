@@ -102,7 +102,7 @@ fn describe(mesh: &RenderMesh, features: Vec<String>) -> serde_json::Value {
     let axes: Vec<_> = round.iter().take(60).map(|(at, d, radius, from, to)| json!({"place": {"type": "axis", "at": p(*at + *d * *from), "direction": p(*d)}, "diameter": r(radius * 2.0), "length": r(to - from)})).collect();
     // Flat faces, largest first.
     let faces = crate::faces::FaceMap::build(mesh);
-    let mut flat: Vec<(f32, Vec3, Vec3)> = vec![];
+    let mut flat: Vec<(f32, Vec3, Vec3, Vec3)> = vec![]; // area, a point on it, its normal, its middle by area
     for (index, face) in faces.faces.iter().enumerate().filter(|(_, f)| f.normal != Vec3::ZERO) {
         let (mut area, mut centre) = (0.0, Vec3::ZERO);
         for (t, _) in faces.triangles.iter().zip(&faces.triangle_face).filter(|(_, f)| **f == index as u32) {
@@ -113,18 +113,151 @@ fn describe(mesh: &RenderMesh, features: Vec<String>) -> serde_json::Value {
         if area > 1e-6 {
             // A point that is really on the face: the middle of its largest triangle would do, but the weighted middle may fall in a hole, so use a triangle's own middle.
             let on = faces.point_on(index as u32).map(|q| Vec3::new(q[0] as f32, q[1] as f32, q[2] as f32)).unwrap_or(centre / area);
-            flat.push((area, on, face.normal));
+            flat.push((area, on, face.normal, centre / area));
         }
     }
     flat.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let planes: Vec<_> = flat.iter().take(16).map(|(area, at, n)| json!({"place": {"type": "plane", "at": p(*at), "normal": p(*n)}, "area_mm2": r(*area)})).collect();
+    let planes: Vec<_> = flat.iter().take(16).map(|(area, at, n, _)| json!({"place": {"type": "plane", "at": p(*at), "normal": p(*n)}, "area_mm2": r(*area)})).collect();
+    // Equal holes spaced on a circle: a bolt pattern, the pins of a ring, the output holes of a disc.
+    let mut patterns = vec![];
+    let mut used = vec![false; round.len()];
+    for i in 0..round.len() {
+        if used[i] {
+            continue;
+        }
+        let (_, dir, radius, ..) = round[i];
+        let group: Vec<usize> = (i..round.len()).filter(|&k| !used[k] && round[k].1.dot(dir) > 0.999 && (round[k].2 - radius).abs() < 1e-3).collect();
+        // The same hole seen at both ends counts once: keep one per line.
+        let mut lines: Vec<Vec3> = vec![];
+        for &k in &group {
+            let flat = round[k].0 - dir * round[k].0.dot(dir);
+            if !lines.iter().any(|l| l.distance(flat) < 1e-3) {
+                lines.push(flat);
+            }
+        }
+        if lines.len() >= 3 {
+            let middle = lines.iter().copied().sum::<Vec3>() / lines.len() as f32;
+            let reach = lines[0].distance(middle);
+            if reach > 1e-3 && lines.iter().all(|l| (l.distance(middle) - reach).abs() < reach * 0.01 + 1e-3) {
+                group.iter().for_each(|&k| used[k] = true);
+                patterns.push(json!({"count": lines.len(), "hole_diameter": r(radius * 2.0), "on_circle_of_diameter": r(reach * 2.0), "circle_centre": p(middle), "direction": p(dir)}));
+            }
+        }
+    }
+    // The outline seen along the part's main axis: how far the edge reaches at each angle. Its peaks are the lobes of a cam or cycloidal disc, the teeth of a gear, the corners of a plate.
+    let outline = flat.first().map(|(_, on, normal, centre)| {
+        let n = *normal;
+        // Measured from the middle of the largest face, which is where a disc's or gear's axis runs.
+        let middle = *centre;
+        let u = n.any_orthonormal_vector();
+        let v = n.cross(u);
+        let mut reach = vec![0.0f32; 720];
+        for (a, b) in &mesh_edges(mesh) {
+            if (*a - *on).dot(n).abs() > 0.05 || (*b - *on).dot(n).abs() > 0.05 {
+                continue;
+            }
+            let steps = ((a.distance(*b) / 0.05).ceil() as usize).clamp(1, 200);
+            for s in 0..=steps {
+                let q = a.lerp(*b, s as f32 / steps as f32) - middle;
+                let (x, y) = (q.dot(u), q.dot(v));
+                let bin = (((y.atan2(x).to_degrees() + 360.0) % 360.0) * 2.0) as usize % 720;
+                reach[bin] = reach[bin].max(x.hypot(y));
+            }
+        }
+        // Fill angles no edge point fell on from their neighbours.
+        for k in 0..720 {
+            if reach[k] == 0.0 {
+                reach[k] = reach[(k + 719) % 720].max(reach[(k + 1) % 720]);
+            }
+        }
+        let (least, most) = reach.iter().fold((f32::MAX, 0.0f32), |(l, m), x| (l.min(*x), m.max(*x)));
+        // A peak: higher than everything within a few degrees, and standing clear of the dips either side.
+        let swing = most - least;
+        let mut peaks = 0;
+        // (A round edge drawn as short straight pieces wobbles by a fraction of a percent; that is not a lobe.)
+        if swing > most * 0.02 {
+            for k in 0..720 {
+                let here = reach[k];
+                let top = (1..=6).all(|d| reach[(k + d) % 720] <= here && reach[(k + 720 - d) % 720] < here);
+                if top && here - least > swing * 0.5 {
+                    peaks += 1;
+                }
+            }
+        }
+        json!({"seen_along": p(n), "peaks": peaks, "largest_diameter": r(most * 2.0), "smallest_diameter": r(least * 2.0), "measured_from": p(middle), "note": "seen square on to the largest flat face, measured from that face's middle; 0 peaks means round"})
+    });
     json!({
         "extent": {"min": p(low), "max": p(high)},
         "features": features,
+        "hole_patterns": patterns,
+        "outline": outline,
         "holes_and_shafts": axes,
         "more_round_edges_not_listed": round_count.saturating_sub(60),
         "flat_faces_largest_first": planes,
     })
+}
+
+fn mesh_edges(mesh: &RenderMesh) -> Vec<(Vec3, Vec3)> {
+    crate::faces::EdgeMap::build(mesh).all().into_iter().flatten().collect()
+}
+
+/// Everything about a saved part, for an agent that needs to understand it.
+pub fn inspect(path: &Path) -> Result<serde_json::Value, String> {
+    let mut engine = Engine::new(OcctKernel);
+    let opened = engine.apply(Command::Open { path: path.to_string_lossy().into_owned() });
+    if let Some(e) = opened.error {
+        return Err(e.message);
+    }
+    let loaded = load(path);
+    Ok(serde_json::json!({
+        "features_in_full": engine.features(),
+        "body": opened.state.body,
+        "shape": loaded.shape,
+        "note": "All coordinates are the part's own. `features_in_full` is how it was built; `shape` is what resulted.",
+    }))
+}
+
+/// Pairs of parts whose material overlaps where the assembly has put them: for each, how much of the first's surface lies inside the second.
+fn collisions(parts: &[Instance], loaded: &[Loaded]) -> Vec<serde_json::Value> {
+    let placed: Vec<Option<(Vec<[Vec3; 3]>, Vec<Vec3>, Vec3, Vec3)>> = parts
+        .iter()
+        .zip(loaded)
+        .map(|(part, l)| {
+            let mesh = l.mesh.as_ref()?;
+            let at = |i: u32| Vec3::from(part.point(mesh.positions[i as usize].map(|v| v as f64)).map(|v| v as f32));
+            let triangles: Vec<[Vec3; 3]> = mesh.indices.chunks_exact(3).map(|t| [at(t[0]), at(t[1]), at(t[2])]).collect();
+            let normals: Vec<Vec3> = mesh.indices.chunks_exact(3).map(|t| Vec3::from(part.direction(mesh.normals[t[0] as usize].map(|v| v as f64)).map(|v| v as f32))).collect();
+            let (low, high) = triangles.iter().flatten().fold((Vec3::MAX, Vec3::MIN), |(l, h), q| (l.min(*q), h.max(*q)));
+            Some((triangles, normals, low, high))
+        })
+        .collect();
+    let mut found = vec![];
+    for a in 0..placed.len() {
+        for b in 0..placed.len() {
+            let (Some((ta, na, la, ha)), Some((tb, _, lb, hb))) = (&placed[a], &placed[b]) else { continue };
+            if a == b || la.cmpgt(*hb).any() || lb.cmpgt(*ha).any() {
+                continue;
+            }
+            // Sample the first part's surface, stepping a little into its own material so that faces merely touching do not count.
+            let every = (ta.len() / 400).max(1);
+            let (mut inside, mut tried) = (0, 0);
+            for (t, n) in ta.iter().zip(na).step_by(every) {
+                let q = (t[0] + t[1] + t[2]) / 3.0 - n.normalize_or_zero() * 0.15;
+                if q.cmplt(*lb).any() || q.cmpgt(*hb).any() {
+                    tried += 1;
+                    continue;
+                }
+                tried += 1;
+                if crate::ghost::inside(q, tb) {
+                    inside += 1;
+                }
+            }
+            if inside > 0 && a < b || inside > 0 && placed[b].as_ref().is_some_and(|_| !found.iter().any(|f: &serde_json::Value| f["parts"][0] == parts[b].id && f["parts"][1] == parts[a].id)) {
+                found.push(serde_json::json!({"parts": [parts[a].id, parts[b].id], "share_of_first_parts_surface_inside_the_second": format!("{:.0}%", inside as f32 / tried.max(1) as f32 * 100.0)}));
+            }
+        }
+    }
+    found
 }
 
 /// One colour per part in pictures for agents, and their names.
@@ -359,6 +492,8 @@ impl AssemblyDoc {
             "every_mate_holds": self.report.solved,
             "ways_parts_can_still_move": self.report.freedom,
             "unmet_mates": self.report.unmet,
+            "collisions": collisions(&self.assembly.parts, &self.loaded),
+            "collisions_note": "Pairs of parts whose material overlaps where they now sit (sampled; small overlaps under 0.15 mm are ignored). Parts not yet mated sit side by side and do not collide. A press or sliding fit of equal sizes shows no collision.",
             "invalid_mates": self.report.invalid,
             "note": "Each part's `shape` is in that part's own coordinates, which is what a mate's places use: `holes_and_shafts` are ready-made axis places and `flat_faces_largest_first` ready-made plane places. A face's normal points out of the material.",
             "parts": self.assembly.parts.iter().zip(&self.loaded).enumerate().map(|(i, (p, l))| json!({"id": p.id, "file": p.file, "fixed": p.fixed, "position": p.position, "rotation": p.rotation, "colour_in_pictures": TINTS[i % TINTS.len()].1, "shape": l.shape})).collect::<Vec<Value>>(),
@@ -676,6 +811,28 @@ mod tests {
         assert!((plate_shape["flat_faces_largest_first"][0]["area_mm2"].as_f64().unwrap() - (2400.0 - std::f64::consts::PI * 25.0)).abs() < 3.0);
         assert_eq!(plate_shape["extent"]["max"], serde_json::json!([60.0, 40.0, 10.0]));
         assert_eq!(result["parts"][1]["colour_in_pictures"], "orange");
+        // Nothing collides with the pin in its hole (same size) ... until the pin is pushed sideways into the plate.
+        assert_eq!(result["collisions"], serde_json::json!([]), "{}", result["collisions"]);
+        let mut clash = AssemblyDoc::new(dir.clone());
+        clash.agent(&serde_json::json!({"add_parts": ["plate", "pin"]})).unwrap();
+        clash.assembly.parts[1].position = [45.0, 30.0, 0.0];
+        let hit = collisions(&clash.assembly.parts, &clash.loaded);
+        assert!(hit.len() == 1 && hit[0]["parts"] == serde_json::json!(["plate", "pin"]) || hit[0]["parts"] == serde_json::json!(["pin", "plate"]), "{hit:?}");
+        // A part is described in full: how it was built, its one hole, and an outline with four corners.
+        let known = inspect(&plate).unwrap();
+        assert_eq!(known["features_in_full"].as_array().unwrap().len(), 2);
+        assert_eq!((known["shape"]["outline"]["peaks"].as_u64(), known["shape"]["hole_patterns"].as_array().map(Vec::len)), (Some(4), Some(0)), "{}", known["shape"]["outline"]);
+        assert_eq!(inspect(&pin).unwrap()["shape"]["outline"]["peaks"], 0, "a round pin has no peaks");
+        // A lobed disc with a ring of holes, as in a cycloidal drive: its lobes and its hole pattern are counted.
+        let disc = part_file(&dir, "disc.sprocky.json", &[
+            r##"{"cmd": "add", "feature": {"id": "s", "type": "sketch", "plane": "xy", "profiles": [{"outer": {"type": "spline", "points": [[32.0, 0.0], [31.6961, 1.5099], [30.8596, 2.9467], [29.6946, 4.2694], [28.4759, 5.4883], [27.4711, 6.6644], [26.8658, 7.8885], [26.7132, 9.2455], [26.9227, 10.7782], [27.289, 12.4625], [27.5539, 14.205], [27.4808, 15.866], [26.9201, 17.3005], [25.8482, 18.4064], [24.3676, 19.1629], [22.6725, 19.6458], [20.9883, 20.0123], [19.5071, 20.4585], [18.3361, 21.161], [17.4741, 22.2201], [16.8217, 23.6227], [16.2192, 25.2376], [15.5, 26.8468], [14.5405, 28.2046], [13.2933, 29.1082], [11.7936, 29.459], [10.1391, 29.295], [8.452, 28.7848], [6.837, 28.1825], [5.3497, 27.7571], [3.9848, 27.715], [2.687, 28.1399], [1.3799, 28.9672], [0.0, 30.0], [-1.475, 30.9649], [-3.0163, 31.5884], [-4.5541, 31.6743], [-6.0053, 31.1586], [-7.3085, 30.1262], [-8.452, 28.7848], [-9.485, 27.405], [-10.5061, 26.2431], [-11.6316, 25.4697], [-12.9531, 25.1256], [-14.5, 25.1147], [-16.2192, 25.2376], [-17.9818, 25.2519], [-19.6155, 24.9431], [-20.9555, 24.184], [-21.8976, 22.9656], [-22.4358, 21.3924], [-22.6725, 19.6458], [-22.7955, 17.9266], [-23.0264, 16.397], [-23.5551, 15.1379], [-24.4808, 14.134], [-25.7762, 13.2886], [-27.289, 12.4625], [-28.7794, 11.5215], [-29.9868, 10.3785], [-30.7038, 9.0154], [-30.8376, 7.4811], [-30.4398, 5.8668], [-29.6946, 4.2694], [-28.8687, 2.7566], [-28.2359, 1.345], [-28.0, 0.0], [-28.2359, -1.345], [-28.8687, -2.7566], [-29.6946, -4.2694], [-30.4398, -5.8668], [-30.8376, -7.4811], [-30.7038, -9.0154], [-29.9868, -10.3785], [-28.7794, -11.5215], [-27.289, -12.4625], [-25.7762, -13.2886], [-24.4808, -14.134], [-23.5551, -15.1379], [-23.0264, -16.397], [-22.7955, -17.9266], [-22.6725, -19.6458], [-22.4358, -21.3924], [-21.8976, -22.9656], [-20.9555, -24.184], [-19.6155, -24.9431], [-17.9818, -25.2519], [-16.2192, -25.2376], [-14.5, -25.1147], [-12.9531, -25.1256], [-11.6316, -25.4697], [-10.5061, -26.2431], [-9.485, -27.405], [-8.452, -28.7848], [-7.3085, -30.1262], [-6.0053, -31.1586], [-4.5541, -31.6743], [-3.0163, -31.5884], [-1.475, -30.9649], [-0.0, -30.0], [1.3799, -28.9672], [2.687, -28.1399], [3.9848, -27.715], [5.3497, -27.7571], [6.837, -28.1825], [8.452, -28.7848], [10.1391, -29.295], [11.7936, -29.459], [13.2933, -29.1082], [14.5405, -28.2046], [15.5, -26.8468], [16.2192, -25.2376], [16.8217, -23.6227], [17.4741, -22.2201], [18.3361, -21.161], [19.5071, -20.4585], [20.9883, -20.0123], [22.6725, -19.6458], [24.3676, -19.1629], [25.8482, -18.4064], [26.9201, -17.3005], [27.4808, -15.866], [27.5539, -14.205], [27.289, -12.4625], [26.9227, -10.7782], [26.7132, -9.2455], [26.8658, -7.8885], [27.4711, -6.6644], [28.4759, -5.4883], [29.6946, -4.2694], [30.8596, -2.9467], [31.6961, -1.5099]]}, "holes": [{"type": "circle", "center": [20.0, 0.0], "radius": 3}, {"type": "circle", "center": [10.0, 17.3205], "radius": 3}, {"type": "circle", "center": [-10.0, 17.3205], "radius": 3}, {"type": "circle", "center": [-20.0, 0.0], "radius": 3}, {"type": "circle", "center": [-10.0, -17.3205], "radius": 3}, {"type": "circle", "center": [10.0, -17.3205], "radius": 3}]}]}}"##,
+            r#"{"cmd":"add","feature":{"id":"e","type":"extrude","sketch":"s","extent":{"type":"blind","distance":8},"op":"add"}}"#,
+        ]);
+        let disc = inspect(&disc).unwrap();
+        assert_eq!(disc["shape"]["outline"]["peaks"], 11, "{}", disc["shape"]["outline"]);
+        assert!((disc["shape"]["outline"]["largest_diameter"].as_f64().unwrap() - 64.0).abs() < 0.2 && (disc["shape"]["outline"]["smallest_diameter"].as_f64().unwrap() - 56.0).abs() < 0.2);
+        let ring = &disc["shape"]["hole_patterns"][0];
+        assert_eq!((ring["count"].as_u64(), ring["hole_diameter"].as_f64(), ring["on_circle_of_diameter"].as_f64().map(|d| (d * 10.0).round() / 10.0)), (Some(6), Some(6.0), Some(40.0)), "{ring}");
         // And it can look: a picture with both parts' colours in it.
         let png = built.picture(None).unwrap();
         let seen = image::load_from_memory(&png).unwrap().to_rgb8();

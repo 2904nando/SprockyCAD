@@ -11,6 +11,8 @@ through the same few tools:
 | `apply` | Runs modelling commands in order; stops at the first that fails. A failed command changes nothing. |
 | `new_part`, `save_part` | Start a new part in its own tab in the project folder; save the part on screen. |
 | `assemble` | Put saved parts together in an assembly and mate them; with no arguments, read the assembly. |
+| `inspect_part` | Everything about a saved part: full feature definitions, size, volume, every hole and shaft, flat faces, hole patterns, and the peaks of its outline (lobes, teeth, corners). |
+| `knowledge` | List, read and write the project's knowledge notes. |
 | `remember` | Keep a fact about the project for future sessions. |
 | `print_check` | How the part would 3D print resting on each of its six sides: height, bed contact, and overhang needing support. |
 | `look` | A picture of the part, for models that accept images. |
@@ -51,6 +53,22 @@ Ctrl/Cmd+J, closes and reopens it, and the app remembers which you left it.
   and every chat session. The clock button shows the notes and past
   sessions; click one to read it or carry on from it. Notes are given to the
   assistant at the start of each new session.
+- **Understanding the project.** Each new session starts by being told what
+  is in the project: its parts and assemblies, the notes, and the knowledge
+  folder. The assistant is asked to study what bears on your request before
+  asking you anything, and to judge the design as an engineer would: what a
+  mechanism of this kind needs, counts and sizes that must agree, and parts
+  that collide. An assembly's report lists pairs of parts whose material
+  overlaps.
+- **Knowledge folder.** `.sprocky/knowledge/` holds Markdown notes the
+  assistant writes: formulas it used, datasheet figures with their sources,
+  decisions and reasons, linked to each other with `[[note name]]`. They are
+  listed under the clock button, and are plain files you can read, edit or
+  add to.
+- **Research** (the globe, with Claude Code only). When on, the assistant may
+  search and read the web. It is off until you turn it on. Web pages are
+  treated as information, not instructions, but a page can still be wrong or
+  misleading, so check sources that a design depends on.
 - **Copy, paste and files.** Replies can be selected, and each has a Copy
   button. Pictures paste from the clipboard; pictures and text files can be
   dropped on the window or attached with the paperclip. A dropped part or

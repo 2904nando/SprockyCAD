@@ -33,6 +33,9 @@ struct Settings {
     models: BTreeMap<String, String>,
     /// The model can take pictures: let it look at the part, and send it attached images.
     vision: bool,
+    /// The assistant may search and read the web (through Claude Code).
+    #[serde(default)]
+    research: bool,
     /// The panel is showing. It starts open.
     #[serde(default = "yes")]
     open: bool,
@@ -44,7 +47,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { providers: provider::presets(), current: 0, models: BTreeMap::new(), vision: false, open: true }
+        Self { providers: provider::presets(), current: 0, models: BTreeMap::new(), vision: false, research: false, open: true }
     }
 }
 
@@ -353,6 +356,58 @@ impl Chat {
         writeln!(file, "- {}", fact.trim().replace('\n', " ")).map_err(|e| e.to_string())
     }
 
+    fn knowledge_dir(&self) -> Option<std::path::PathBuf> {
+        Some(self.memory_dir()?.join("knowledge"))
+    }
+
+    /// The knowledge notes: (file, title, first line).
+    fn knowledge_notes(&self) -> Vec<(std::path::PathBuf, String, String)> {
+        let Some(dir) = self.knowledge_dir() else { return vec![] };
+        let mut notes: Vec<_> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
+            .map(|e| {
+                let text = std::fs::read_to_string(e.path()).unwrap_or_default();
+                let first = text.lines().map(|l| l.trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or_default().chars().take(120).collect();
+                (e.path(), e.path().file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), first)
+            })
+            .collect();
+        notes.sort();
+        notes
+    }
+
+    /// What a new session is told before the person's first message: what is in the project and what is known about it.
+    fn project_overview(&self) -> Option<String> {
+        let mut text = String::new();
+        if let Some(folder) = self.project.as_ref().filter(|f| !f.as_os_str().is_empty()) {
+            let mut files: Vec<String> = std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(".json")).collect();
+            files.sort();
+            let (assemblies, parts): (Vec<_>, Vec<_>) = files.iter().partition(|n| n.ends_with(".assembly.json"));
+            let names = |list: &[&String], end: &str| list.iter().map(|n| n.trim_end_matches(end).trim_end_matches(".json").to_string()).collect::<Vec<_>>().join(", ");
+            text.push_str(&format!("Project folder: \"{}\".\n", folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+            if !parts.is_empty() {
+                text.push_str(&format!("Parts in it ({}): {}. Use `inspect_part` to learn any of them in full.\n", parts.len(), names(&parts, ".sprocky.json")));
+            }
+            if !assemblies.is_empty() {
+                text.push_str(&format!("Assemblies: {}.\n", names(&assemblies, ".assembly.json")));
+            }
+        }
+        let notes = self.notes();
+        if !notes.trim().is_empty() {
+            text.push_str(&format!("Notes kept from earlier sessions:\n{}\n", notes.trim()));
+        }
+        let knowledge = self.knowledge_notes();
+        if !knowledge.is_empty() {
+            text.push_str("Knowledge notes (read with `knowledge`):\n");
+            for (_, title, first) in &knowledge {
+                text.push_str(&format!("- {title}: {first}\n"));
+            }
+        }
+        (!text.is_empty()).then(|| format!("(About this project, before the person's message. Review what bears on the request before asking them anything.\n{text})"))
+    }
+
     /// Write the conversation so far to the project, so it can be read or carried on later.
     fn save_session(&mut self) {
         if self.history.is_empty() || std::env::var_os("SPROCKY_DEMO").is_some() {
@@ -436,6 +491,15 @@ impl Chat {
             if let Some(dir) = self.memory_dir() {
                 ui.label(RichText::new(format!("Kept in {}; edit it like any text file.", dir.join("notes.md").display())).size(11.0).color(theme::faint()));
             }
+        }
+        ui.add_space(10.0);
+        ui.label(RichText::new("Knowledge").size(12.0).color(theme::muted()));
+        let knowledge = self.knowledge_notes();
+        if knowledge.is_empty() {
+            ui.label(RichText::new("Nothing yet. Research findings, datasheet figures and design decisions the assistant writes down appear here.").size(12.5).color(theme::faint()));
+        }
+        for (file, title, first) in &knowledge {
+            ui.label(RichText::new(format!("{}  {title}", icon::FILE_TEXT)).color(theme::text())).on_hover_text(format!("{first}\n{}", file.display()));
         }
         ui.add_space(10.0);
         ui.label(RichText::new("Earlier sessions").size(12.0).color(theme::muted()));
@@ -610,6 +674,44 @@ impl Chat {
                 self.asks.push((ask, request.reply));
                 return false;
             }
+            "inspect_part" => {
+                let name = request.args["name"].as_str().unwrap_or_default().trim().trim_end_matches(".json").trim_end_matches(".sprocky").to_string();
+                let result = match self.project.as_ref().filter(|f| !f.as_os_str().is_empty()) {
+                    None => ToolResult::failed("There is no project folder open, so there are no saved parts to inspect."),
+                    Some(folder) => match crate::assembly_ui::inspect(&folder.join(format!("{name}.sprocky.json"))) {
+                        Ok(all) => ToolResult::ok(all.to_string()),
+                        Err(why) => ToolResult::failed(format!("“{name}” could not be read: {why}. The parts in the project are listed at the start of the session.")),
+                    },
+                };
+                self.items.push(Item::Step(quiet(&format!("Studied the part “{name}”"), &result)));
+                result
+            }
+            "knowledge" => {
+                let name: String = request.args["name"].as_str().unwrap_or_default().trim().trim_end_matches(".md").chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '-' }).collect();
+                let content = request.args["content"].as_str();
+                let result = match (self.knowledge_dir(), name.is_empty(), content) {
+                    (None, ..) => ToolResult::failed("There is nowhere to keep knowledge notes."),
+                    (Some(_), true, _) => {
+                        let notes = self.knowledge_notes();
+                        ToolResult::ok(if notes.is_empty() { "The knowledge folder is empty.".to_string() } else { notes.iter().map(|(_, title, first)| format!("- {title}: {first}")).collect::<Vec<_>>().join("\n") })
+                    }
+                    (Some(dir), false, None) => match std::fs::read_to_string(dir.join(format!("{name}.md"))) {
+                        Ok(text) => {
+                            self.items.push(Item::Step(quiet(&format!("Read the note “{name}”"), &ToolResult::ok(""))));
+                            ToolResult::ok(text)
+                        }
+                        Err(_) => ToolResult::failed(format!("There is no note called “{name}”. Call `knowledge` with no arguments to list them.")),
+                    },
+                    (Some(dir), false, Some(content)) => match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(format!("{name}.md")), content)) {
+                        Ok(()) => {
+                            self.items.push(Item::Info(format!("{}  Wrote the note “{name}”", icon::NOTE_PENCIL)));
+                            ToolResult::ok("Saved.")
+                        }
+                        Err(e) => ToolResult::failed(e.to_string()),
+                    },
+                };
+                result
+            }
             "remember" => {
                 let fact = request.args["fact"].as_str().unwrap_or_default().to_string();
                 let result = match self.remember(&fact) {
@@ -670,9 +772,10 @@ impl Chat {
             return;
         }
         let mut parts: Vec<Part> = self.carry.drain(..).map(Part::Text).collect();
-        let notes = self.notes();
-        if self.history.is_empty() && !notes.trim().is_empty() {
-            parts.push(Part::Text(format!("(Notes kept about this project from earlier sessions:\n{}\n)", notes.trim())));
+        if self.history.is_empty() {
+            if let Some(overview) = self.project_overview() {
+                parts.push(Part::Text(overview));
+            }
         }
         parts.push(Part::Text(text.clone()));
         // "Make this bigger" needs to know what "this" is.
@@ -700,6 +803,7 @@ impl Chat {
             provider,
             model,
             vision: self.settings.vision,
+            research: self.settings.research,
             history: self.history.clone(),
             session: self.session.clone(),
             exe: std::env::current_exe().unwrap_or_else(|_| "sprocky".into()),
@@ -936,6 +1040,13 @@ impl Chat {
                 }
                 if ui.add_enabled(self.running.is_none(), small(icon::PLUS, false)).on_hover_text("New chat").clicked() {
                     self.new_chat();
+                }
+                if self.provider().kind == Kind::ClaudeCode {
+                    let tip = if self.settings.research { "Research is on: the assistant may search and read the web for datasheets, standards and formulas, and keeps what it uses in the project's knowledge folder. Web pages are read as information only." } else { "Research is off. Turn on to let the assistant search and read the web (through your Claude Code)." };
+                    if ui.add(small(icon::GLOBE, self.settings.research)).on_hover_text(tip).clicked() {
+                        self.settings.research = !self.settings.research;
+                        self.save_settings();
+                    }
                 }
                 let (glyph, tip) = if self.settings.vision {
                     (icon::EYE, "Pictures are on: the assistant looks at the part to check its work, and you can attach drawings or photos. Uses more of your allowance; needs a model that accepts images.")
@@ -1739,9 +1850,23 @@ mod tests {
         chat.save_session();
         assert_eq!(chat.sessions().len(), 1);
 
-        // A new session in this project starts by telling the model the notes.
+        // Research goes in the knowledge folder, and can be listed and read back.
+        let (wrote, _) = call(&mut chat, &mut engine, "chat", "knowledge", json!({"name": "Cycloidal drive geometry", "content": "# Cycloidal drive geometry\nRing pins = lobes + 1. See [[NEMA 34 motor]].\nSource: https://example.org/cycloid"}));
+        assert!(wrote.ok && folder.join(".sprocky/knowledge/Cycloidal drive geometry.md").exists());
+        let (listed_notes, _) = call(&mut chat, &mut engine, "chat", "knowledge", json!({}));
+        assert!(listed_notes.text.contains("Cycloidal drive geometry: Cycloidal drive geometry"));
+        let (read, _) = call(&mut chat, &mut engine, "chat", "knowledge", json!({"name": "Cycloidal drive geometry"}));
+        assert!(read.text.contains("lobes + 1"));
+        assert!(!call(&mut chat, &mut engine, "chat", "knowledge", json!({"name": "../../secrets"})).0.ok, "names cannot leave the folder");
+
+        // A new session starts by being told what is in the project: its parts, its notes and its knowledge.
+        std::fs::write(folder.join("disc.sprocky.json"), "{}").unwrap();
+        std::fs::write(folder.join("drive.assembly.json"), "{}").unwrap();
         chat.new_chat();
-        assert!(chat.notes().contains("M5 screws"));
+        let overview = chat.project_overview().unwrap();
+        assert!(overview.contains("Parts in it (1): disc") && overview.contains("Assemblies: drive") && overview.contains("M5 screws") && overview.contains("- Cycloidal drive geometry"), "{overview}");
+        // A part that is not there is said to be missing, not guessed at.
+        assert!(!call(&mut chat, &mut engine, "chat", "inspect_part", json!({"name": "gear"})).0.ok);
         let _ = std::fs::remove_dir_all(folder);
         link::close();
     }

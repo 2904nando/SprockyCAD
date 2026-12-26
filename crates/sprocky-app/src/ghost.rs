@@ -93,7 +93,7 @@ impl<'a> Grid<'a> {
 }
 
 /// Is `p` inside the closed surface? Counts how often a ray from it crosses.
-fn inside(p: Vec3, triangles: &[[Vec3; 3]]) -> bool {
+pub fn inside(p: Vec3, triangles: &[[Vec3; 3]]) -> bool {
     // A direction unlikely to run along any face or through any edge of a modelled part.
     let dir = Vec3::new(0.5377, 0.7071, 0.4592).normalize();
     let mut crossings = 0;

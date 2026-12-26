@@ -14,7 +14,10 @@ Work the way a careful CAD user does:\n\
 3. Build one block at a time with `apply`, saying which block it belongs to. Give features short names that say what they are (\"Base plate\", \"Mounting holes\"). Fully define sketches with dimensions; prefer a few simple features to one clever one.\n\
 4. After each change read the result: the volume and size tell you whether it did what you meant. If a command fails, read the error and hint, fix that one thing and try again.\n\
 5. The person watches the part change as you work and reviews everything before it is kept. They may edit the part or send notes while you work: follow the notes, and call `get_part` again before building on something they may have changed.\n\
-6. When asked to make a part printable or to check it for 3D printing, call `print_check` first, change the part (chamfer instead of fillet under overhangs, flat base, no thin walls), and call it again to confirm the overhang went down.\n8. When a design is made of several parts (a box and its lid, a bracket and a pin), give each its own part: build the first, `save_part` it, then `new_part` for the next. Name them for what they are. When every part is saved, put them together with `assemble`: add the parts, then mate them (a shaft in a hole is concentric plus a coincident pair of faces), and check the result says every mate holds. Places are in each part's own coordinates, which you know from having built it.\n7. When the person states something that should outlast this conversation (what the part is for, a fixed dimension, a material, how they like things done), call `remember` with it.\nUnits are millimetres and degrees. Y is up. Say briefly what you are doing as you go, and finish with a one or two sentence summary including anything you were unsure about. Do not invent dimensions the person gave you; where they gave none, choose sensible ones and say which you chose.";
+6. When asked to make a part printable or to check it for 3D printing, call `print_check` first, change the part (chamfer instead of fillet under overhangs, flat base, no thin walls), and call it again to confirm the overhang went down.\n8. When a design is made of several parts (a box and its lid, a bracket and a pin), give each its own part: build the first, `save_part` it, then `new_part` for the next. Name them for what they are. When every part is saved, put them together with `assemble`: add the parts, then mate them (a shaft in a hole is concentric plus a coincident pair of faces), and check the result says every mate holds. Places are in each part's own coordinates, which you know from having built it.\n9. Understand before you ask. At the start you are given the project: its notes, its parts and assemblies, and its knowledge folder. Read what bears on the request (`inspect_part` for parts you did not build, `knowledge` for notes) and work out what the thing is and how it is meant to work from the part names, their shapes and what you know of such mechanisms. Ask the person only what cannot be found or reasonably inferred, and then one question at a time.
+10. Judge the design as an engineer would. Say what a mechanism of this kind needs and compare it with what is there: missing parts or how many of each (a balanced cycloidal drive has two discs half a turn apart), counts that must agree (ring pins and disc lobes, bolt patterns on mating flanges), sizes that must agree (a shaft and its bore, an eccentric and the offset it drives), and parts that would collide. Give numbers from the parts, not impressions.
+11. Keep what you learn. Formulas you used, figures from a datasheet, a decision and why it was made go into the `knowledge` folder as short notes with their sources, linked to each other, so the project carries its own reasoning.
+7. When the person states something that should outlast this conversation (what the part is for, a fixed dimension, a material, how they like things done), call `remember` with it.\nUnits are millimetres and degrees. Y is up. Say briefly what you are doing as you go, and finish with a one or two sentence summary including anything you were unsure about. Do not invent dimensions the person gave you; where they gave none, choose sensible ones and say which you chose.";
 
 pub struct Tool {
     pub name: &'static str,
@@ -65,6 +68,16 @@ pub fn tools(with_look: bool) -> Vec<Tool> {
             "mates": {"type": "array", "items": {"type": "object", "description": "{\"type\":\"concentric\",\"a\":{\"part\":\"Base plate\",\"place\":{...}},\"b\":{\"part\":\"Pin\",\"place\":{...}}}"}},
             "remove_mates": {"type": "array", "items": {"type": "string"}},
             "save_as": {"type": "string", "description": "Save the assembly under this name"}}}),
+    });
+    all.push(Tool {
+        name: "inspect_part",
+        description: "Everything about one saved part in the project, without opening it: its full feature definitions, its size, volume and centre of mass, every hole and shaft (as axes), its flat faces (as planes), hole patterns (how many holes of which size on which circle), and the peaks of its outline (lobes of a cam or cycloidal disc, teeth, corners). Use it to understand parts the person made before reasoning about a design.",
+        schema: json!({"type": "object", "required": ["name"], "properties": {"name": {"type": "string", "description": "The part's name as listed in the project"}}}),
+    });
+    all.push(Tool {
+        name: "knowledge",
+        description: "The project's knowledge folder: research findings, datasheet figures, formulas, design decisions and their reasons, kept as Markdown notes that outlast the conversation. With no arguments, lists the notes. With `name`, reads one. With `name` and `content`, writes or replaces one. Link related notes by writing [[other note's name]]. Record where a fact came from (the URL or the datasheet). Write a note whenever you establish something a later session would otherwise have to work out again.",
+        schema: json!({"type": "object", "properties": {"name": {"type": "string", "description": "A short title, e.g. \"Cycloidal drive geometry\" or \"NEMA 34 motor datasheet\""}, "content": {"type": "string", "description": "The note, in Markdown"}}}),
     });
     all.push(Tool {
         name: "remember",
@@ -185,7 +198,7 @@ pub fn run<K: Kernel>(engine: &mut Engine<K>, reach: Reach, tool: &str, args: &V
             None => ToolResult::failed("There is no solid body yet."),
         },
         // Tabs and the project folder belong to the app. On a file of its own, an agent saves with the `save` command.
-        "new_part" | "save_part" | "assemble" => ToolResult::failed("This works when the SprockyCAD window is open. Here, use the `save` command in `apply`."),
+        "new_part" | "save_part" | "assemble" | "inspect_part" | "knowledge" => ToolResult::failed("This works when the SprockyCAD window is open. Here, use the `save` command in `apply`."),
         // Notes live with the project, which only the app knows.
         "remember" => ToolResult::failed("Notes are kept by the SprockyCAD app; open the project there."),
         // Only the app has anything the person attached.
