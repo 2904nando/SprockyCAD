@@ -590,13 +590,18 @@ impl App {
                 (d * 0.0015).clamp(0.01, 0.5)
             })
             .unwrap_or(0.05);
-        let mesh = self.engine.render_mesh(tolerance).and_then(Result::ok);
+        // Seams (the line a kernel runs down every cylinder) are not edges of the shape: they are neither drawn nor picked.
+        let unseamed = |mut mesh: sprocky_core::RenderMesh| {
+            crate::outline::without_seams(&mut mesh);
+            mesh
+        };
+        let mesh = self.engine.render_mesh(tolerance).and_then(Result::ok).map(unseamed);
         self.faces = mesh.as_ref().map(FaceMap::build).unwrap_or_default();
         self.hover_face = None;
         self.selected_face = None;
         // While a fillet or chamfer is open, the edges to pick from are those it is applied to.
         let blend = self.editing.as_ref().filter(|e| matches!(e.draft.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. })).map(|e| e.draft.id.clone());
-        let before = blend.and_then(|id| self.engine.render_mesh_before(&id, tolerance)).and_then(Result::ok);
+        let before = blend.and_then(|id| self.engine.render_mesh_before(&id, tolerance)).and_then(Result::ok).map(unseamed);
         self.edges = before.as_ref().or(mesh.as_ref()).map(EdgeMap::build).unwrap_or_default();
         self.hover_edge = None;
         self.selected_edges.clear();

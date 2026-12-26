@@ -5,6 +5,7 @@ mod assembly_ui;
 mod chat;
 mod ghost;
 mod markdown;
+mod outline;
 mod picture;
 mod faces;
 mod sketch_ui;

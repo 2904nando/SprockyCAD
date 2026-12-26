@@ -208,6 +208,10 @@ struct LineVertex {
     color: [f32; 4],
     /// How far along its edge each end is, in model units: lets hidden edges be dashed evenly.
     along: [f32; 2],
+    /// For the outline of a curved face: the directions the surface faces on either side of this line.
+    /// The line shows only where one side faces the viewer and the other faces away. Zero for a real edge.
+    side_a: [f32; 3],
+    side_b: [f32; 3],
 }
 
 const SHADER: &str = r#"
@@ -283,7 +287,7 @@ struct LineOut {
 };
 
 @vertex
-fn vs_line(@location(0) a: vec3<f32>, @location(1) b: vec3<f32>, @location(2) corner: vec2<f32>, @location(3) color: vec4<f32>, @location(4) along: vec2<f32>) -> LineOut {
+fn vs_line(@location(0) a: vec3<f32>, @location(1) b: vec3<f32>, @location(2) corner: vec2<f32>, @location(3) color: vec4<f32>, @location(4) along: vec2<f32>, @location(5) side_a: vec3<f32>, @location(6) side_b: vec3<f32>) -> LineOut {
     let ca = u.view_proj * vec4<f32>(a, 1.0);
     let cb = u.view_proj * vec4<f32>(b, 1.0);
     let half = u.viewport.xy * 0.5;
@@ -301,6 +305,20 @@ fn vs_line(@location(0) a: vec3<f32>, @location(1) b: vec3<f32>, @location(2) co
     out.color = color;
     out.along = mix(along.x, along.y, corner.y);
     out.world = mix(a, b, corner.y);
+    if (dot(side_a, side_a) > 0.25) {
+        // The outline of a curved face runs where the surface turns away from the eye:
+        // one side of this line faces the viewer and the other does not.
+        let mid = (u.view * vec4<f32>((a + b) * 0.5, 1.0)).xyz;
+        // Looking straight down -z without perspective; from the eye at the origin with it.
+        var to_eye = vec3<f32>(0.0, 0.0, 1.0);
+        if (u.wire.a > 1.5) { to_eye = normalize(-mid); }
+        let fa = dot((u.view * vec4<f32>(side_a, 0.0)).xyz, to_eye);
+        let fb = dot((u.view * vec4<f32>(side_b, 0.0)).xyz, to_eye);
+        if (fa * fb > 0.0) {
+            // Both sides face the same way: not on the outline. Put it where nothing is drawn.
+            out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        }
+    }
     return out;
 }
 
@@ -312,7 +330,7 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
 
 // Body edges are a neutral grey chosen to sit on shaded faces. On paper-coloured faces they take the wire colour, or they vanish on a dark background.
 fn edge_colour(rgb: vec3<f32>) -> vec3<f32> {
-    if (u.wire.a > 0.5 && abs(rgb.r - rgb.g) < 0.04 && abs(rgb.g - rgb.b) < 0.06) { return u.wire.rgb; }
+    if (fract(u.wire.a * 0.5) > 0.25 && abs(rgb.r - rgb.g) < 0.04 && abs(rgb.g - rgb.b) < 0.06) { return u.wire.rgb; }
     return rgb;
 }
 
@@ -395,7 +413,7 @@ impl SceneRenderer {
         let line_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<LineVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Float32x2],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Float32x2, 5 => Float32x3, 6 => Float32x3],
         };
         let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("mesh"),
@@ -493,9 +511,18 @@ impl SceneRenderer {
             }
             let end = run + Vec3::from(pair[0]).distance(Vec3::from(pair[1]));
             for corner in [[-1.0, 0.0], [1.0, 0.0], [1.0, 1.0], [-1.0, 0.0], [1.0, 1.0], [-1.0, 1.0]] {
-                lines.push(LineVertex { a: pair[0], b: pair[1], corner, color: crate::theme::edge(), along: [run, end] });
+                lines.push(LineVertex { a: pair[0], b: pair[1], corner, color: crate::theme::edge(), along: [run, end], side_a: [0.0; 3], side_b: [0.0; 3] });
             }
             run = end;
+        }
+        // Where a curved face could show an outline: every line between two of its triangles that do not lie flat together.
+        for (a, b, side_a, side_b) in crate::outline::candidates(mesh) {
+            // Counted from a fixed point along the line's own direction, so the dashes of neighbouring pieces join up.
+            let along = (b - a).normalize_or_zero();
+            let reach = [a.dot(along), b.dot(along)];
+            for corner in [[-1.0, 0.0], [1.0, 0.0], [1.0, 1.0], [-1.0, 0.0], [1.0, 1.0], [-1.0, 1.0]] {
+                lines.push(LineVertex { a: a.to_array(), b: b.to_array(), corner, color: crate::theme::edge(), along: reach, side_a: side_a.to_array(), side_b: side_b.to_array() });
+            }
         }
         if !lines.is_empty() {
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("edges"), contents: bytemuck::cast_slice(&lines), usage: wgpu::BufferUsages::VERTEX });
@@ -567,7 +594,7 @@ impl SceneRenderer {
             select_color: tint(crate::theme::accent(), 0.50),
             wire: {
                 let ink = crate::theme::text();
-                [ink.r() as f32 / 255.0, ink.g() as f32 / 255.0, ink.b() as f32 / 255.0, if matches!(display, Display::HiddenRemoved | Display::Wireframe) && presence >= 1.0 { 1.0 } else { 0.0 }]
+                [ink.r() as f32 / 255.0, ink.g() as f32 / 255.0, ink.b() as f32 / 255.0, (if matches!(display, Display::HiddenRemoved | Display::Wireframe) && presence >= 1.0 { 1.0 } else { 0.0 }) + if camera.orthographic { 0.0 } else { 2.0 }]
             },
             // A point on the plane and the direction of what is cut away.
             clip: section.map_or([0.0, 0.0, 0.0, -1.0], |(at, away)| [away.x, away.y, away.z, -away.dot(at)]),

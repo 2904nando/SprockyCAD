@@ -54,7 +54,8 @@ fn load(path: &Path) -> Loaded {
     }
     let size = opened.state.body.map_or(20.0, |b| (0..3).map(|k| b.bbox_max[k] - b.bbox_min[k]).fold(0.0, f64::max));
     match engine.render_mesh((size * 0.0015).clamp(0.01, 0.5)) {
-        Some(Ok(mesh)) => {
+        Some(Ok(mut mesh)) => {
+            crate::outline::without_seams(&mut mesh);
             let features: Vec<String> = engine.features().iter().map(|f| format!("{} ({})", f.id, f.kind.type_name())).collect();
             let shape = describe(&mesh, features);
             Loaded { mesh: Some(mesh), error: None, size, shape }
