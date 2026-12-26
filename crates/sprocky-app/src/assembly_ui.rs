@@ -336,6 +336,10 @@ impl AssemblyDoc {
     /// Put a part file into the assembly, set down beside what is already there.
     pub fn add_part(&mut self, file: &Path) {
         self.undo.push(self.assembly.clone());
+        // An assembly started with no folder takes its first part's: that is where it will be saved.
+        if self.folder.as_os_str().is_empty() {
+            self.folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
+        }
         let loaded = load(file);
         let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let base = name.trim_end_matches(".json").trim_end_matches(".sprocky").to_string();

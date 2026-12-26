@@ -26,6 +26,8 @@ pub enum Action {
     Open,
     Save,
     SaveAs,
+    /// Make a folder for a new design and work in it.
+    NewProject,
     /// Start an assembly in a new tab.
     NewAssembly,
     /// Work in a folder: its parts are listed and open as tabs.
@@ -159,6 +161,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::Open,
     Action::Save,
     Action::SaveAs,
+    Action::NewProject,
     Action::NewAssembly,
     Action::OpenFolder,
     Action::CloseTab,
@@ -194,6 +197,7 @@ impl Action {
     fn info(self) -> (&'static str, &'static str) {
         match self {
             Action::New => (icon::FILE_PLUS, "New part"),
+            Action::NewProject => (icon::FOLDER_PLUS, "New project…"),
             Action::NewAssembly => (icon::STACK, "New assembly"),
             Action::OpenFolder => (icon::FOLDER, "Open project folder…"),
             Action::CloseTab => (icon::X, "Close this tab"),
@@ -620,8 +624,17 @@ impl App {
         format!("{name}{}", if self.modified { " •" } else { "" })
     }
 
+    /// Where new projects go unless the person chooses elsewhere: Documents/SprockyCAD.
+    fn projects_home() -> PathBuf {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default();
+        home.join("Documents").join("SprockyCAD")
+    }
+
     /// Save the part on screen where an agent asked, and tell it how that went.
     fn save_for_agent(&mut self, path: PathBuf) -> sprocky_ai::ToolResult {
+        if !path.is_absolute() {
+            return sprocky_ai::ToolResult::failed("There is no project folder to save into. Call `new_project` first.");
+        }
         let response = self.engine.apply(Command::Save { path: path.to_string_lossy().into_owned() });
         match response.error {
             None => {
@@ -913,7 +926,26 @@ impl App {
 
     /// The parts in the project folder, above the feature tree.
     fn project_list(&mut self, ui: &mut egui::Ui) {
-        let Some(folder) = self.project.clone() else { return };
+        let Some(folder) = self.project.clone() else {
+            // No project yet: offer to start or open one, since that is where everything is kept.
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(format!("{}  No project", icon::FOLDER)).size(12.0).color(theme::muted())).on_hover_text("A project is a folder that keeps a design's parts, assemblies and the assistant's notes together.");
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                if ui.add(egui::Button::new(RichText::new(format!("{}  New…", icon::FOLDER_PLUS)).size(12.0))).on_hover_text("Create a folder for a new design").clicked() {
+                    self.pending.push(Action::NewProject);
+                }
+                if ui.add(egui::Button::new(RichText::new("Open…").size(12.0))).on_hover_text("Work in an existing folder").clicked() {
+                    self.pending.push(Action::OpenFolder);
+                }
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            return;
+        };
         if self.now - self.project_listed > 2.0 {
             self.project_listed = self.now;
             let mut files: Vec<PathBuf> = std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
@@ -961,7 +993,7 @@ impl App {
             return match action {
                 Action::Undo => doc.can_undo(),
                 Action::Save | Action::SaveAs => !doc.assembly.parts.is_empty(),
-                Action::New | Action::NewAssembly | Action::Open | Action::OpenFolder | Action::CloseTab | Action::ToggleSplit | Action::ToggleSection | Action::Palette | Action::ToggleChat | Action::ToggleTheme | Action::CycleDisplay | Action::Show(_) | Action::Fit | Action::ViewFront | Action::ViewTop | Action::ViewRight | Action::ViewIso => true,
+                Action::New | Action::NewProject | Action::NewAssembly | Action::Open | Action::OpenFolder | Action::CloseTab | Action::ToggleSplit | Action::ToggleSection | Action::Palette | Action::ToggleChat | Action::ToggleTheme | Action::CycleDisplay | Action::Show(_) | Action::Fit | Action::ViewFront | Action::ViewTop | Action::ViewRight | Action::ViewIso => true,
                 Action::NextTab => self.tabs.len() > 1,
                 _ => false,
             };
@@ -969,7 +1001,7 @@ impl App {
         let sketching = self.sketch.is_some();
         let busy = sketching || self.editing.is_some();
         match action {
-            Action::New | Action::NewAssembly | Action::Open | Action::OpenFolder | Action::CloseTab => !busy,
+            Action::New | Action::NewProject | Action::NewAssembly | Action::Open | Action::OpenFolder | Action::CloseTab => !busy,
             Action::NextTab => !busy && self.tabs.len() > 1,
             Action::ToggleSplit => self.tabs.len() > 1 || self.split,
             Action::ToggleSection => self.section.is_some() || self.last_mesh.is_some(),
@@ -1022,7 +1054,7 @@ impl App {
             }
             Action::Save | Action::SaveAs if self.assembly.is_some() => {
                 let path = match (&self.path, action) {
-                    (Some(p), Action::Save) => Some(p.clone()),
+                    (Some(p), Action::Save) if p.is_absolute() => Some(p.clone()),
                     _ => rfd::FileDialog::new().add_filter("SprockyCAD assembly", &["json"]).set_file_name("assembly.assembly.json").set_directory(self.assembly.as_ref().map(|d| d.folder.clone()).unwrap_or_default()).save_file(),
                 };
                 if let (Some(path), Some(doc)) = (path, &mut self.assembly) {
@@ -1032,7 +1064,7 @@ impl App {
                             self.path = Some(path);
                             self.modified = false;
                             self.project_listed = f64::NEG_INFINITY;
-                            self.toast(ToastKind::Good, "Saved", None);
+                            self.toast(ToastKind::Good, "Saved", self.path.as_ref().map(|p| p.display().to_string()));
                         }
                         Err(e) => self.toast(ToastKind::Bad, e, None),
                     }
@@ -1054,6 +1086,21 @@ impl App {
                     self.open_path(path);
                 }
             }
+            Action::NewProject => {
+                // The name typed in the dialog becomes the project's folder.
+                let start = Self::projects_home();
+                let _ = std::fs::create_dir_all(&start);
+                if let Some(folder) = rfd::FileDialog::new().set_title("New project: choose where it goes and type its name").set_directory(&start).set_file_name("My project").save_file() {
+                    match std::fs::create_dir_all(&folder) {
+                        Ok(()) => {
+                            self.project = Some(folder);
+                            self.project_listed = f64::NEG_INFINITY;
+                            self.toast(ToastKind::Good, "Project created", Some("Parts, assemblies and the assistant's notes for this design are kept in its folder.".into()));
+                        }
+                        Err(e) => self.toast(ToastKind::Bad, format!("Could not create the folder: {e}"), None),
+                    }
+                }
+            }
             Action::OpenFolder => {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                     self.project = Some(folder);
@@ -1072,7 +1119,7 @@ impl App {
             }
             Action::Save | Action::SaveAs => {
                 let path = match (&self.path, action) {
-                    (Some(p), Action::Save) => Some(p.clone()),
+                    (Some(p), Action::Save) if p.is_absolute() => Some(p.clone()),
                     _ => {
                         let mut dialog = rfd::FileDialog::new().add_filter("SprockyCAD part", &["json"]).set_file_name("part.sprocky.json");
                         if let Some(folder) = &self.project {
@@ -1087,7 +1134,7 @@ impl App {
                         self.path = Some(path);
                         self.modified = false;
                         self.project_listed = f64::NEG_INFINITY;
-                        self.toast(ToastKind::Good, "Saved", None);
+                        self.toast(ToastKind::Good, "Saved", self.path.as_ref().map(|p| p.display().to_string()));
                     } else {
                         self.modified = was_modified;
                     }
@@ -3600,6 +3647,30 @@ impl eframe::App for App {
             let clean = |name: &str| name.trim().trim_end_matches(".json").trim_end_matches(".sprocky").chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '-' }).collect::<String>();
             let folder = self.chat.project.clone().filter(|f| !f.as_os_str().is_empty());
             let result = match (ask, folder) {
+                (crate::chat::Ask::NewProject(name), _) => {
+                    let name = clean(&name);
+                    let folder = Self::projects_home().join(&name);
+                    if name.is_empty() {
+                        sprocky_ai::ToolResult::failed("Give the project a name.")
+                    } else if folder.exists() && std::fs::read_dir(&folder).is_ok_and(|mut d| d.next().is_some()) {
+                        // An existing project of that name: carry on in it rather than making a second.
+                        self.project = Some(folder.clone());
+                        self.project_listed = f64::NEG_INFINITY;
+                        sprocky_ai::ToolResult::ok(format!("A project called “{name}” already exists at {}; it is now the open project. Its parts are listed in the left panel; use `inspect_part` to study them.", folder.display()))
+                    } else {
+                        match std::fs::create_dir_all(&folder) {
+                            Ok(()) => {
+                                self.project = Some(folder.clone());
+                                self.project_listed = f64::NEG_INFINITY;
+                                if let Some(doc) = self.assembly.as_mut().filter(|d| d.folder.as_os_str().is_empty()) {
+                                    doc.folder = folder.clone();
+                                }
+                                sprocky_ai::ToolResult::ok(format!("Created the project “{name}” at {}. Parts and assemblies you save now go there.", folder.display()))
+                            }
+                            Err(e) => sprocky_ai::ToolResult::failed(format!("The folder could not be created: {e}")),
+                        }
+                    }
+                }
                 (crate::chat::Ask::LookAtAssembly(args), _) => {
                     let view = serde_json::from_value::<[f64; 3]>(args["view"].clone()).ok();
                     match self.assembly.as_mut().and_then(|doc| Some((doc.picture(view)?, doc.colours()))) {
@@ -3612,7 +3683,7 @@ impl eframe::App for App {
                     if self.assembly.is_none() && reading {
                         sprocky_ai::ToolResult::failed("No assembly is open. Call `assemble` with `add_parts` to start one.")
                     } else if self.assembly.is_none() && folder.is_none() {
-                        sprocky_ai::ToolResult::failed("There is no project folder yet, so there are no saved parts to assemble. Ask the person to choose one with “Open project folder…”, save the parts there, then try again.")
+                        sprocky_ai::ToolResult::failed("There is no project folder yet, so there are no saved parts to assemble. Create one with `new_project`, save the parts there with `save_part`, then try again.")
                     } else {
                         if self.assembly.is_none() {
                             // Start one in a new tab; the part that was on screen keeps its review.
@@ -3629,7 +3700,7 @@ impl eframe::App for App {
                         let saved = match (&outcome, args["save_as"].as_str().map(clean).filter(|n| !n.is_empty())) {
                             (Ok(_), Some(name)) => {
                                 let path = doc.folder.join(format!("{name}.assembly.json"));
-                                Some(doc.save(&path).map(|()| path))
+                                Some(if path.is_absolute() { doc.save(&path).map(|()| path) } else { Err("there is no project folder to save into; call `new_project` first".to_string()) })
                             }
                             _ => None,
                         };
@@ -3656,7 +3727,7 @@ impl eframe::App for App {
                     let path = self.path.clone().expect("checked");
                     self.save_for_agent(path)
                 }
-                (_, None) => sprocky_ai::ToolResult::failed("There is no project folder yet. Ask the person to choose one with “Open project folder…” in the menu (or to save this part somewhere once), then try again."),
+                (_, None) => sprocky_ai::ToolResult::failed("There is no project folder yet. Create one with `new_project` (ask the person for a name if they have not given one), then try again."),
                 (crate::chat::Ask::SavePart(name), Some(folder)) => match name.map(|n| clean(&n)).filter(|n| !n.is_empty()) {
                     Some(name) if self.assembly.is_none() => self.save_for_agent(folder.join(format!("{name}.sprocky.json"))),
                     _ => sprocky_ai::ToolResult::failed("Give a name to save this part under."),

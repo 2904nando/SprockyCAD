@@ -180,6 +180,12 @@ New part (Ctrl/Cmd+N) and the + open a new tab; opening a file uses the
 current tab only if it is empty. Ctrl/Cmd+W closes a tab (asking first if it
 has unsaved changes) and Ctrl+Tab moves to the next.
 
+A project is a folder that keeps one design together: its parts, its
+assemblies, and a `.sprocky` folder with the assistant's notes, knowledge and
+sessions. "New project…" (in the menu, or at the top of the left panel when
+no project is open) creates one, by default under Documents/SprockyCAD; the
+assistant can create one too.
+
 "Open project folder…" in the menu shows that folder's parts above the
 feature tree; clicking one opens it in a tab, and Open and Save start in that
 folder. A project is just a folder of files.

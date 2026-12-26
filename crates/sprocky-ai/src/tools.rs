@@ -51,6 +51,11 @@ pub fn tools(with_look: bool) -> Vec<Tool> {
         schema: json!({"type": "object", "properties": {}}),
     });
     all.push(Tool {
+        name: "new_project",
+        description: "Create a project: a folder that holds the parts, assemblies, notes and knowledge of one design. Call it when there is no project folder yet and the work needs saving (always, for a design of several parts). Ask the person for a name first unless they have given one.",
+        schema: json!({"type": "object", "required": ["name"], "properties": {"name": {"type": "string", "description": "The project's name, e.g. \"Cycloidal gearbox\""}}}),
+    });
+    all.push(Tool {
         name: "new_part",
         description: "Start a new, empty part in its own tab, in the project folder. Use it when a design needs more than one part: one part per call, each built with `apply` and saved with `save_part`. The part you were working on stays open in its tab with its changes waiting for the person's review.",
         schema: json!({"type": "object", "required": ["name"], "properties": {"name": {"type": "string", "description": "A short name for the part, e.g. \"Base plate\". It becomes the file name."}}}),
@@ -198,7 +203,7 @@ pub fn run<K: Kernel>(engine: &mut Engine<K>, reach: Reach, tool: &str, args: &V
             None => ToolResult::failed("There is no solid body yet."),
         },
         // Tabs and the project folder belong to the app. On a file of its own, an agent saves with the `save` command.
-        "new_part" | "save_part" | "assemble" | "inspect_part" | "knowledge" => ToolResult::failed("This works when the SprockyCAD window is open. Here, use the `save` command in `apply`."),
+        "new_project" | "new_part" | "save_part" | "assemble" | "inspect_part" | "knowledge" => ToolResult::failed("This works when the SprockyCAD window is open. Here, use the `save` command in `apply`."),
         // Notes live with the project, which only the app knows.
         "remember" => ToolResult::failed("Notes are kept by the SprockyCAD app; open the project there."),
         // Only the app has anything the person attached.

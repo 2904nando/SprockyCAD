@@ -100,6 +100,7 @@ struct Running {
 
 /// Something only the app can do for an agent: it owns the tabs and the files.
 pub enum Ask {
+    NewProject(String),
     NewPart(String),
     SavePart(Option<String>),
     /// Add parts and mates to the assembly (starting one if need be), or just read it.
@@ -672,6 +673,12 @@ impl Chat {
                 };
                 self.items.push(Item::Info(format!("{}  {title}", icon::FLOPPY_DISK)));
                 self.asks.push((ask, request.reply));
+                return false;
+            }
+            "new_project" => {
+                let name = request.args["name"].as_str().unwrap_or_default().trim().to_string();
+                self.items.push(Item::Info(format!("{}  Started the project “{name}”", icon::FOLDER)));
+                self.asks.push((Ask::NewProject(name), request.reply));
                 return false;
             }
             "inspect_part" => {
