@@ -98,7 +98,7 @@ fn the_mcp_server_speaks_the_protocol() {
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(replies[0]["result"]["serverInfo"]["name"], "sprocky");
     let names: Vec<&str> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["guide", "get_part", "plan", "apply", "print_check", "tabs", "new_project", "new_part", "save_part", "assemble", "inspect_part", "knowledge", "remember", "attachments", "look"]);
+    assert_eq!(names, ["guide", "get_part", "plan", "apply", "print_check", "new_project", "tabs", "new_part", "save_part", "assemble", "inspect_part", "knowledge", "remember", "attachments", "look"]);
     assert!(replies[1]["result"]["tools"].as_array().unwrap().iter().all(|t| t["inputSchema"]["type"] == "object"));
     assert_eq!(replies[2]["result"]["isError"], false);
     assert_eq!(replies[3]["result"]["content"][1]["mimeType"], "image/png");
@@ -346,7 +346,7 @@ fn claude_code_is_started_with_only_the_part_tools_and_its_stream_is_read() {
     let args: Vec<String> = std::fs::read_to_string(dir.join("args")).unwrap().lines().map(str::to_string).collect();
     let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("{flag} missing")) + 1].clone();
     assert_eq!(after("--tools"), "", "none of Claude Code's own tools, unless research is on");
-    assert_eq!(after("--allowedTools"), "mcp__sprocky__guide,mcp__sprocky__get_part,mcp__sprocky__plan,mcp__sprocky__apply,mcp__sprocky__print_check,mcp__sprocky__tabs,mcp__sprocky__new_project,mcp__sprocky__new_part,mcp__sprocky__save_part,mcp__sprocky__assemble,mcp__sprocky__inspect_part,mcp__sprocky__knowledge,mcp__sprocky__remember,mcp__sprocky__attachments,mcp__sprocky__look", "Claude Code may always look at the part and at attached pictures");
+    assert_eq!(after("--allowedTools"), "mcp__sprocky__guide,mcp__sprocky__get_part,mcp__sprocky__plan,mcp__sprocky__apply,mcp__sprocky__print_check,mcp__sprocky__new_project,mcp__sprocky__tabs,mcp__sprocky__new_part,mcp__sprocky__save_part,mcp__sprocky__assemble,mcp__sprocky__inspect_part,mcp__sprocky__knowledge,mcp__sprocky__remember,mcp__sprocky__attachments,mcp__sprocky__look", "Claude Code may always look at the part and at attached pictures");
     assert_eq!((after("--model"), after("--resume")), ("opus".to_string(), "earlier".to_string()));
     assert!(args.contains(&"--strict-mcp-config".to_string()));
     let servers: Value = serde_json::from_str(&after("--mcp-config")).unwrap();
