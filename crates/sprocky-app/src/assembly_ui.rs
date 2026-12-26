@@ -6,7 +6,7 @@ use crate::theme;
 use eframe::egui::{self, Align, Layout, RichText};
 use egui_phosphor::regular as icon;
 use glam::Vec3;
-use sprocky_core::assembly::{self, Anchor, Assembly, Instance, Mate, MateKind, Place, Report, V3};
+use sprocky_core::assembly::{self, Anchor, Assembly, Drive, Instance, Mate, MateKind, Place, Report, V3};
 use sprocky_core::{Command, Engine, RenderMesh};
 use sprocky_occt::OcctKernel;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,8 @@ struct Loaded {
     error: Option<String>,
     /// The largest dimension, for setting new parts down beside the others.
     size: f64,
+    /// Its extent in its own coordinates.
+    extent: (V3, V3),
     /// What an agent is told about the part's shape: its extent, and the holes, shafts and flat faces it can be mated by.
     shape: serde_json::Value,
 }
@@ -44,24 +46,43 @@ pub struct AssemblyDoc {
     undo: Vec<Assembly>,
     /// For each part, the first edge number it has in the combined mesh.
     edge_start: Vec<u32>,
+    /// How far apart the parts are shown, 0 (assembled) to 1. A way of looking at it: nothing is changed.
+    pub explode: f32,
+    /// Where the exploded view is on its way to, while it plays.
+    explode_to: Option<f32>,
+    /// The mechanism moved away from where it was saved: where the parts were, and how far the drive has gone.
+    motion: Option<(Vec<Instance>, f64)>,
+    playing: bool,
+    /// Which way it is playing: 1 towards the end of its range, -1 back.
+    going: f64,
+    /// Why the mechanism stopped short, if it did.
+    blocked: Option<String>,
+    /// What the last check through the whole motion found.
+    swept: Option<Vec<String>>,
+    /// The parts are shown somewhere new since the view was last drawn.
+    pose_changed: bool,
+    /// For a new gear mate: turns of the second part per turn of the first, and whether they turn opposite ways.
+    ratio: f64,
+    opposite: bool,
 }
 
 fn load(path: &Path) -> Loaded {
     let mut engine = Engine::new(OcctKernel);
     let opened = engine.apply(Command::Open { path: path.to_string_lossy().into_owned() });
     if let Some(e) = opened.error {
-        return Loaded { mesh: None, error: Some(e.message), size: 20.0, shape: serde_json::Value::Null };
+        return Loaded { mesh: None, error: Some(e.message), size: 20.0, extent: ([-10.0; 3], [10.0; 3]), shape: serde_json::Value::Null };
     }
+    let extent = opened.state.body.as_ref().map_or(([-10.0; 3], [10.0; 3]), |b| (b.bbox_min, b.bbox_max));
     let size = opened.state.body.map_or(20.0, |b| (0..3).map(|k| b.bbox_max[k] - b.bbox_min[k]).fold(0.0, f64::max));
     match engine.render_mesh((size * 0.0015).clamp(0.01, 0.5)) {
         Some(Ok(mut mesh)) => {
             crate::outline::without_seams(&mut mesh);
             let features: Vec<String> = engine.features().iter().map(|f| format!("{} ({})", f.id, f.kind.type_name())).collect();
             let shape = describe(&mesh, features);
-            Loaded { mesh: Some(mesh), error: None, size, shape }
+            Loaded { mesh: Some(mesh), error: None, size, extent, shape }
         }
-        Some(Err(e)) => Loaded { mesh: None, error: Some(e), size, shape: serde_json::Value::Null },
-        None => Loaded { mesh: None, error: Some("this part has no solid body".into()), size, shape: serde_json::Value::Null },
+        Some(Err(e)) => Loaded { mesh: None, error: Some(e), size, extent, shape: serde_json::Value::Null },
+        None => Loaded { mesh: None, error: Some("this part has no solid body".into()), size, extent, shape: serde_json::Value::Null },
     }
 }
 
@@ -285,7 +306,7 @@ fn offers(a: &Pick, b: &Pick) -> Vec<(&'static str, MateKind)> {
             ("Angle", MateKind::Angle { value: 45.0 }),
         ],
         (false, false) => {
-            let mut all = vec![("Concentric", MateKind::Concentric), ("Parallel", MateKind::Parallel), ("Perpendicular", MateKind::Perpendicular), ("Distance apart", MateKind::Distance { value: 10.0 }), ("Angle", MateKind::Angle { value: 45.0 })];
+            let mut all = vec![("Concentric", MateKind::Concentric), ("Parallel", MateKind::Parallel), ("Perpendicular", MateKind::Perpendicular), ("Distance apart", MateKind::Distance { value: 10.0 }), ("Angle", MateKind::Angle { value: 45.0 }), ("Gear: turn together", MateKind::Gear { ratio: -1.0 }), ("Screw: turn to slide", MateKind::Screw { lead: 2.0 })];
             if !(a.round || b.round) {
                 // Two straight edges: "edge on edge" reads better than "concentric", and is the same thing.
                 all[0].0 = "Edge on edge";
@@ -298,7 +319,7 @@ fn offers(a: &Pick, b: &Pick) -> Vec<(&'static str, MateKind)> {
 
 impl AssemblyDoc {
     pub fn new(folder: PathBuf) -> Self {
-        Self { assembly: Assembly { parts: vec![], mates: vec![] }, folder, loaded: vec![], report: Report { solved: true, freedom: 0, unmet: vec![], invalid: vec![] }, picks: vec![], seen: (None, vec![]), choice: 0, value: 10.0, undo: vec![], edge_start: vec![] }
+        Self { explode: 0.0, explode_to: None, motion: None, playing: false, going: 1.0, blocked: None, swept: None, pose_changed: false, ratio: 1.0, opposite: true, assembly: Assembly::default(), folder, loaded: vec![], report: Report { solved: true, freedom: 0, unmet: vec![], invalid: vec![] }, picks: vec![], seen: (None, vec![]), choice: 0, value: 10.0, undo: vec![], edge_start: vec![] }
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -312,7 +333,187 @@ impl AssemblyDoc {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        std::fs::write(path, serde_json::to_string_pretty(&self.assembly).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        // Saved where the motion starts, wherever it has been played to.
+        let mut resting = self.assembly.clone();
+        if let Some((rest, _)) = &self.motion {
+            resting.parts = rest.clone();
+        }
+        std::fs::write(path, serde_json::to_string_pretty(&resting).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    }
+
+    // --- looking at it apart, and in motion -------------------------------------
+
+    /// The parts where they are shown: where the mates and the motion put them, pulled apart by the exploded view.
+    fn shown(&self) -> Vec<Instance> {
+        let mut parts = self.assembly.parts.clone();
+        if self.explode > 0.0 {
+            let boxes: Vec<(V3, V3)> = self.loaded.iter().map(|l| l.extent).collect();
+            for (part, by) in parts.iter_mut().zip(assembly::exploded(&self.assembly, &boxes, self.explode as f64)) {
+                part.position = [part.position[0] + by[0], part.position[1] + by[1], part.position[2] + by[2]];
+            }
+        }
+        parts
+    }
+
+    /// Put the mechanism back where it was saved. Changes are made from there.
+    pub fn settle_down(&mut self) {
+        if let Some((rest, _)) = self.motion.take() {
+            self.assembly.parts = rest;
+            self.pose_changed = true;
+        }
+        self.playing = false;
+        self.blocked = None;
+    }
+
+    fn before_change(&mut self) {
+        self.settle_down();
+        self.swept = None;
+        self.undo.push(self.assembly.clone());
+    }
+
+    /// How far the drive has gone from where the parts were saved.
+    pub fn driven(&self) -> f64 {
+        self.motion.as_ref().map_or(0.0, |m| m.1)
+    }
+
+    /// Move the mechanism so its drive is at `value` (degrees or mm from where it was saved). Returns how far it got.
+    pub fn move_to(&mut self, value: f64) -> f64 {
+        let Some(drive) = self.assembly.drive else { return 0.0 };
+        let at = self.driven();
+        if (value - at).abs() < 1e-9 {
+            return at;
+        }
+        let rest = self.motion.take().map_or_else(|| self.assembly.parts.clone(), |m| m.0);
+        let moved = assembly::advance(&mut self.assembly, &drive, value - at);
+        self.blocked = moved.blocked;
+        self.motion = Some((rest, at + moved.reached));
+        self.pose_changed = true;
+        at + moved.reached
+    }
+
+    /// Whether the view is in motion and wants drawing again soon.
+    pub fn animating(&self) -> bool {
+        self.playing || self.explode_to.is_some()
+    }
+
+    /// Carry what is playing on by `dt` seconds. Returns whether the parts are now shown somewhere new.
+    pub fn tick(&mut self, dt: f32) -> bool {
+        let dt = dt.clamp(0.0, 0.1);
+        if let Some(target) = self.explode_to {
+            let step = dt / 1.2;
+            self.explode = if (target - self.explode).abs() <= step { target } else { self.explode + step * (target - self.explode).signum() };
+            if self.explode == target {
+                self.explode_to = None;
+            }
+            self.pose_changed = true;
+        }
+        if let (true, Some(drive)) = (self.playing, self.assembly.drive) {
+            let (low, high) = (drive.from.min(drive.to), drive.from.max(drive.to));
+            let range = high - low;
+            if range < 1e-9 {
+                self.playing = false;
+            } else {
+                // The whole range in a few seconds, whatever its size.
+                let seconds = (range / if drive.slide { 40.0 } else { 120.0 }).clamp(2.0, 10.0);
+                let at = self.driven();
+                let mut want = at + self.going * range / seconds * dt as f64;
+                let whole_turns = !drive.slide && (range / 360.0).fract().abs() < 1e-9;
+                let mut turn_back = false;
+                if want > high || want < low {
+                    if whole_turns && self.going > 0.0 && (drive.from - low).abs() < 1e-9 {
+                        // Round and round: one more turn puts everything back where it started, so begin again from there.
+                        self.settle_down();
+                        self.playing = true;
+                        want = low + (want - high);
+                        self.move_to(low);
+                    } else {
+                        want = want.clamp(low, high);
+                        turn_back = true;
+                    }
+                }
+                let got = self.move_to(want);
+                if let Some(why) = self.blocked.take() {
+                    // Where the mechanism binds is the end of its travel: go back. If it cannot move at all, stop and say why.
+                    if (got - at).abs() < 1e-9 {
+                        self.playing = false;
+                        self.blocked = Some(why);
+                    }
+                    turn_back = true;
+                }
+                if turn_back {
+                    self.going = -self.going;
+                }
+                self.pose_changed = true;
+            }
+        }
+        std::mem::take(&mut self.pose_changed)
+    }
+
+    /// Start the mechanism playing through its range.
+    pub fn play(&mut self) {
+        self.playing = self.assembly.drive.is_some();
+        self.going = 1.0;
+    }
+
+    /// Open the exploded view out, or close it, smoothly.
+    pub fn play_explode(&mut self) {
+        self.explode_to = Some(if self.explode > 0.5 { 0.0 } else { 1.0 });
+    }
+
+    /// Run the mechanism through its whole range and say which parts run into each other, and where.
+    pub fn sweep(&mut self, steps: usize) -> serde_json::Value {
+        use serde_json::json;
+        let Some(drive) = self.assembly.drive else { return json!({"error": "There is no drive: say which part moves with `drive` first."}) };
+        self.settle_down();
+        let steps = steps.clamp(2, 720);
+        // For each pair of parts: the positions at which they overlap.
+        let mut hits: Vec<((String, String), Vec<f64>)> = vec![];
+        let mut checked = vec![];
+        let mut blocked = None;
+        for k in 0..=steps {
+            let want = drive.from + (drive.to - drive.from) * k as f64 / steps as f64;
+            let got = self.move_to(want);
+            if let Some(why) = self.blocked.take() {
+                blocked = Some(json!({"at": (got * 100.0).round() / 100.0, "why": why}));
+                break;
+            }
+            checked.push(got);
+            for found in collisions(&self.assembly.parts, &self.loaded) {
+                let pair = (found["parts"][0].as_str().unwrap_or_default().to_string(), found["parts"][1].as_str().unwrap_or_default().to_string());
+                match hits.iter_mut().find(|h| h.0 == pair || (h.0 .1 == pair.0 && h.0 .0 == pair.1)) {
+                    Some(hit) => hit.1.push(got),
+                    None => hits.push((pair, vec![got])),
+                }
+            }
+        }
+        self.settle_down();
+        let unit = if drive.slide { "mm" } else { "°" };
+        let round = |v: f64| (v * 10.0).round() / 10.0;
+        let collisions: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|((a, b), at)| {
+                let throughout = at.len() == checked.len();
+                json!({"parts": [a, b], "throughout": throughout, "first_at": round(at[0]), "last_at": round(at[at.len() - 1]), "positions_overlapping": at.len()})
+            })
+            .collect();
+        self.swept = Some(if hits.is_empty() && blocked.is_none() {
+            vec![format!("{}  Nothing collides from {}{unit} to {}{unit}.", icon::CHECK_CIRCLE, round(drive.from), round(drive.to))]
+        } else {
+            hits.iter()
+                .map(|((a, b), at)| if at.len() == checked.len() { format!("{}  {a} and {b} overlap the whole way.", icon::WARNING) } else { format!("{}  {a} and {b} collide from {}{unit} to {}{unit}.", icon::WARNING, round(at[0]), round(at[at.len() - 1])) })
+                .chain(blocked.iter().map(|b| format!("{}  It binds at {}{unit}: {}.", icon::WARNING, b["at"], b["why"].as_str().unwrap_or_default())))
+                .collect()
+        });
+        json!({"positions_checked": checked.len(), "from": drive.from, "to": drive.to, "unit": unit, "collisions": collisions, "binds": blocked, "note": "Overlap is sampled at each position; contact shallower than 0.15 mm is ignored, so parts that merely touch or roll on each other do not count."})
+    }
+
+    /// Make the thing picked (a round or straight edge) the axis its part is driven about or along.
+    fn drive_from_pick(&mut self, slide: bool) {
+        let Some(Pick { part, place: Place::Axis { at, direction }, .. }) = self.picks.first().cloned() else { return };
+        self.before_change();
+        self.assembly.drive = Some(Drive { part, at, direction, slide, from: 0.0, to: if slide { 20.0 } else { 360.0 } });
+        self.picks.clear();
+        self.going = 1.0;
     }
 
     /// A part file was saved: read it again wherever this assembly uses it. Returns whether it does.
@@ -325,6 +526,7 @@ impl AssemblyDoc {
             }
         }
         if used {
+            self.settle_down();
             self.report = assembly::solve(&mut self.assembly);
         }
         used
@@ -336,6 +538,8 @@ impl AssemblyDoc {
 
     pub fn undo(&mut self) {
         if let Some(before) = self.undo.pop() {
+            self.settle_down();
+            self.swept = None;
             if before.parts.len() != self.assembly.parts.len() || before.parts.iter().zip(&self.assembly.parts).any(|(a, b)| a.file != b.file) {
                 self.loaded = before.parts.iter().map(|p| load(&self.folder.join(&p.file))).collect();
             }
@@ -351,7 +555,7 @@ impl AssemblyDoc {
 
     /// Put a part file into the assembly, set down beside what is already there.
     pub fn add_part(&mut self, file: &Path) {
-        self.undo.push(self.assembly.clone());
+        self.before_change();
         // An assembly started with no folder takes its first part's: that is where it will be saved.
         if self.folder.as_os_str().is_empty() {
             self.folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -370,10 +574,15 @@ impl AssemblyDoc {
     }
 
     fn remove_part(&mut self, index: usize) {
-        self.undo.push(self.assembly.clone());
+        self.before_change();
         self.assembly.parts.remove(index);
         self.loaded.remove(index);
         self.assembly.mates.retain(|m| m.a.part != index && m.b.part != index);
+        match &mut self.assembly.drive {
+            Some(drive) if drive.part == index => self.assembly.drive = None,
+            Some(drive) if drive.part > index => drive.part -= 1,
+            _ => {}
+        }
         for mate in &mut self.assembly.mates {
             for anchor in [&mut mate.a, &mut mate.b] {
                 if anchor.part > index {
@@ -391,7 +600,8 @@ impl AssemblyDoc {
         let mut owner = vec![];
         self.edge_start.clear();
         let mut next_edge = 0u32;
-        for (k, (part, loaded)) in self.assembly.parts.iter().zip(&self.loaded).enumerate() {
+        let shown = self.shown();
+        for (k, (part, loaded)) in shown.iter().zip(&self.loaded).enumerate() {
             self.edge_start.push(next_edge);
             let Some(mesh) = &loaded.mesh else { continue };
             let place = |p: &[f32; 3]| part.point([p[0] as f64, p[1] as f64, p[2] as f64]).map(|v| v as f32);
@@ -414,8 +624,9 @@ impl AssemblyDoc {
     }
 
     fn pick(&mut self, part: usize, at: V3, direction: V3, flat: bool, round: bool) {
-        let Some(instance) = self.assembly.parts.get(part) else { return };
-        // From where it is in the assembly back to the part's own coordinates.
+        let shown = self.shown();
+        let Some(instance) = shown.get(part) else { return };
+        // From where it is shown back to the part's own coordinates.
         let back = conjugate(instance.rotation);
         let at = assembly::rotate(back, [at[0] - instance.position[0], at[1] - instance.position[1], at[2] - instance.position[2]]);
         let direction = assembly::rotate(back, direction);
@@ -464,6 +675,11 @@ impl AssemblyDoc {
     /// If any of it cannot be done, nothing is changed.
     pub fn agent(&mut self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
         use serde_json::{json, Value};
+        let changes = ["add_parts", "mates", "remove_mates", "drive", "move_to", "sweep"].iter().any(|k| !args[*k].is_null()) || args.as_object().is_some_and(|o| o.contains_key("drive"));
+        if changes {
+            // Changes are made from where the mechanism was saved, not from wherever it has been played to.
+            self.settle_down();
+        }
         let (before, loaded) = (self.assembly.clone(), self.loaded.len());
         let mut work = || -> Result<(), String> {
             for name in args["add_parts"].as_array().into_iter().flatten() {
@@ -496,6 +712,28 @@ impl AssemblyDoc {
                 let mate: Mate = serde_json::from_value(mate).map_err(|e| format!("A mate is not in the right form ({e}). Each needs `type`, and `a` and `b` as {{\"part\": name, \"place\": {{\"type\": \"axis\"|\"plane\"|\"point\", ...}}}}."))?;
                 self.assembly.mates.push(mate);
             }
+            if args.as_object().is_some_and(|o| o.contains_key("drive")) {
+                let mut drive = args["drive"].clone();
+                if drive.is_null() {
+                    self.assembly.drive = None;
+                } else {
+                    if let Some(name) = drive["part"].as_str() {
+                        let index = self.assembly.parts.iter().position(|p| p.id.eq_ignore_ascii_case(name)).ok_or_else(|| format!("There is no part “{name}” in the assembly to drive."))?;
+                        drive["part"] = json!(index);
+                    }
+                    // The axis may be given as a place, the way mates give theirs.
+                    for key in ["at", "direction"] {
+                        if drive[key].is_null() && !drive["axis"][key].is_null() {
+                            drive[key] = drive["axis"][key].clone();
+                        }
+                    }
+                    let drive: Drive = serde_json::from_value(drive).map_err(|e| format!("The drive is not in the right form ({e}). It needs {{\"part\": name, \"at\": [x,y,z], \"direction\": [x,y,z]}} in the part's own coordinates, and optionally \"slide\": true, \"from\" and \"to\"."))?;
+                    if self.assembly.parts.get(drive.part).is_none() {
+                        return Err("The drive names a part that is not in the assembly.".into());
+                    }
+                    self.assembly.drive = Some(drive);
+                }
+            }
             Ok::<(), String>(())
         };
         if let Err(why) = work() {
@@ -506,9 +744,35 @@ impl AssemblyDoc {
         if self.assembly != before {
             self.undo.push(before);
         }
-        self.solve();
-        self.picks.clear();
+        if changes {
+            self.solve();
+            self.picks.clear();
+            self.swept = None;
+        }
+        if let Some(apart) = args["explode"].as_f64() {
+            self.explode = apart.clamp(0.0, 1.0) as f32;
+            self.explode_to = None;
+            self.pose_changed = true;
+        }
+        // The whole motion checked for collisions, then the mechanism left where it was asked to be.
+        let swept = match &args["sweep"] {
+            Value::Null | Value::Bool(false) => Value::Null,
+            steps => self.sweep(steps.as_u64().unwrap_or(72) as usize),
+        };
+        let moved = match args["move_to"].as_f64() {
+            Some(_) if self.assembly.drive.is_none() => return Err("There is no drive yet: give `drive` (which part moves, and about or along which axis) before `move_to`.".into()),
+            Some(to) => {
+                let reached = self.move_to(to);
+                json!({"reached": reached, "stopped_because": self.blocked.clone(), "note": "The parts' positions and the collisions below are at this point of the motion; `look` shows it. The file keeps the starting position."})
+            }
+            None => Value::Null,
+        };
         Ok(json!({
+            "drive": self.assembly.drive,
+            "motion_now_at": self.driven(),
+            "moved": moved,
+            "sweep": swept,
+            "shown_exploded": self.explode,
             "every_mate_holds": self.report.solved,
             "ways_parts_can_still_move": self.report.freedom,
             "unmet_mates": self.report.unmet,
@@ -587,7 +851,7 @@ impl AssemblyDoc {
     pub fn accept_offer(&mut self) {
         if let [a, b] = self.picks.clone().as_slice() {
             let (name, kind) = offers(a, b)[0];
-            self.undo.push(self.assembly.clone());
+            self.before_change();
             self.assembly.mates.push(Mate { id: format!("{name} 1"), kind, a: Anchor { part: a.part, place: a.place }, b: Anchor { part: b.part, place: b.place } });
             self.solve();
             self.picks.clear();
@@ -631,7 +895,7 @@ impl AssemblyDoc {
             changed = true;
         }
         if let Some(i) = pin {
-            self.undo.push(self.assembly.clone());
+            self.before_change();
             self.assembly.parts[i].fixed = !self.assembly.parts[i].fixed;
             self.solve();
             changed = true;
@@ -650,22 +914,49 @@ impl AssemblyDoc {
 
         heading(ui, "Mates");
         let mut drop = None;
+        // A value being changed on a mate already made: which, its new kind, and whether the change is just beginning.
+        let mut edit: Option<(usize, MateKind, bool)> = None;
         for (i, mate) in self.assembly.mates.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 let unmet = self.report.unmet.iter().any(|u| u.0 == mate.id) || self.report.invalid.iter().any(|u| u.0 == mate.id);
                 let names = |a: &Anchor| self.assembly.parts.get(a.part).map_or("?", |p| p.id.as_str()).to_string();
-                ui.label(RichText::new(format!("{}  {}", if unmet { icon::WARNING } else { icon::LINK }, mate.id)).color(if unmet { theme::bad() } else { theme::text() })).on_hover_text(format!("{} and {}", names(&mate.a), names(&mate.b)));
+                let glyph = if unmet { icon::WARNING } else if mate.kind.is_coupling() { icon::GEAR } else { icon::LINK };
+                ui.label(RichText::new(format!("{glyph}  {}", mate.id)).color(if unmet { theme::bad() } else { theme::text() })).on_hover_text(format!("{} and {}", names(&mate.a), names(&mate.b)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(4.0);
                     if ui.add(egui::Button::new(RichText::new(icon::X).size(11.0).color(theme::faint())).frame(false)).on_hover_text("Remove this mate").clicked() {
                         drop = Some(i);
                     }
+                    let mut kind = mate.kind;
+                    let field = match &mut kind {
+                        MateKind::Distance { value } => Some(ui.add(egui::DragValue::new(value).speed(0.25).suffix(" mm"))),
+                        MateKind::Angle { value } => Some(ui.add(egui::DragValue::new(value).speed(0.5).suffix("°").range(0.0..=180.0))),
+                        MateKind::Gear { ratio } => Some(ui.add(egui::DragValue::new(ratio).speed(0.01).max_decimals(4).suffix(" : 1")).on_hover_text(format!("Turns of {} for each turn of {}. Negative: they turn opposite ways.", names(&mate.b), names(&mate.a)))),
+                        MateKind::Screw { lead } => Some(ui.add(egui::DragValue::new(lead).speed(0.05).suffix(" mm/turn")).on_hover_text(format!("How far {} slides for each turn of {}.", names(&mate.b), names(&mate.a)))),
+                        _ => None,
+                    };
+                    if let Some(field) = field {
+                        if kind != mate.kind {
+                            edit = Some((i, kind, !(field.dragged() && !field.drag_started())));
+                        }
+                    }
                 });
             });
         }
+        if let Some((i, kind, fresh)) = edit {
+            // One step back per change, not one per pixel dragged.
+            if fresh {
+                self.before_change();
+            } else {
+                self.settle_down();
+            }
+            self.assembly.mates[i].kind = kind;
+            self.solve();
+            changed = true;
+        }
         if let Some(i) = drop {
-            self.undo.push(self.assembly.clone());
+            self.before_change();
             self.assembly.mates.remove(i);
             self.solve();
             changed = true;
@@ -703,11 +994,27 @@ impl AssemblyDoc {
                             ui.add(egui::DragValue::new(&mut self.value).speed(0.5).suffix("°").range(0.0..=180.0).min_size(egui::vec2(96.0, theme::HIT)));
                             *value = self.value;
                         }
+                        MateKind::Gear { ratio } => {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut self.ratio).speed(0.01).max_decimals(4).range(0.0001..=10000.0).min_size(egui::vec2(72.0, theme::HIT)));
+                                ui.label(RichText::new(format!("turns of {} per turn of {}", self.assembly.parts[b.part].id, self.assembly.parts[a.part].id)).size(12.0).color(theme::muted()));
+                            });
+                            ui.checkbox(&mut self.opposite, "They turn opposite ways").on_hover_text("On for two gears in mesh. Off for a belt or chain, a gear inside a ring gear, or parts on one shaft.");
+                            ui.label(RichText::new("For gears: teeth of the first ÷ teeth of the second.").size(11.5).color(theme::faint()));
+                            *ratio = if self.opposite { -self.ratio } else { self.ratio };
+                        }
+                        MateKind::Screw { lead } => {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut self.value).speed(0.05).suffix(" mm").min_size(egui::vec2(72.0, theme::HIT)));
+                                ui.label(RichText::new(format!("{} slides per turn of {}", self.assembly.parts[b.part].id, self.assembly.parts[a.part].id)).size(12.0).color(theme::muted()));
+                            });
+                            *lead = self.value;
+                        }
                         _ => {}
                     }
                     ui.horizontal(|ui| {
                         if ui.add(egui::Button::new(RichText::new(format!("{}  Add mate", icon::CHECK)).color(theme::on_accent())).fill(theme::accent())).clicked() {
-                            self.undo.push(self.assembly.clone());
+                            self.before_change();
                             let count = self.assembly.mates.iter().filter(|m| m.id.starts_with(name)).count();
                             self.assembly.mates.push(Mate { id: format!("{name} {}", count + 1), kind, a: Anchor { part: a.part, place: a.place }, b: Anchor { part: b.part, place: b.place } });
                             self.solve();
@@ -722,6 +1029,25 @@ impl AssemblyDoc {
                     if ui.button("Cancel").clicked() {
                         self.picks.clear();
                     }
+                }
+            });
+        }
+
+        if self.assembly.parts.len() >= 2 {
+            self.motion_ui(ui, &heading, &mut changed);
+            heading(ui, "Exploded view");
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                let opening = self.explode_to.is_some();
+                if ui.add(egui::Button::new(RichText::new(if self.explode > 0.5 { icon::ARROWS_IN } else { icon::ARROWS_OUT }).size(14.0)).min_size(egui::vec2(theme::HIT, theme::HIT))).on_hover_text(if self.explode > 0.5 { "Put it back together" } else { "Pull the parts apart to see how it goes together" }).clicked() && !opening {
+                    self.play_explode();
+                }
+                let mut percent = self.explode * 100.0;
+                ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(60.0);
+                if ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%").custom_formatter(|v, _| format!("{v:.0}"))).changed() {
+                    self.explode = percent / 100.0;
+                    self.explode_to = None;
+                    self.pose_changed = true;
                 }
             });
         }
@@ -743,6 +1069,114 @@ impl AssemblyDoc {
         });
         changed
     }
+
+    /// The mechanism's drive: which part moves, how far, and the controls to play it.
+    fn motion_ui(&mut self, ui: &mut egui::Ui, heading: &dyn Fn(&mut egui::Ui, &str), changed: &mut bool) {
+        heading(ui, "Motion");
+        let note = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
+            });
+        };
+        let Some(mut drive) = self.assembly.drive else {
+            // With one edge picked, offer to drive its part about or along it.
+            match self.picks.as_slice() {
+                [Pick { part, place: Place::Axis { .. }, round, .. }] if !self.assembly.parts[*part].fixed => {
+                    let name = self.assembly.parts[*part].id.clone();
+                    let round = *round;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(8.0);
+                        let turn = ui.button(format!("{}  Turn {name}", icon::ARROW_CLOCKWISE)).on_hover_text(if round { "Turn this part about the centre of the round edge you picked" } else { "Turn this part about the edge you picked" }).clicked();
+                        let slide = ui.button(format!("{}  Slide {name}", icon::ARROWS_HORIZONTAL)).on_hover_text("Slide this part along that line").clicked();
+                        if turn || slide {
+                            self.drive_from_pick(slide);
+                            *changed = true;
+                        }
+                    });
+                }
+                [Pick { part, place: Place::Axis { .. }, .. }] if self.assembly.parts[*part].fixed => note(ui, "That part is fixed. Pick an edge on the part that should move.", theme::faint()),
+                _ => note(ui, "To see it move, click a round edge (or a straight one) on the part that drives the mechanism.", theme::faint()),
+            }
+            return;
+        };
+        let Some(name) = self.assembly.parts.get(drive.part).map(|p| p.id.clone()) else { return };
+        let unit = if drive.slide { " mm" } else { "°" };
+        let mut remove = false;
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(format!("{}  {} {name}", if drive.slide { icon::ARROWS_HORIZONTAL } else { icon::ARROW_CLOCKWISE }, if drive.slide { "Slide" } else { "Turn" }));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.0);
+                remove = ui.add(egui::Button::new(RichText::new(icon::X).size(11.0).color(theme::faint())).frame(false)).on_hover_text("Remove the drive").clicked();
+            });
+        });
+        if remove {
+            self.before_change();
+            self.assembly.drive = None;
+            *changed = true;
+            return;
+        }
+        // Its range.
+        let before = drive;
+        let mut starting = false;
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new("from").size(12.0).color(theme::muted()));
+            let a = ui.add(egui::DragValue::new(&mut drive.from).speed(1.0).suffix(unit));
+            ui.label(RichText::new("to").size(12.0).color(theme::muted()));
+            let b = ui.add(egui::DragValue::new(&mut drive.to).speed(1.0).suffix(unit));
+            starting = !((a.dragged() && !a.drag_started()) || (b.dragged() && !b.drag_started()));
+        });
+        if drive != before {
+            if starting {
+                self.before_change();
+            } else {
+                self.settle_down();
+            }
+            self.assembly.drive = Some(drive);
+            *changed = true;
+        }
+        // Play it, or take it by hand.
+        let (low, high) = (drive.from.min(drive.to), drive.from.max(drive.to));
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            let size = egui::vec2(theme::HIT, theme::HIT);
+            if ui.add(egui::Button::new(RichText::new(if self.playing { icon::PAUSE } else { icon::PLAY }).size(14.0)).min_size(size)).on_hover_text(if self.playing { "Pause" } else { "Play the motion" }).clicked() {
+                self.playing = !self.playing;
+                self.blocked = None;
+                if self.playing && self.driven() >= high - 1e-9 {
+                    self.going = -1.0;
+                }
+                if self.playing && self.driven() <= low + 1e-9 {
+                    self.going = 1.0;
+                    // Start from the beginning of the range.
+                    self.move_to(low);
+                }
+            }
+            if ui.add_enabled(self.motion.is_some(), egui::Button::new(RichText::new(icon::ARROW_COUNTER_CLOCKWISE).size(14.0)).min_size(size)).on_hover_text("Back to where it was saved").clicked() {
+                self.settle_down();
+                self.going = 1.0;
+            }
+            let mut at = self.driven();
+            ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(50.0);
+            if high > low && ui.add(egui::Slider::new(&mut at, low..=high).suffix(unit).custom_formatter(move |v, _| if drive.slide { format!("{v:.1}") } else { format!("{v:.0}") })).changed() {
+                self.playing = false;
+                self.move_to(at);
+            }
+        });
+        if let Some(why) = self.blocked.clone() {
+            note(ui, &format!("{}  {why}.", icon::WARNING), theme::bad());
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            if ui.button(format!("{}  Check for collisions", icon::INTERSECT)).on_hover_text("Run the whole motion and list the parts that run into each other, and where").clicked() {
+                self.sweep(72);
+            }
+        });
+        for line in self.swept.clone().unwrap_or_default() {
+            note(ui, &line, if line.starts_with(icon::CHECK_CIRCLE) { theme::good() } else { theme::bad() });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -757,6 +1191,83 @@ mod tests {
         let path = dir.join(name);
         assert!(engine.apply(Command::Save { path: path.to_string_lossy().into_owned() }).ok);
         path
+    }
+
+    #[test]
+    fn a_mechanism_is_driven_checked_and_shown_apart() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("sprocky-motion-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        part_file(&dir, "plate.sprocky.json", &[
+            r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[0,0],"max":[60,40]},"holes":[{"type":"circle","center":[20,15],"radius":5}]}]}}"#,
+            r#"{"cmd":"add","feature":{"id":"e","type":"extrude","sketch":"s","extent":{"type":"blind","distance":10},"op":"add"}}"#,
+        ]);
+        part_file(&dir, "pin.sprocky.json", &[
+            r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"circle","center":[0,0],"radius":4}}]}}"#,
+            r#"{"cmd":"add","feature":{"id":"e","type":"extrude","sketch":"s","extent":{"type":"blind","distance":30},"op":"add"}}"#,
+        ]);
+        let mut doc = AssemblyDoc::new(dir.clone());
+        let hole = json!({"type": "axis", "at": [20, 15, 0], "direction": [0, 0, 1]});
+        let shaft = json!({"type": "axis", "at": [0, 0, 0], "direction": [0, 0, 1]});
+        // The pin in its hole, set to slide along it; moving before there is a drive is refused.
+        assert!(doc.agent(&json!({"add_parts": ["plate", "pin"], "move_to": 5})).unwrap_err().contains("no drive"));
+        let made = doc
+            .agent(&json!({"add_parts": ["plate", "pin"], "mates": [{"type": "concentric", "a": {"part": "plate", "place": hole}, "b": {"part": "pin", "place": shaft}}],
+                "drive": {"part": "pin", "axis": shaft, "slide": true, "from": 0, "to": 40}}))
+            .unwrap();
+        assert_eq!(made["drive"]["part"], 1, "{made}");
+        let rest = doc.assembly.parts[1].position;
+
+        // Moved to a point of its travel: the result and the view are there; the file still holds the start.
+        let moved = doc.agent(&json!({"move_to": 12})).unwrap();
+        assert_eq!((moved["moved"]["reached"].as_f64(), moved["motion_now_at"].as_f64()), (Some(12.0), Some(12.0)), "{moved}");
+        assert!((doc.assembly.parts[1].position[2] - rest[2] - 12.0).abs() < 1e-6);
+        let file = dir.join("slide.assembly.json");
+        doc.save(&file).unwrap();
+        let saved = AssemblyDoc::open(&file).unwrap();
+        assert!((saved.assembly.parts[1].position[2] - rest[2]).abs() < 1e-6 && saved.assembly.drive == doc.assembly.drive);
+        // Reading the assembly leaves it where it was put; changing it starts from the saved position again.
+        assert_eq!(doc.agent(&json!({})).unwrap()["motion_now_at"], 12.0);
+
+        // Played by the clock it runs to the end of its range and comes back.
+        doc.settle_down();
+        doc.playing = true;
+        let mut furthest: f64 = 0.0;
+        for _ in 0..50 {
+            assert!(doc.tick(0.1), "each tick shows the parts somewhere new");
+            furthest = furthest.max(doc.driven());
+        }
+        assert!((furthest - 40.0).abs() < 1e-6 && doc.driven() < 39.0 && doc.playing && doc.blocked.is_none(), "{furthest} {}", doc.driven());
+
+        // A 4 mm pin in a 5 mm hole touches nothing the whole way.
+        let clear = doc.agent(&json!({"sweep": 20})).unwrap();
+        assert_eq!((clear["sweep"]["positions_checked"].as_u64(), clear["sweep"]["collisions"].as_array().map(Vec::len)), (Some(21), Some(0)), "{clear}");
+        assert_eq!(doc.driven(), 0.0, "and it is back where it started");
+        // Set to slide sideways instead, it runs into the plate's wall part of the way along, and the check says where.
+        let crash = doc.agent(&json!({"remove_mates": ["concentric 1"], "drive": {"part": "pin", "at": [0, 0, 0], "direction": [1, 0, 0], "slide": true, "from": 0, "to": 30}, "sweep": 30})).unwrap();
+        let hit = &crash["sweep"]["collisions"][0];
+        assert_eq!((hit["parts"][0].as_str(), hit["throughout"].as_bool()), (Some("plate"), Some(false)), "{crash}");
+        assert!(hit["first_at"].as_f64().unwrap() > 0.5 && doc.swept.as_ref().unwrap()[0].contains("collide from"), "{crash}");
+
+        // Shown apart, the parts are drawn further from each other; where they really are does not change.
+        let together = doc.merged().0.unwrap().positions;
+        let parts = doc.assembly.parts.clone();
+        assert_eq!(doc.agent(&json!({"explode": 1})).unwrap()["shown_exploded"], 1.0);
+        let apart = doc.merged().0.unwrap().positions;
+        let widest = |p: &Vec<[f32; 3]>| p.iter().map(|q| Vec3::from(*q).length()).fold(0.0, f32::max);
+        assert!(widest(&apart) > widest(&together) + 5.0 && doc.assembly.parts == parts);
+        // Its animation closes it again.
+        doc.play_explode();
+        while doc.animating() {
+            doc.tick(0.1);
+        }
+        assert_eq!(doc.explode, 0.0);
+        // A gear mate is made the same way as any other, and removing the driven part removes the drive.
+        doc.agent(&json!({"mates": [{"id": "mesh", "type": "gear", "ratio": -0.5, "a": {"part": "plate", "place": hole}, "b": {"part": "pin", "place": shaft}}]})).unwrap();
+        assert!(matches!(doc.assembly.mates.last().unwrap().kind, MateKind::Gear { ratio } if ratio == -0.5));
+        doc.remove_part(1);
+        assert!(doc.assembly.drive.is_none() && doc.assembly.mates.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

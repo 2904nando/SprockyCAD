@@ -38,6 +38,8 @@ pub enum Action {
     ToggleSplit,
     /// Cut the view open with a plane to see inside.
     ToggleSection,
+    /// Pull an assembly's parts apart to show how it goes together, or put it back.
+    ToggleExplode,
     ExportStl,
     ExportStep,
     Undo,
@@ -168,6 +170,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::NextTab,
     Action::ToggleSplit,
     Action::ToggleSection,
+    Action::ToggleExplode,
     Action::ExportStl,
     Action::ExportStep,
 ];
@@ -204,6 +207,7 @@ impl Action {
             Action::NextTab => (icon::ARROW_RIGHT, "Next tab"),
             Action::ToggleSplit => (icon::SQUARES_FOUR, "Tabs side by side"),
             Action::ToggleSection => (icon::SQUARE_HALF, "Section view"),
+            Action::ToggleExplode => (icon::ARROWS_OUT, "Exploded view"),
             Action::Open => (icon::FOLDER_OPEN, "Open…"),
             Action::Save => (icon::FLOPPY_DISK, "Save"),
             Action::SaveAs => (icon::FLOPPY_DISK, "Save as…"),
@@ -422,6 +426,8 @@ pub struct App {
     next_doc: u64,
     /// The tab on screen is an assembly, not a part.
     assembly: Option<crate::assembly_ui::AssemblyDoc>,
+    /// The assembly was drawn in a new pose without making its faces and edges pickable there yet.
+    pose_stale: bool,
     /// The open tabs are shown side by side.
     split: bool,
     /// The view is cut open by a plane.
@@ -528,6 +534,7 @@ impl App {
             doc_id: 0,
             next_doc: 1,
             assembly: None,
+            pose_stale: false,
             split: false,
             section: None,
             agent_acting: false,
@@ -559,8 +566,26 @@ impl App {
         }
     }
 
+    /// Draw the assembly's parts where they now are, while they are moving: quicker than making them pickable each frame.
+    fn pose_assembly(&mut self) {
+        let Some(doc) = &mut self.assembly else { return };
+        let (mesh, _) = doc.merged();
+        if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
+            scene.set_mesh(&render.device, mesh.as_ref(), &self.faces.triangle_face, &[]);
+            self.camera.scene = scene.bounds.unwrap_or((Vec3::ZERO, 100.0));
+        }
+        self.hover_face = None;
+        self.selected_face = None;
+        self.hover_edge = None;
+        self.selected_edges.clear();
+        self.last_mesh = mesh;
+        self.pose_stale = true;
+        self.scene_dirty = true;
+    }
+
     /// Show the assembly on screen: every part where its mates put it.
     fn refresh_assembly(&mut self) {
+        self.pose_stale = false;
         let Some(doc) = &mut self.assembly else { return };
         let (mesh, owner) = doc.merged();
         self.faces = mesh.as_ref().map(|m| FaceMap::build_with(m, &owner)).unwrap_or_default();
@@ -1067,6 +1092,7 @@ impl App {
             return match action {
                 Action::Undo => doc.can_undo(),
                 Action::Save | Action::SaveAs => !doc.assembly.parts.is_empty(),
+                Action::ToggleExplode => doc.assembly.parts.len() > 1,
                 Action::New | Action::NewProject | Action::NewAssembly | Action::Open | Action::OpenFolder | Action::CloseTab | Action::ToggleSplit | Action::ToggleSection | Action::Palette | Action::ToggleChat | Action::ToggleTheme | Action::CycleDisplay | Action::Show(_) | Action::Fit | Action::ViewFront | Action::ViewTop | Action::ViewRight | Action::ViewIso => true,
                 Action::NextTab => self.tabs.len() > 1,
                 _ => false,
@@ -1079,6 +1105,7 @@ impl App {
             Action::NextTab => !busy && self.tabs.len() > 1,
             Action::ToggleSplit => self.tabs.len() > 1 || self.split,
             Action::ToggleSection => self.section.is_some() || self.last_mesh.is_some(),
+            Action::ToggleExplode => false,
             Action::Save | Action::SaveAs => !busy && !self.engine.features().is_empty(),
             Action::ExportStl | Action::ExportStep => !busy && self.has_body(),
             Action::Undo => match &self.sketch {
@@ -1184,6 +1211,11 @@ impl App {
             Action::CloseTab => self.close_tab(self.active_tab()),
             Action::NextTab => self.switch_tab((self.active_tab() + 1) % self.tabs.len()),
             Action::ToggleSplit => self.split = !self.split,
+            Action::ToggleExplode => {
+                if let Some(doc) = &mut self.assembly {
+                    doc.play_explode();
+                }
+            }
             Action::ToggleSection => {
                 self.section = match self.section {
                     Some(_) => None,
@@ -1985,7 +2017,21 @@ impl App {
         self.project_list(ui);
         if let Some(doc) = &mut self.assembly {
             let parts = doc.assembly.parts.len();
-            if doc.ui(ui) {
+            // The lists of parts and mates can outgrow the window.
+            let drawn = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| doc.ui(ui)).inner;
+            // What plays (the mechanism, the exploded view) moves on with the clock.
+            let moved = doc.tick(ui.input(|i| i.stable_dt));
+            let playing = doc.animating();
+            if playing {
+                ui.ctx().request_repaint();
+            }
+            if moved && !drawn {
+                self.pose_assembly();
+            } else if self.pose_stale && !playing && !ui.input(|i| i.pointer.any_down()) {
+                // It has come to rest: make its faces and edges pickable where they now are.
+                self.refresh_mesh();
+            }
+            if drawn {
                 self.modified = true;
                 let grew = self.assembly.as_ref().is_some_and(|d| d.assembly.parts.len() != parts);
                 self.refresh_mesh();
@@ -3067,10 +3113,10 @@ if open == Some(true) {
         let mut y = area.bottom() + 8.0;
         // The size the buttons above came out at, so the style buttons match them.
         let mut size = egui::vec2(theme::HIT, theme::HIT);
-        for action in [Action::Fit, Action::ViewIso, Action::NormalTo, Action::ToggleProjection, Action::ToggleSection, Action::CycleDisplay] {
+        for action in [Action::Fit, Action::ViewIso, Action::NormalTo, Action::ToggleProjection, Action::ToggleSection, Action::ToggleExplode, Action::CycleDisplay] {
             let slot = Rect::from_min_size(Pos2::new(rect.right() - 58.0 - theme::HIT / 2.0, y), egui::vec2(theme::HIT, theme::HIT));
             let (glyph, name) = action.info();
-            let active = action == Action::ToggleProjection && !self.camera.orthographic;
+            let active = (action == Action::ToggleProjection && !self.camera.orthographic) || (action == Action::ToggleExplode && self.assembly.as_ref().is_some_and(|d| d.explode > 0.0));
             let tip = match action.shortcut() {
                 Some(s) => format!("{name}  ({})", ui.ctx().format_shortcut(&s)),
                 None => name.to_string(),
@@ -3416,6 +3462,53 @@ if open == Some(true) {
                 self.fit(Some(iso_rotation()));
                 self.assembly_demo = true;
             }
+            "motion" | "moving" | "exploded" => {
+                // A crank, a rod and a slider on a base: a mechanism to set in motion and to pull apart.
+                let dir = std::env::temp_dir().join("sprocky-motion-demo");
+                let _ = std::fs::create_dir_all(&dir);
+                let part = |name: &str, outline: &str, depth: f64| {
+                    let mut engine = Engine::new(OcctKernel);
+                    engine.apply(serde_json::from_str(&format!(r#"{{"cmd":"add","feature":{{"id":"s","type":"sketch","plane":"xy","profiles":[{outline}]}}}}"#)).expect("valid"));
+                    engine.apply(serde_json::from_str(&format!(r#"{{"cmd":"add","feature":{{"id":"e","type":"extrude","sketch":"s","extent":{{"type":"blind","distance":{depth}}},"op":"add"}}}}"#)).expect("valid"));
+                    engine.apply(Command::Save { path: dir.join(format!("{name}.sprocky.json")).to_string_lossy().into_owned() });
+                };
+                part("base", r#"{"outer":{"type":"rect","min":[0,0],"max":[120,60]},"holes":[{"type":"circle","center":[20,30],"radius":4}]}"#, 8.0);
+                part("crank", r#"{"outer":{"type":"circle","center":[0,0],"radius":16},"holes":[{"type":"circle","center":[0,0],"radius":4},{"type":"circle","center":[10,0],"radius":3}]}"#, 6.0);
+                part("rod", r#"{"outer":{"type":"rect","min":[0,-5],"max":[50,5]},"holes":[{"type":"circle","center":[5,0],"radius":3},{"type":"circle","center":[45,0],"radius":3}]}"#, 5.0);
+                part("slider", r#"{"outer":{"type":"rect","min":[-10,-8],"max":[10,8]},"holes":[{"type":"circle","center":[0,0],"radius":3}]}"#, 8.0);
+                self.project = Some(dir.clone());
+                self.run(Action::NewAssembly);
+                if let Some(doc) = &mut self.assembly {
+                    let axis = |x: f64, y: f64| serde_json::json!({"type": "axis", "at": [x, y, 0], "direction": [0, 0, 1]});
+                    let face = |z: f64, up: f64| serde_json::json!({"type": "plane", "at": [1, 1, z], "normal": [0, 0, up]});
+                    let mate = |kind: &str, a: (&str, serde_json::Value), b: (&str, serde_json::Value)| serde_json::json!({"type": kind, "a": {"part": a.0, "place": a.1}, "b": {"part": b.0, "place": b.1}});
+                    let made = doc.agent(&serde_json::json!({"add_parts": ["base", "crank", "rod", "slider"], "mates": [
+                        mate("concentric", ("base", axis(20.0, 30.0)), ("crank", axis(0.0, 0.0))),
+                        mate("coincident", ("base", face(8.0, 1.0)), ("crank", serde_json::json!({"type": "plane", "at": [12, 8, 0], "normal": [0, 0, -1]}))),
+                        mate("concentric", ("crank", axis(10.0, 0.0)), ("rod", axis(5.0, 0.0))),
+                        mate("coincident", ("crank", serde_json::json!({"type": "plane", "at": [0, 10, 6], "normal": [0, 0, 1]})), ("rod", face(0.0, -1.0))),
+                        mate("concentric", ("rod", axis(45.0, 0.0)), ("slider", axis(0.0, 0.0))),
+                        mate("coincident", ("rod", face(5.0, 1.0)), ("slider", serde_json::json!({"type": "plane", "at": [8, 6, 0], "normal": [0, 0, -1]}))),
+                        mate("coincident", ("base", serde_json::json!({"type": "axis", "at": [20, 30, 19], "direction": [1, 0, 0]})), ("slider", serde_json::json!({"type": "point", "at": [0, 0, 0]}))),
+                        mate("parallel", ("base", serde_json::json!({"type": "plane", "at": [0, 0, 0], "normal": [0, 1, 0]})), ("slider", serde_json::json!({"type": "plane", "at": [0, 8, 0], "normal": [0, 1, 0]}))),
+                    ], "drive": {"part": "crank", "at": [0, 0, 0], "direction": [0, 0, 1], "from": 0, "to": 360}}));
+                    if let Err(why) = &made {
+                        eprintln!("motion demo: {why}");
+                    }
+                    match name {
+                        "motion" => {
+                            doc.move_to(70.0);
+                        }
+                        "moving" => doc.play(),
+                        _ => doc.explode = 1.0,
+                    }
+                }
+                self.modified = false;
+                // The panel's lower sections are what this picture is for: leave the project's file list out of it.
+                self.project = None;
+                self.refresh_mesh();
+                self.fit(Some(iso_rotation()));
+            }
             "split" => {
                 // Three parts open, each drawn once so it has a picture, then shown side by side.
                 self.split_demo = 1;
@@ -3720,9 +3813,22 @@ impl eframe::App for App {
                 agents.changed |= drawn.changed;
                 agents.select = drawn.select.or(agents.select.take());
                 agents.open = drawn.open;
+                agents.keep_all = drawn.keep_all;
             });
         }
+        if agents.keep_all {
+            // Keep what is waiting in every other tab, each in its own part.
+            for doc in self.tabs.iter_mut().flatten() {
+                if let Some(review) = doc.review.take() {
+                    review.keep(&mut doc.engine);
+                    doc.review_base = None;
+                }
+            }
+            self.review_base = None;
+            self.refresh_mesh();
+        }
         self.chat.other_reviews = self.tabs.iter().flatten().filter(|d| d.review.is_some()).count();
+        self.chat.other_changes = self.tabs.iter().flatten().filter_map(|d| d.review.as_ref()).map(|r| r.changes()).sum();
         // What an agent asked of the app itself: a new tab, a save.
         self.agent_acting = true;
         for (ask, reply) in std::mem::take(&mut self.chat.asks) {
@@ -3793,7 +3899,9 @@ impl eframe::App for App {
                     }
                 }
                 (crate::chat::Ask::Assemble(args), folder) => {
-                    let reading = args.as_object().is_none_or(|o| o.is_empty());
+                    // Looking at it (apart, or at a point of its motion) changes nothing in the file.
+                    let reading = args.as_object().is_none_or(|o| o.keys().all(|k| ["explode", "move_to", "sweep", "assembly"].contains(&k.as_str())));
+                    let viewing = reading && args.as_object().is_some_and(|o| !o.is_empty());
                     if self.assembly.is_none() && reading {
                         sprocky_ai::ToolResult::failed("No assembly is open. Call `assemble` with `add_parts` to start one.")
                     } else if self.assembly.is_none() && folder.is_none() {
@@ -3851,6 +3959,8 @@ impl eframe::App for App {
                             self.modified = true;
                             self.refresh_mesh();
                             self.fit(Some(iso_rotation()));
+                        } else if viewing {
+                            self.refresh_mesh();
                         }
                         match (outcome, saved) {
                             (Err(why), _) => sprocky_ai::ToolResult::failed(why),

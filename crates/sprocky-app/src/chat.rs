@@ -125,6 +125,20 @@ pub struct Outcome {
     pub select: Option<String>,
     /// Part files dropped on the window, to open in tabs.
     pub open: Vec<std::path::PathBuf>,
+    /// Keep the changes waiting for review in the other tabs too.
+    pub keep_all: bool,
+}
+
+impl Review {
+    pub fn changes(&self) -> usize {
+        self.changes
+    }
+
+    /// Keep these changes in the part they were made to: from now on one undo takes them all back.
+    pub fn keep<K: Kernel>(self, engine: &mut Engine<K>) -> usize {
+        engine.squash_undo(self.checkpoint);
+        self.changes
+    }
 }
 
 pub struct Chat {
@@ -135,6 +149,8 @@ pub struct Chat {
     pub asks: Vec<(Ask, Sender<ToolResult>)>,
     /// How many other tabs have changes waiting for review.
     pub other_reviews: usize,
+    /// How many changes those tabs hold between them.
+    pub other_changes: usize,
     /// What is on screen and which tabs are open, in words, for the agent.
     pub workspace: String,
     /// The tab on screen is an assembly: part tools do not apply to it.
@@ -208,6 +224,7 @@ impl Chat {
             active_doc: 0,
             asks: vec![],
             other_reviews: 0,
+            other_changes: 0,
             workspace: String::new(),
             in_assembly: false,
             project: None,
@@ -1039,6 +1056,13 @@ impl Chat {
         let mut outcome = Outcome::default();
         self.take_dropped(ui.ctx(), &mut outcome);
         egui::Panel::top("assistant head").frame(egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 10, top: 10, bottom: 8 })).show(ui, |ui| self.header(ui));
+        if (self.review.is_some() || self.other_reviews > 0) && !self.show_settings && !self.show_history {
+            egui::Panel::top("assistant keep all").frame(egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 8 })).show(ui, |ui| {
+                let (changed, keep_all) = self.keep_all_bar(ui, engine, busy);
+                outcome.changed |= changed;
+                outcome.keep_all = keep_all;
+            });
+        }
         egui::Panel::bottom("assistant foot").frame(egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 10 })).show(ui, |ui| {
             outcome.changed |= self.footer(ui, engine, busy);
         });
@@ -1401,6 +1425,37 @@ impl Chat {
             ui.label(RichText::new("Agents you run yourself (Claude Code, Claude Desktop and others) can work on the open part too: add `sprocky mcp` to them as an MCP server.").size(11.5).color(theme::muted()));
         });
         ui.add_space(8.0);
+    }
+
+    /// Everything waiting for review, in this tab and the others, and one button to keep it all.
+    /// Returns whether the part on screen changed, and whether the other tabs' changes are to be kept too.
+    fn keep_all_bar<K: Kernel>(&mut self, ui: &mut egui::Ui, engine: &mut Engine<K>, busy: bool) -> (bool, bool) {
+        let here = self.review.as_ref().map_or(0, |r| r.changes);
+        let (changes, tabs) = (here + self.other_changes, self.other_reviews + self.review.is_some() as usize);
+        let mut pressed = false;
+        egui::Frame::new().fill(theme::accent_wash()).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let what = if tabs > 1 { format!("{} in {tabs} tabs to review", count(changes, "change")) } else if self.review.is_some() { format!("{} to review", count(changes, "change")) } else { format!("{} to review in another tab", count(changes, "change")) };
+                ui.label(RichText::new(what).color(theme::text()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let ready = self.running.is_none() && !busy;
+                    let tip = if self.running.is_some() { "Stop the assistant first, or wait for it to finish" } else if busy { "Finish your own edit first" } else { "" };
+                    let keep = ui.add_enabled(ready, egui::Button::new(RichText::new(format!("{}  Keep all", icon::CHECKS)).color(theme::on_accent())).fill(theme::good()));
+                    pressed = keep.on_hover_text(if tabs > 1 { "Keep every change the assistant made, in every tab. Each part can still undo its own." } else { "Keep every change the assistant made. One undo takes them back." }).on_disabled_hover_text(tip).clicked();
+                });
+            });
+        });
+        if !pressed {
+            return (false, false);
+        }
+        let others = self.other_reviews > 0;
+        let total = changes;
+        // The part on screen is kept here; the app keeps the others, which it holds.
+        if let Some(review) = self.review.take() {
+            review.keep(engine);
+        }
+        self.items.push(Item::Info(if tabs > 1 { format!("Kept {} in {tabs} tabs. Each part undoes its own in one step.", count(total, "change")) } else { format!("Kept {}. One undo takes them all back.", count(total, "change")) }));
+        (false, others)
     }
 
     /// The review bar and the message box. Returns whether the model changed.
@@ -1970,6 +2025,20 @@ mod tests {
         assert!(engine.features().is_empty() && chat.history.len() == 1 && chat.running.is_some());
         run_to_end(&mut chat, &mut engine);
         link::close();
+    }
+
+    #[test]
+    fn changes_waiting_in_another_tab_are_kept_there() {
+        let (mut chat, mut first, mut second) = (chat(), Engine::new(OcctKernel), Engine::new(OcctKernel));
+        assert!(call(&mut chat, &mut first, "chat", "apply", json!({"commands": plate()})).0.ok);
+        // The tab is put aside with its changes still waiting; the assistant goes on in another.
+        let waiting = chat.take_review().expect("changes to review");
+        assert!(call(&mut chat, &mut second, "chat", "apply", json!({"commands": plate()})).0.ok);
+        assert_eq!((waiting.changes(), chat.review.as_ref().map(|r| r.changes())), (4, Some(4)));
+        // Kept from wherever the person is, they become one undo step in the part they were made to.
+        assert_eq!(waiting.keep(&mut first), 4);
+        first.apply(sprocky_core::Command::Undo);
+        assert!(first.features().is_empty() && second.features().len() == 4);
     }
 
     #[test]

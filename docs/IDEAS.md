@@ -65,3 +65,13 @@ show each other.
 Ghost preview, measure and the hole tool are each small and make every
 session better. Stable references comes next because assemblies and reliable
 AI edits both stand on it. Real installers before telling many people.
+
+## Later: simulation beyond motion
+
+Motion today is kinematic: parts go where their mates and couplings say. The steps after it, in order:
+
+1. **Materials and mass**: a material per part (density first), giving mass, centre of gravity and inertia. Needed by everything below.
+2. **Forces along the motion**: with masses and a driving torque or speed, the loads at each joint through the cycle.
+3. **Stress analysis (FEA)**: a volume mesher and a linear solver as an optional add-on, not in the core build, showing stress and deflection as a heatmap on the part.
+4. **The assistant in the loop**: parts are lists of commands, so the assistant can read a stress result, change a wall or add a rib, and run it again until it meets a target.
+5. **Organic shapes (topology optimisation)**: the result is a mesh, not sketches and extrudes, so it needs a mesh-body feature or a way to rebuild smooth surfaces from it.
