@@ -143,6 +143,11 @@ pub struct Chat {
     pub project: Option<std::path::PathBuf>,
     /// The file this session is saved to, once it has something in it.
     session_file: Option<std::path::PathBuf>,
+    /// What the session looked like when it was last written, and when: it is written again whenever it differs.
+    saved_mark: (usize, usize, usize),
+    saved_at: Option<std::time::Instant>,
+    /// Where notes and sessions were kept a moment ago, to notice the project changing.
+    memory_at: Option<std::path::PathBuf>,
     show_history: bool,
     /// Tint what the changes under review added and cut away.
     pub show_changes: bool,
@@ -207,6 +212,9 @@ impl Chat {
             in_assembly: false,
             project: None,
             session_file: None,
+            saved_mark: (0, 0, 0),
+            saved_at: None,
+            memory_at: None,
             show_history: false,
             selection: None,
             with_selection: true,
@@ -254,6 +262,9 @@ impl Chat {
     }
 
     pub fn close(&mut self) {
+        if self.mark() != self.saved_mark {
+            self.save_session(false);
+        }
         if let Some(run) = &self.running {
             run.stop.store(true, Ordering::Relaxed);
         }
@@ -414,9 +425,35 @@ impl Chat {
         (!text.is_empty()).then(|| format!("(About this project, before the person's message. Review what bears on the request before asking them anything.\n{text})"))
     }
 
+    /// A fingerprint of the conversation: it changes with every message, step and streamed word.
+    fn mark(&self) -> (usize, usize, usize) {
+        let last = match self.items.last() {
+            Some(Item::User { text, .. } | Item::Assistant(text) | Item::Error(text) | Item::Info(text) | Item::Note { text, .. }) => text.len(),
+            Some(Item::Step(step)) => step.title.len() + step.detail.len() + step.ok as usize,
+            _ => 0,
+        };
+        (self.items.len(), self.history.len(), last)
+    }
+
+    /// Keep the session's file in step with the conversation while it goes on, so that nothing
+    /// depends on a turn ending well or on the app being closed properly.
+    fn keep_session(&mut self) {
+        if self.mark() == self.saved_mark {
+            return;
+        }
+        // While words stream in, about once a second is enough.
+        if self.running.is_some() && self.saved_at.is_some_and(|at| at.elapsed().as_millis() < 1000) {
+            return;
+        }
+        self.save_session(false);
+    }
+
     /// Write the conversation so far to the project, so it can be read or carried on later.
-    fn save_session(&mut self) {
-        if self.history.is_empty() || std::env::var_os("SPROCKY_DEMO").is_some() {
+    /// `closed` marks it finished: it stays in the history, but is not the one brought back when the project is opened.
+    fn save_session(&mut self, closed: bool) {
+        self.saved_mark = self.mark();
+        self.saved_at = Some(std::time::Instant::now());
+        if !self.items.iter().any(|i| matches!(i, Item::User { .. })) || std::env::var_os("SPROCKY_DEMO").is_some() {
             return;
         }
         let Some(dir) = self.memory_dir().map(|d| d.join("sessions")) else { return };
@@ -432,26 +469,41 @@ impl Chat {
                 Item::Step(step) if step.checkpoint.is_some() || !step.ok => Some(("step", format!("{}{}{}", if step.ok { "" } else { "Failed: " }, step.title, if step.detail.is_empty() { String::new() } else { format!(" · {}", step.detail) }))),
                 Item::Note { text, .. } => Some(("note", text.clone())),
                 Item::Error(text) => Some(("error", text.clone())),
+                // Steps of a session that was brought back.
+                Item::Info(text) if text.starts_with(icon::CHECK) => Some(("step", text.trim_start_matches(icon::CHECK).trim().to_string())),
                 _ => None,
             })
             .collect();
         // Pictures are left out: they are large, and the files they came from are still on disk.
         let history: Vec<Msg> = self.history.iter().map(|m| Msg { assistant: m.assistant, parts: m.parts.iter().map(|p| if matches!(p, Part::Image { .. }) { Part::Text("(a picture was attached here)".into()) } else { p.clone() }).collect() }).collect();
         let title = self.items.iter().find_map(|i| if let Item::User { text, .. } = i { Some(short(text, 70)) } else { None }).unwrap_or_else(|| "Session".into());
-        let saved = json!({"title": title, "updated": now, "provider": self.provider().name, "model": self.model(), "claude_session": self.session, "log": log, "history": history});
-        let _ = std::fs::write(file, serde_json::to_string(&saved).unwrap_or_default());
+        let saved = json!({"title": title, "updated": now, "closed": closed, "provider": self.provider().name, "model": self.model(), "claude_session": self.session, "log": log, "history": history});
+        write_whole(&file, &serde_json::to_string(&saved).unwrap_or_default());
+        // The same conversation as plain text beside it, for reading outside the app.
+        let mut page = format!("# {title}\n");
+        for (who, text) in &log {
+            page.push_str(&match *who {
+                "user" => format!("\n## You\n\n{text}\n"),
+                "assistant" => format!("\n## Assistant\n\n{text}\n"),
+                "step" => format!("- {text}\n"),
+                "note" => format!("\n> Note from you: {text}\n"),
+                _ => format!("\n> Problem: {text}\n"),
+            });
+        }
+        write_whole(&file.with_extension("md"), &page);
     }
 
-    /// Past sessions of this project, newest first: (file, title, when).
-    fn sessions(&self) -> Vec<(std::path::PathBuf, String, u64)> {
+    /// Sessions of this project, newest first: (file, title, when, closed).
+    fn sessions(&self) -> Vec<(std::path::PathBuf, String, u64, bool)> {
         let Some(dir) = self.memory_dir().map(|d| d.join("sessions")) else { return vec![] };
         let mut all: Vec<_> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
             .filter_map(|entry| {
                 let saved: Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).ok()?).ok()?;
-                Some((entry.path(), saved["title"].as_str()?.to_string(), saved["updated"].as_u64().unwrap_or(0)))
+                Some((entry.path(), saved["title"].as_str()?.to_string(), saved["updated"].as_u64().unwrap_or(0), saved["closed"].as_bool().unwrap_or(false)))
             })
             .collect();
         all.sort_by_key(|s| std::cmp::Reverse(s.2));
@@ -460,7 +512,13 @@ impl Chat {
 
     /// Bring a past session back, to read or to carry on from.
     fn load_session(&mut self, file: &std::path::Path) {
+        self.read_session(file, "This is an earlier session. Send a message to carry on from it.");
+    }
+
+    fn read_session(&mut self, file: &std::path::Path, say: &str) {
         let Some(saved) = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
+        // What is on screen is already in its own file.
+        self.save_session(false);
         self.new_chat();
         self.items = saved["log"]
             .as_array()
@@ -478,10 +536,57 @@ impl Chat {
             })
             .collect();
         self.history = serde_json::from_value(saved["history"].clone()).unwrap_or_default();
+        // Cut off mid-answer (the app was closed, or it crashed): say what had been done, so the
+        // assistant knows where things stand and the exchange can go on.
+        if self.history.last().is_some_and(|m| !m.assistant) {
+            let since = self.items.iter().rposition(|i| matches!(i, Item::User { .. })).map_or(0, |i| i + 1);
+            let done: Vec<String> = self.items[since..].iter().filter_map(|i| if let Item::Assistant(t) | Item::Info(t) = i { Some(t.clone()) } else { None }).collect();
+            self.history.push(Msg { assistant: true, parts: vec![Part::Text(format!("(This answer was interrupted before it finished. Check the state of the files before relying on it. Up to then:\n{})", if done.is_empty() { "nothing had been done.".into() } else { done.join("\n") }))] });
+        }
         self.session = saved["claude_session"].as_str().map(str::to_string);
         self.session_file = Some(file.to_path_buf());
-        self.items.push(Item::Info("This is an earlier session. Send a message to carry on from it.".into()));
+        self.items.push(Item::Info(say.into()));
         self.show_history = false;
+        // Reading a session is not a change to it.
+        self.saved_mark = self.mark();
+    }
+
+    /// Finish this session and start an empty one. Nothing is thrown away: it stays in the project's history.
+    fn start_new_session(&mut self) {
+        self.save_session(true);
+        self.new_chat();
+    }
+
+    /// Notice the project changing, so that the conversation is always kept with the project it is about,
+    /// and opening a project brings back the conversation that was going on in it.
+    fn follow_project(&mut self) {
+        let here = self.memory_dir();
+        if here == self.memory_at || std::env::var_os("SPROCKY_DEMO").is_some() {
+            return;
+        }
+        let was = std::mem::replace(&mut self.memory_at, here.clone());
+        let talking = self.items.iter().any(|i| matches!(i, Item::User { .. }));
+        let in_project = self.project.as_ref().is_some_and(|f| !f.as_os_str().is_empty());
+        let waiting = self.sessions().into_iter().find(|s| !s.3);
+        // The assistant is at work (it may have made this project itself), or the talk so far belongs to
+        // no project yet and none is waiting here: the conversation comes along.
+        if talking && (self.running.is_some() || (in_project && waiting.is_none() && was.is_some_and(|w| !w.ends_with(".sprocky")))) {
+            if let (Some(old), Some(dir)) = (self.session_file.take(), here) {
+                self.session_file = old.file_name().map(|name| dir.join("sessions").join(name));
+                self.save_session(false);
+                if self.session_file.as_ref().is_some_and(|new| new.exists() && *new != old) {
+                    let _ = std::fs::remove_file(old.with_extension("md"));
+                    let _ = std::fs::remove_file(old);
+                }
+            }
+            return;
+        }
+        // Otherwise what was on screen stays with where it was written, and this project's own conversation comes back.
+        self.save_session(false);
+        self.new_chat();
+        if let (true, Some((file, ..))) = (in_project, waiting) {
+            self.read_session(&file, "Your last session in this project. Send a message to carry on, or press + for a new one.");
+        }
     }
 
     fn history_ui(&mut self, ui: &mut egui::Ui) {
@@ -508,20 +613,21 @@ impl Chat {
             ui.label(RichText::new(format!("{}  {title}", icon::FILE_TEXT)).color(theme::text())).on_hover_text(format!("{first}\n{}", file.display()));
         }
         ui.add_space(10.0);
-        ui.label(RichText::new("Earlier sessions").size(12.0).color(theme::muted()));
+        ui.label(RichText::new("Sessions").size(12.0).color(theme::muted()));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let sessions = self.sessions();
         if sessions.is_empty() {
             ui.label(RichText::new("None yet for this project.").size(12.5).color(theme::faint()));
         }
         let mut open = None;
-        for (file, title, when) in &sessions {
+        for (file, title, when, _) in &sessions {
             let ago = match now.saturating_sub(*when) {
                 s if s < 3600 => format!("{} min ago", (s / 60).max(1)),
                 s if s < 86_400 => format!("{} h ago", s / 3600),
                 s => format!("{} days ago", s / 86_400),
             };
             let here = self.session_file.as_ref() == Some(file);
+            let ago = if here { format!("{ago} · on screen") } else { ago };
             let row = ui.add(egui::Button::new(RichText::new(format!("{title}\n{ago}")).size(12.5).color(if here { theme::accent() } else { theme::text() })).wrap().min_size(egui::vec2(ui.available_width(), theme::HIT)));
             if row.clicked() && self.running.is_none() {
                 open = Some(file.clone());
@@ -529,6 +635,9 @@ impl Chat {
         }
         if let Some(file) = open {
             self.load_session(&file);
+        }
+        if let Some(dir) = self.memory_dir().filter(|_| !sessions.is_empty()) {
+            ui.label(RichText::new(format!("Written as you go to {}, each also as a text file you can read.", dir.join("sessions").display())).size(11.0).color(theme::faint()));
         }
         ui.add_space(8.0);
     }
@@ -549,6 +658,7 @@ impl Chat {
                 self.model_list = None;
             }
         }
+        self.follow_project();
         let mut ended = None;
         let mut save = false;
         if let Some(run) = &self.running {
@@ -595,7 +705,9 @@ impl Chat {
             }
         }
         if save {
-            self.save_session();
+            self.save_session(false);
+        } else {
+            self.keep_session();
         }
         outcome
     }
@@ -1060,8 +1172,8 @@ impl Chat {
                     self.show_settings = !self.show_settings;
                     self.key_input.clear();
                 }
-                if ui.add_enabled(self.running.is_none(), small(icon::PLUS, false)).on_hover_text("New chat").clicked() {
-                    self.new_chat();
+                if ui.add_enabled(self.running.is_none(), small(icon::PLUS, false)).on_hover_text("New session. This one stays in the project's history.").clicked() {
+                    self.start_new_session();
                 }
                 if self.provider().kind == Kind::ClaudeCode {
                     let tip = if self.settings.research { "Research is on: the assistant may search and read the web for datasheets, standards and formulas, and keeps what it uses in the project's knowledge folder. Web pages are read as information only." } else { "Research is off. Turn on to let the assistant search and read the web (through your Claude Code)." };
@@ -1156,6 +1268,13 @@ impl Chat {
             if ui.add(egui::Button::new(RichText::new(example).color(theme::text())).wrap().min_size(egui::vec2(ui.available_width(), theme::HIT))).clicked() {
                 self.input = example.to_string();
                 self.focus_input = true;
+            }
+        }
+        let earlier = self.sessions().len();
+        if earlier > 0 {
+            ui.add_space(8.0);
+            if ui.add(egui::Button::new(RichText::new(format!("{}  {} kept for this project", icon::CLOCK_COUNTER_CLOCKWISE, count(earlier, "earlier session"))).size(12.5).color(theme::muted())).frame(false)).clicked() {
+                self.show_history = true;
             }
         }
         if let Some(error) = &self.link_error {
@@ -1602,6 +1721,15 @@ fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
+/// Write a file so that it is never found half-written: beside it first, then moved into place.
+fn write_whole(file: &std::path::Path, text: &str) {
+    let part = file.with_extension("part");
+    if std::fs::write(&part, text).is_ok() && std::fs::rename(&part, file).is_err() {
+        let _ = std::fs::write(file, text);
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
 fn short(text: &str, most: usize) -> String {
     if text.chars().count() <= most {
         text.to_string()
@@ -1845,6 +1973,78 @@ mod tests {
     }
 
     #[test]
+    fn a_session_is_never_lost() {
+        std::env::remove_var("SPROCKY_DEMO");
+        let (mut chat, mut engine) = (chat(), Engine::new(OcctKernel));
+        let home = std::env::temp_dir().join(format!("sprocky-session-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (first, second) = (home.join("Gearbox"), home.join("Clamp"));
+        chat.project = Some(first.clone());
+        chat.pump(&mut engine, false);
+
+        // The message is on disk as soon as it is sent, before any answer: closing the app now loses nothing.
+        chat.items.push(Item::User { text: "Make the housing".into(), images: 0, history_at: 0 });
+        chat.history.push(Msg::user("Make the housing"));
+        chat.pump(&mut engine, false);
+        let file = chat.session_file.clone().expect("written at once");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Make the housing"));
+        // It follows the answer as it grows, and there is a plain-text copy to read.
+        chat.items.push(Item::Assistant("The housing is 80 mm".into()));
+        chat.pump(&mut engine, false);
+        assert!(std::fs::read_to_string(file.with_extension("md")).unwrap().contains("## Assistant\n\nThe housing is 80 mm"));
+        assert!(!file.with_extension("part").exists());
+
+        // The app is closed mid-answer and opened again on the project: the conversation is back, and can go on.
+        let mut again = self::chat();
+        again.project = Some(first.clone());
+        again.pump(&mut engine, false);
+        assert!(matches!(&again.items[1], Item::Assistant(t) if t.contains("80 mm")), "brought back on opening");
+        assert!(matches!(again.items.last(), Some(Item::Info(t)) if t.starts_with("Your last session")));
+        assert_eq!(again.session_file.as_ref(), Some(&file));
+        assert!(again.history.last().unwrap().assistant, "the cut-off answer is closed, so the exchange can continue");
+        // Only looking at it wrote nothing new.
+        assert_eq!(again.sessions().len(), 1);
+        // Carrying on keeps everything that was there, steps included.
+        again.items.insert(2, Item::Info(format!("{}  Housing body", icon::CHECK)));
+        again.items.push(Item::User { text: "Add the flange".into(), images: 0, history_at: 2 });
+        again.pump(&mut engine, false);
+        let kept = std::fs::read_to_string(&file).unwrap();
+        assert!(kept.contains("Make the housing") && kept.contains(r#"["step","Housing body"]"#) && kept.contains("Add the flange"));
+
+        // + finishes it and starts an empty one; it stays listed, and is no longer the one brought back.
+        again.start_new_session();
+        assert!(again.items.is_empty() && again.session_file.is_none());
+        assert_eq!(again.sessions().iter().map(|s| s.3).collect::<Vec<_>>(), [true]);
+        let mut third = self::chat();
+        third.project = Some(first.clone());
+        third.pump(&mut engine, false);
+        assert!(third.items.is_empty() && third.sessions().len() == 1);
+
+        // A conversation begun before there was a project moves into the project made for it.
+        let mut fresh = self::chat();
+        fresh.project = None;
+        fresh.pump(&mut engine, false);
+        fresh.new_chat();
+        fresh.items.push(Item::User { text: "Design a clamp".into(), images: 0, history_at: 0 });
+        fresh.pump(&mut engine, false);
+        let unfiled = fresh.session_file.clone().unwrap();
+        assert!(unfiled.exists() && !unfiled.starts_with(&home));
+        fresh.project = Some(second.clone());
+        fresh.pump(&mut engine, false);
+        assert!(fresh.session_file.as_ref().unwrap().starts_with(second.join(".sprocky/sessions")) && !unfiled.exists());
+        assert_eq!(fresh.sessions()[0].1, "Design a clamp");
+
+        // Going to another project leaves it there and shows that project's own.
+        fresh.project = Some(first.clone());
+        fresh.pump(&mut engine, false);
+        assert!(fresh.items.is_empty(), "the gearbox's last session was finished");
+        fresh.project = Some(second.clone());
+        fresh.pump(&mut engine, false);
+        assert!(matches!(&fresh.items[0], Item::User { text, .. } if text == "Design a clamp"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn notes_and_sessions_are_kept_with_the_project() {
         let (mut chat, mut engine) = (chat(), Engine::new(OcctKernel));
         let folder = std::env::temp_dir().join(format!("sprocky-memory-test-{}", std::process::id()));
@@ -1859,7 +2059,7 @@ mod tests {
         chat.items = vec![Item::User { text: "Make the bracket".into(), images: 1, history_at: 0 }, Item::Assistant("Done: **60 mm** wide.".into())];
         chat.history = vec![Msg { assistant: false, parts: vec![Part::Text("Make the bracket".into()), Part::Image { mime: "image/png".into(), data: "AAAA".into() }] }, Msg { assistant: true, parts: vec![Part::Text("Done: **60 mm** wide.".into())] }];
         std::env::remove_var("SPROCKY_DEMO");
-        chat.save_session();
+        chat.save_session(false);
         let listed = chat.sessions();
         assert_eq!((listed.len(), listed[0].1.as_str()), (1, "Make the bracket"));
         assert!(!std::fs::read_to_string(&listed[0].0).unwrap().contains("AAAA"));
@@ -1869,7 +2069,7 @@ mod tests {
         assert!(matches!(&chat.items[1], Item::Assistant(t) if t.contains("60 mm")));
         assert_eq!((chat.history.len(), chat.session_file.as_ref()), (2, Some(&listed[0].0)));
         // Saving again updates the same file instead of making a second.
-        chat.save_session();
+        chat.save_session(false);
         assert_eq!(chat.sessions().len(), 1);
 
         // Research goes in the knowledge folder, and can be listed and read back.
