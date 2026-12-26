@@ -13,7 +13,7 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 serde.workspace = true
 serde_json.workspace = true
-eframe = { version = "0.38", default-features = false, features = ["wgpu", "x11", "wayland", "default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "x11", "wayland", "default_fonts", "clipboard"] }
 egui-phosphor = "0.15"
 glam = "0.34"
 bytemuck = { version = "1", features = ["derive"] }
