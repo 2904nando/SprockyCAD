@@ -9,6 +9,8 @@ through the same few tools:
 | `get_part` | The part as it is: every feature in full, plus the body's volume, size and centre of mass. |
 | `plan` | The agent says which building blocks it will make the part from. Shown as a checklist. |
 | `apply` | Runs modelling commands in order; stops at the first that fails. A failed command changes nothing. |
+| `tabs` | List the open tabs and the project's other files; bring one on screen; close one. |
+| `new_project` | Create a project folder for a new design. |
 | `new_part`, `save_part` | Start a new part in its own tab in the project folder; save the part on screen. |
 | `assemble` | Put saved parts together in an assembly and mate them; with no arguments, read the assembly. |
 | `inspect_part` | Everything about a saved part: full feature definitions, size, volume, every hole and shaft, flat faces, hole patterns, and the peaks of its outline (lobes, teeth, corners). |
@@ -43,6 +45,12 @@ Ctrl/Cmd+J, closes and reopens it, and the app remembers which you left it.
   surface that was added green and surface laid bare by a cut red, against
   the part as it was before the assistant started. "Hide colours" shows the
   part as it will be.
+- **Working in what exists.** Every message tells the assistant what is on
+  screen and which tabs are open. To change a part or assembly it brings the
+  existing one on screen and changes that; it is told not to rebuild things
+  under new names. An assembly that has a file is saved after each change the
+  assistant makes to it, and open assemblies pick up a part as soon as it is
+  saved.
 - **Several parts.** When a design needs more than one part, the assistant
   starts each in its own tab, saves them into the project folder and puts
   them together in an assembly. Each tab keeps its own changes to review; a

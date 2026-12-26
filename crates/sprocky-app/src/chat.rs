@@ -100,6 +100,8 @@ struct Running {
 
 /// Something only the app can do for an agent: it owns the tabs and the files.
 pub enum Ask {
+    /// List the tabs, or open or close one.
+    Tabs(Value),
     NewProject(String),
     NewPart(String),
     SavePart(Option<String>),
@@ -133,6 +135,8 @@ pub struct Chat {
     pub asks: Vec<(Ask, Sender<ToolResult>)>,
     /// How many other tabs have changes waiting for review.
     pub other_reviews: usize,
+    /// What is on screen and which tabs are open, in words, for the agent.
+    pub workspace: String,
     /// The tab on screen is an assembly: part tools do not apply to it.
     pub in_assembly: bool,
     /// The folder of the project being worked on. Its `.sprocky` folder keeps the notes and past sessions.
@@ -199,6 +203,7 @@ impl Chat {
             active_doc: 0,
             asks: vec![],
             other_reviews: 0,
+            workspace: String::new(),
             in_assembly: false,
             project: None,
             session_file: None,
@@ -675,6 +680,13 @@ impl Chat {
                 self.asks.push((ask, request.reply));
                 return false;
             }
+            "tabs" => {
+                if let Some(name) = request.args["open"].as_str().or(request.args["close"].as_str()) {
+                    self.items.push(Item::Info(format!("{}  {} “{}”", icon::STACK, if request.args["open"].is_string() { "Opened" } else { "Closed" }, name.trim())));
+                }
+                self.asks.push((Ask::Tabs(request.args.clone()), request.reply));
+                return false;
+            }
             "new_project" => {
                 let name = request.args["name"].as_str().unwrap_or_default().trim().to_string();
                 self.items.push(Item::Info(format!("{}  Started the project “{name}”", icon::FOLDER)));
@@ -783,6 +795,9 @@ impl Chat {
             if let Some(overview) = self.project_overview() {
                 parts.push(Part::Text(overview));
             }
+        }
+        if !self.workspace.is_empty() {
+            parts.push(Part::Text(format!("({})", self.workspace)));
         }
         parts.push(Part::Text(text.clone()));
         // "Make this bigger" needs to know what "this" is.

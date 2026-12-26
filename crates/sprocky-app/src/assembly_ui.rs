@@ -314,6 +314,21 @@ impl AssemblyDoc {
         std::fs::write(path, serde_json::to_string_pretty(&self.assembly).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
     }
 
+    /// A part file was saved: read it again wherever this assembly uses it. Returns whether it does.
+    pub fn part_saved(&mut self, file: &Path) -> bool {
+        let mut used = false;
+        for (part, loaded) in self.assembly.parts.iter().zip(&mut self.loaded) {
+            if self.folder.join(&part.file) == file {
+                *loaded = load(file);
+                used = true;
+            }
+        }
+        if used {
+            self.report = assembly::solve(&mut self.assembly);
+        }
+        used
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

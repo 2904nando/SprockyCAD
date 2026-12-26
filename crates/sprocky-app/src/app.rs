@@ -426,6 +426,10 @@ pub struct App {
     split: bool,
     /// The view is cut open by a plane.
     section: Option<Section>,
+    /// The assistant itself is moving between tabs, which it may do while it works.
+    agent_acting: bool,
+    /// The tab the tab row last scrolled into view.
+    tab_shown: usize,
     assembly_demo: bool,
     /// Steps of the side-by-side picture for the documentation still to do.
     split_demo: u8,
@@ -526,6 +530,8 @@ impl App {
             assembly: None,
             split: false,
             section: None,
+            agent_acting: false,
+            tab_shown: usize::MAX,
             split_demo: 0,
             assembly_demo: false,
         }
@@ -624,6 +630,51 @@ impl App {
         format!("{name}{}", if self.modified { " •" } else { "" })
     }
 
+    /// Each tab's name, whether it is an assembly, unsaved changes, and changes waiting for review; the one on screen last in the tuple.
+    fn tab_facts(&self) -> Vec<(String, bool, bool, bool, bool)> {
+        self.tabs
+            .iter()
+            .map(|tab| match tab {
+                Some(doc) => (if doc.assembly.is_some() && doc.path.is_none() { "New assembly".to_string() } else { tab_title(&doc.path) }, doc.assembly.is_some(), doc.modified, doc.review.is_some(), false),
+                None => (if self.assembly.is_some() && self.path.is_none() { "New assembly".to_string() } else { tab_title(&self.path) }, self.assembly.is_some(), self.modified, self.chat.reviewing(), true),
+            })
+            .collect()
+    }
+
+    /// Bring a tab or a project file on screen by name, for an agent. Says what happened.
+    fn open_by_name(&mut self, name: &str) -> Result<String, String> {
+        let wanted = name.trim().trim_end_matches(".json").trim_end_matches(".sprocky").trim_end_matches(".assembly");
+        let facts = self.tab_facts();
+        if let Some(index) = facts.iter().position(|f| f.0.eq_ignore_ascii_case(wanted)) {
+            if !facts[index].4 {
+                self.switch_tab(index);
+            }
+            return Ok(format!("“{}” is on screen.", facts[index].0));
+        }
+        let folder = self.chat.project.clone().filter(|f| !f.as_os_str().is_empty()).ok_or("There is no project folder, and no tab of that name.")?;
+        let file = [format!("{wanted}.sprocky.json"), format!("{wanted}.assembly.json")].into_iter().map(|f| folder.join(f)).find(|p| p.exists());
+        let Some(file) = file else {
+            let have: Vec<String> = std::fs::read_dir(&folder).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(".json")).map(|n| tab_title(&Some(PathBuf::from(n)))).collect();
+            return Err(format!("There is no part or assembly called “{wanted}”. The project has: {}.", have.join(", ")));
+        };
+        self.open_path(file.clone());
+        if self.path.as_ref() == Some(&file) {
+            Ok(format!("Opened “{wanted}” from the project; it is on screen."))
+        } else {
+            Err(format!("“{wanted}” could not be opened."))
+        }
+    }
+
+    /// A part was saved: every open assembly that uses it shows the new shape.
+    fn part_saved(&mut self, file: &std::path::Path) {
+        for doc in self.tabs.iter_mut().flatten().filter_map(|d| d.assembly.as_mut()) {
+            doc.part_saved(file);
+        }
+        if self.assembly.as_mut().is_some_and(|doc| doc.part_saved(file)) {
+            self.refresh_mesh();
+        }
+    }
+
     /// Where new projects go unless the person chooses elsewhere: Documents/SprockyCAD.
     fn projects_home() -> PathBuf {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default();
@@ -639,6 +690,7 @@ impl App {
         match response.error {
             None => {
                 let name = tab_title(&Some(path.clone()));
+                self.part_saved(&path);
                 self.path = Some(path);
                 self.modified = false;
                 self.project_listed = f64::NEG_INFINITY;
@@ -658,7 +710,7 @@ impl App {
     fn held_here(&self) -> Option<&'static str> {
         if self.sketch.is_some() || self.editing.is_some() {
             Some("Finish or cancel what you are editing first.")
-        } else if self.chat.working() {
+        } else if self.chat.working() && !self.agent_acting {
             Some("The assistant is still working on this part. Stop it, or wait.")
         } else {
             None
@@ -835,33 +887,50 @@ impl App {
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let active = self.active_tab();
         let (mut go, mut close) = (None, None);
+        let jump = std::mem::replace(&mut self.tab_shown, active) != active;
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (i, tab) in self.tabs.iter().enumerate() {
-                let (path, modified, together) = match tab {
-                    Some(doc) => (&doc.path, doc.modified, doc.assembly.is_some()),
-                    None => (&self.path, self.modified, self.assembly.is_some()),
-                };
-                let on = i == active;
-                let title = if together && path.is_none() { "New assembly".to_string() } else { tab_title(path) };
-                let text = RichText::new(format!("{}  {}{}", if together { icon::STACK } else { icon::CUBE }, title, if modified { "  •" } else { "" })).size(12.5).color(if on { theme::text() } else { theme::muted() });
-                let button = ui.add(egui::Button::new(text).fill(if on { theme::viewport() } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if on { theme::border() } else { Color32::TRANSPARENT })).min_size(egui::vec2(0.0, 24.0)));
-                let button = button.on_hover_text(path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Not saved yet".into()));
-                if button.clicked() {
-                    go = Some(i);
+            // "Side by side" keeps its place at the right; the tabs scroll in what is left.
+            let side = if self.tabs.len() > 1 || self.split { 118.0 } else { 0.0 };
+            let room = (ui.available_width() - side).max(60.0);
+            let over = ui.rect_contains_pointer(ui.max_rect());
+            egui::ScrollArea::horizontal().max_width(room).auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                // An ordinary mouse wheel scrolls the tabs sideways.
+                let wheel = ui.input(|i| i.smooth_scroll_delta);
+                if over && wheel.y != 0.0 && wheel.x == 0.0 {
+                    ui.scroll_with_delta(egui::vec2(wheel.y, 0.0));
                 }
-                if button.middle_clicked() || ui.add(egui::Button::new(RichText::new(icon::X).size(10.0).color(theme::faint())).frame(false)).on_hover_text("Close").clicked() {
-                    close = Some(i);
-                }
-                ui.add_space(4.0);
-            }
-            if ui.add(egui::Button::new(RichText::new(icon::PLUS).size(13.0).color(theme::muted())).frame(false)).on_hover_text("New part in a new tab").clicked() {
-                self.pending.push(Action::New);
-            }
-            if ui.add(egui::Button::new(RichText::new(format!("{}  Assembly", icon::STACK)).size(12.0).color(theme::muted())).frame(false)).on_hover_text("New assembly: put parts together with mates").clicked() {
-                self.pending.push(Action::NewAssembly);
-            }
-            if self.tabs.len() > 1 || self.split {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (i, tab) in self.tabs.iter().enumerate() {
+                        let (path, modified, together) = match tab {
+                            Some(doc) => (&doc.path, doc.modified, doc.assembly.is_some()),
+                            None => (&self.path, self.modified, self.assembly.is_some()),
+                        };
+                        let on = i == active;
+                        let title = if together && path.is_none() { "New assembly".to_string() } else { tab_title(path) };
+                        let text = RichText::new(format!("{}  {}{}", if together { icon::STACK } else { icon::CUBE }, title, if modified { "  •" } else { "" })).size(12.5).color(if on { theme::text() } else { theme::muted() });
+                        let button = ui.add(egui::Button::new(text).fill(if on { theme::viewport() } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if on { theme::border() } else { Color32::TRANSPARENT })).min_size(egui::vec2(0.0, 24.0)));
+                        if on && jump {
+                            button.scroll_to_me(Some(Align::Center));
+                        }
+                        let button = button.on_hover_text(path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Not saved yet".into()));
+                        if button.clicked() {
+                            go = Some(i);
+                        }
+                        if button.middle_clicked() || ui.add(egui::Button::new(RichText::new(icon::X).size(10.0).color(theme::faint())).frame(false)).on_hover_text("Close").clicked() {
+                            close = Some(i);
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if ui.add(egui::Button::new(RichText::new(icon::PLUS).size(13.0).color(theme::muted())).frame(false)).on_hover_text("New part in a new tab").clicked() {
+                        self.pending.push(Action::New);
+                    }
+                    if ui.add(egui::Button::new(RichText::new(format!("{}  Assembly", icon::STACK)).size(12.0).color(theme::muted())).frame(false)).on_hover_text("New assembly: put parts together with mates").clicked() {
+                        self.pending.push(Action::NewAssembly);
+                    }
+                });
+            });
+            if side > 0.0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let text = RichText::new(format!("{}  Side by side", icon::SQUARES_FOUR)).size(12.0).color(if self.split { theme::accent() } else { theme::muted() });
                     if ui.add(egui::Button::new(text).frame(false)).on_hover_text("Show the open tabs next to each other. Click one to work in it.").clicked() {
@@ -1131,6 +1200,7 @@ impl App {
                 if let Some(path) = path {
                     let was_modified = self.modified;
                     if self.exec(Command::Save { path: path.to_string_lossy().into_owned() }) {
+                        self.part_saved(&path);
                         self.path = Some(path);
                         self.modified = false;
                         self.project_listed = f64::NEG_INFINITY;
@@ -3626,6 +3696,12 @@ impl eframe::App for App {
             doc.follow_selection(&self.faces, &self.edges, self.selected_face, &self.selected_edges);
         }
         self.chat.in_assembly = self.assembly.is_some();
+        {
+            let facts = self.tab_facts();
+            let on_screen = facts.iter().find(|f| f.4).map(|f| format!("“{}” ({})", f.0, if f.1 { "an assembly" } else { "a part" })).unwrap_or_default();
+            let others: Vec<String> = facts.iter().filter(|f| !f.4).map(|f| format!("{}{}", f.0, if f.1 { " (assembly)" } else { "" })).collect();
+            self.chat.workspace = format!("On screen now: {on_screen}. {}", if others.is_empty() { "No other tabs are open.".to_string() } else { format!("Other open tabs: {}.", others.join(", ")) });
+        }
         let busy = self.sketch.is_some() || self.editing.is_some();
         self.chat.selection = self.selection_for_assistant();
         // Notes and sessions belong to the project: its folder, or the folder of the part on screen.
@@ -3643,10 +3719,43 @@ impl eframe::App for App {
         }
         self.chat.other_reviews = self.tabs.iter().flatten().filter(|d| d.review.is_some()).count();
         // What an agent asked of the app itself: a new tab, a save.
+        self.agent_acting = true;
         for (ask, reply) in std::mem::take(&mut self.chat.asks) {
             let clean = |name: &str| name.trim().trim_end_matches(".json").trim_end_matches(".sprocky").chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '-' }).collect::<String>();
             let folder = self.chat.project.clone().filter(|f| !f.as_os_str().is_empty());
             let result = match (ask, folder) {
+                (crate::chat::Ask::Tabs(args), folder) => {
+                    let done = if let Some(name) = args["open"].as_str() {
+                        self.open_by_name(name)
+                    } else if let Some(name) = args["close"].as_str() {
+                        let facts = self.tab_facts();
+                        match facts.iter().position(|f| f.0.eq_ignore_ascii_case(name.trim())) {
+                            None => Err(format!("No tab is called “{}”.", name.trim())),
+                            Some(i) if facts[i].2 || facts[i].3 => Err(format!("“{}” has {} and was left open. Save it first, or leave it for the person.", facts[i].0, if facts[i].3 { "changes waiting for the person's review" } else { "unsaved changes" })),
+                            Some(i) => {
+                                self.close_tab(i);
+                                Ok(format!("Closed “{}”.", facts[i].0))
+                            }
+                        }
+                    } else {
+                        Ok(String::new())
+                    };
+                    let facts = self.tab_facts();
+                    let open: Vec<serde_json::Value> = facts.iter().map(|f| serde_json::json!({"name": f.0, "kind": if f.1 { "assembly" } else { "part" }, "unsaved_changes": f.2, "changes_waiting_for_review": f.3, "on_screen": f.4})).collect();
+                    let closed: Vec<String> = folder
+                        .iter()
+                        .flat_map(|f| std::fs::read_dir(f).into_iter().flatten().flatten())
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .filter(|n| n.ends_with(".json"))
+                        .map(|n| format!("{}{}", tab_title(&Some(PathBuf::from(&n))), if n.ends_with(".assembly.json") { " (assembly)" } else { "" }))
+                        .filter(|n| !facts.iter().any(|f| n.trim_end_matches(" (assembly)").eq_ignore_ascii_case(&f.0)))
+                        .collect();
+                    let state = serde_json::json!({"open_tabs": open, "in_the_project_but_not_open": closed});
+                    match done {
+                        Ok(said) => sprocky_ai::ToolResult::ok(format!("{said}\n{state}")),
+                        Err(why) => sprocky_ai::ToolResult::failed(format!("{why}\n{state}")),
+                    }
+                }
                 (crate::chat::Ask::NewProject(name), _) => {
                     let name = clean(&name);
                     let folder = Self::projects_home().join(&name);
@@ -3685,17 +3794,46 @@ impl eframe::App for App {
                     } else if self.assembly.is_none() && folder.is_none() {
                         sprocky_ai::ToolResult::failed("There is no project folder yet, so there are no saved parts to assemble. Create one with `new_project`, save the parts there with `save_part`, then try again.")
                     } else {
-                        if self.assembly.is_none() {
-                            // Start one in a new tab; the part that was on screen keeps its review.
+                        // Which assembly: the one named, else the one on screen, else the project's only one. A new one only when none fits.
+                        let named = args["assembly"].as_str().map(clean).filter(|n| !n.is_empty());
+                        let on_screen = self.assembly.is_some().then(|| tab_title(&self.path));
+                        let mut trouble = None;
+                        let mut start = None;
+                        if named.is_some() && named.as_deref().map(str::to_lowercase) != on_screen.as_deref().map(str::to_lowercase) || self.assembly.is_none() {
+                            let existing: Vec<String> = {
+                                let mut all: Vec<String> = self.tab_facts().into_iter().filter(|f| f.1).map(|f| f.0).collect();
+                                for file in folder.iter().flat_map(|f| std::fs::read_dir(f).into_iter().flatten().flatten()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(".assembly.json")) {
+                                    let name = tab_title(&Some(PathBuf::from(file)));
+                                    if !all.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
+                                        all.push(name);
+                                    }
+                                }
+                                all
+                            };
+                            match (&named, existing.as_slice()) {
+                                (Some(name), _) if existing.iter().any(|e| e.eq_ignore_ascii_case(name)) => trouble = self.open_by_name(name).err(),
+                                (Some(name), _) => start = Some(Some(name.clone())),
+                                (None, [only]) => trouble = self.open_by_name(&only.clone()).err(),
+                                (None, []) => start = Some(None),
+                                (None, several) => trouble = Some(format!("The project has several assemblies: {}. Say which with `assembly`.", several.join(", "))),
+                            }
+                        }
+                        if let Some(name) = start {
+                            // Start one in a new tab; whatever was on screen keeps its review.
                             let from = self.active_tab();
                             self.tabs[from] = Some(self.park());
                             self.tabs.push(None);
                             let folder = folder.clone().unwrap_or_default();
                             self.project.get_or_insert(folder.clone());
+                            self.path = name.map(|n| folder.join(format!("{n}.assembly.json")));
                             self.assembly = Some(crate::assembly_ui::AssemblyDoc::new(folder));
-                            self.chat.in_assembly = true;
                         }
-                        let doc = self.assembly.as_mut().expect("just made");
+                        self.chat.in_assembly = self.assembly.is_some();
+                        if let Some(why) = trouble.or_else(|| self.assembly.is_none().then(|| "That assembly could not be opened.".to_string())) {
+                            let _ = reply.send(sprocky_ai::ToolResult::failed(why));
+                            continue;
+                        }
+                        let doc = self.assembly.as_mut().expect("checked");
                         let outcome = doc.agent(&args);
                         let saved = match (&outcome, args["save_as"].as_str().map(clean).filter(|n| !n.is_empty())) {
                             (Ok(_), Some(name)) => {
@@ -3717,6 +3855,12 @@ impl eframe::App for App {
                                     self.path = Some(path);
                                     self.modified = false;
                                     self.project_listed = f64::NEG_INFINITY;
+                                } else if let (false, Some(path), Some(doc)) = (reading, self.path.clone().filter(|p| p.is_absolute()), &self.assembly) {
+                                    // An assembly that has a file is saved after each change the agent makes: it has no review step to wait for.
+                                    if doc.save(&path).is_ok() {
+                                        self.modified = false;
+                                        self.project_listed = f64::NEG_INFINITY;
+                                    }
                                 }
                                 sprocky_ai::ToolResult::ok(state.to_string())
                             }
@@ -3735,8 +3879,8 @@ impl eframe::App for App {
                 (crate::chat::Ask::NewPart(name), Some(folder)) => {
                     let name = clean(&name);
                     let path = folder.join(format!("{name}.sprocky.json"));
-                    if name.is_empty() || path.exists() || self.tabs.iter().flatten().any(|d| d.path.as_ref() == Some(&path)) {
-                        sprocky_ai::ToolResult::failed(format!("There is already a part called “{name}” in this project. Choose another name."))
+                    if name.is_empty() || path.exists() || self.path.as_ref() == Some(&path) || self.tabs.iter().flatten().any(|d| d.path.as_ref() == Some(&path)) {
+                        sprocky_ai::ToolResult::failed(format!("There is already a part called “{name}” in this project. To change it, bring it on screen with `tabs` (open) and use `apply`; use another name only for a different part."))
                     } else {
                         // The agent's own request: the tab it was working in keeps its review and steps aside.
                         let from = self.active_tab();
@@ -3752,6 +3896,7 @@ impl eframe::App for App {
             };
             let _ = reply.send(result);
         }
+        self.agent_acting = false;
         for file in std::mem::take(&mut agents.open) {
             self.open_path(file);
         }
