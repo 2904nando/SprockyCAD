@@ -249,9 +249,22 @@ impl Drawing {
             g.constraints.push(Constraint { id: n as u32 + 1, kind, label: None });
         }
         g.validate()?;
-        let report = solve(&mut g, drag.filter(|(at, _)| has(*at)).map(|(at, to)| (point(at.entity, at.spot), to)));
+        let drag = drag.filter(|(at, _)| has(*at)).map(|(at, to)| (point(at.entity, at.spot), to));
+        let report = solve(&mut g, drag);
         if report.status == Status::OverDefined {
             return Err("The relations on the sheet contradict each other.".to_string());
+        }
+        // The pull on a dragged point is a soft one, and leaves it a hair short. Where the point could go all the
+        // way, it is put exactly there and the rest settled round it.
+        if let Some((id, to)) = drag.filter(|(id, to)| g.point(*id).is_some_and(|p| gap(p, *to) < 1e-2)) {
+            let mut exact = g.clone();
+            if let Some(p) = exact.points.iter_mut().find(|p| p.id == id) {
+                p.at = to;
+            }
+            exact.constraints.push(Constraint { id: u32::MAX, kind: C::Fixed { point: id }, label: None });
+            if solve(&mut exact, None).status != Status::OverDefined {
+                g = exact;
+            }
         }
         // And back.
         for (i, e) in self.draft.iter_mut().enumerate() {
