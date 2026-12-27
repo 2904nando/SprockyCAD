@@ -126,7 +126,7 @@ pub const AXIS_X: Color32 = rgb(0xdc4b4b);
 pub const AXIS_Y: Color32 = rgb(0x4aa84a);
 pub const AXIS_Z: Color32 = rgb(0x3b7de8);
 
-pub const TOP_BAR: f32 = 60.0;
+pub const TOP_BAR: f32 = 82.0;
 pub const STATUS_BAR: f32 = 24.0;
 pub const SIDE_PANEL: f32 = 248.0;
 pub const INSPECTOR: f32 = 292.0;
@@ -135,6 +135,17 @@ pub const HIT: f32 = 28.0;
 /// Rows in the tree and in lists.
 pub const ROW: f32 = 26.0;
 pub const RADIUS: u8 = 4;
+
+/// Where the app keeps what is its own: settings, and copies of work saved when something went wrong.
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("SPROCKY_CONFIG_DIR").map(std::path::PathBuf::from).or_else(|| {
+        if cfg!(windows) {
+            std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("sprocky"))
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))).map(|d| d.join("sprocky"))
+        }
+    })
+}
 
 fn settings_file() -> Option<std::path::PathBuf> {
     let dir = std::env::var_os("SPROCKY_CONFIG_DIR").map(std::path::PathBuf::from).or_else(|| {

@@ -64,7 +64,13 @@ impl<K: Kernel> Engine<K> {
         let wants_features = matches!(command, Command::State | Command::Open { .. });
         self.rebuilt = false;
         self.last_sketch = None;
-        let result = self.run(command);
+        // A bug in the program or the kernel must not take the model with it: it becomes an error like any other.
+        // Nothing here is changed until a command has wholly succeeded, so the model is as it was before.
+        let result = crate::crash::guard(|| {
+            crate::crash::tripwire();
+            self.run(command)
+        })
+        .unwrap_or_else(|crash| Err(SprockyError::new("internal_error", format!("SprockyCAD hit an error it did not expect, and left the model as it was: {}", crash.message))));
         let mut state = self.state();
         if !self.rebuilt {
             state.rebuild = RebuildStats::default(); // this command did no rebuilding

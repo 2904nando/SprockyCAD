@@ -467,3 +467,27 @@ fn a_picture_can_be_taken_from_any_direction() {
     }
     let _ = std::fs::remove_file(file);
 }
+
+#[test]
+fn a_bug_under_a_command_is_an_error_and_the_model_is_as_it_was() {
+    sprocky_core::crash::install();
+    let mut engine = Engine::new(OcctKernel);
+    plate(&mut engine);
+    let before = engine.features().len();
+    // The next command fails the way a bug in the program or the kernel would.
+    sprocky_core::crash::trip();
+    let r = send(&mut engine, r#"{"cmd":"add","feature":{"id":"round","type":"fillet","edges":[[60,0,5]],"radius":5}}"#);
+    let error = r.error.expect("an error, not the end of the program");
+    assert_eq!(error.code, "internal_error");
+    assert!(error.message.contains("left the model as it was") && error.message.contains("deliberate failure"), "{}", error.message);
+    // It is kept, with where it happened, for the app to show and offer to report.
+    let caught = sprocky_core::crash::reported();
+    assert!(caught.len() == 1 && caught[0].place.contains("crash.rs"), "{caught:?}");
+    // Nothing was changed, and the same command now goes through.
+    assert_eq!(engine.features().len(), before);
+    assert!(r.state.body.is_some());
+    let again = send(&mut engine, r#"{"cmd":"add","feature":{"id":"round","type":"fillet","edges":[[60,0,5]],"radius":5}}"#);
+    assert_ne!(again.error.map(|e| e.code), Some("internal_error".into()), "the failure was that once");
+    ok(&mut engine, r#"{"cmd":"state"}"#);
+    assert!(sprocky_core::crash::reported().is_empty());
+}

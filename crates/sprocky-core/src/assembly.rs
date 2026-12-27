@@ -6,6 +6,12 @@
 //! a hole or shaft) or a plane (a flat face). [`solve`] moves the parts that
 //! are not fixed, as little as it can, until every mate holds, and says how
 //! much freedom is left.
+//!
+//! A mechanism moves by a [`Drive`]: one part turned about an axis or slid
+//! along it. [`advance`] moves it a little at a time and lets every other part
+//! follow by its mates. Gears and screws, whose parts move each other by
+//! touching, are mates too ([`MateKind::Gear`], [`MateKind::Screw`]): they say
+//! how much one part turns or slides for a turn of the other.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,12 +19,38 @@ pub type V3 = [f64; 3];
 /// A rotation as a unit quaternion `[w, x, y, z]`.
 pub type Quat = [f64; 4];
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Assembly {
     #[serde(default)]
     pub parts: Vec<Instance>,
     #[serde(default)]
     pub mates: Vec<Mate>,
+    /// How the mechanism is set in motion, if it is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<Drive>,
+}
+
+/// What sets a mechanism in motion: one part turned about an axis, or slid along it.
+/// The parts as saved are where the motion starts (0).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Drive {
+    /// The part that is moved.
+    pub part: usize,
+    /// The axis, in the part's own coordinates: a point on it and its direction.
+    pub at: V3,
+    pub direction: V3,
+    /// Slid along the axis (mm) instead of turned about it (degrees).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slide: bool,
+    /// Where the motion runs from and to, in degrees or mm from where the parts were saved.
+    #[serde(default)]
+    pub from: f64,
+    #[serde(default = "full_turn")]
+    pub to: f64,
+}
+
+fn full_turn() -> f64 {
+    360.0
 }
 
 /// One part in the assembly. The same file may be used more than once.
@@ -77,6 +109,20 @@ pub enum MateKind {
     Distance { value: f64 },
     /// The directions of the two places make this angle, in degrees.
     Angle { value: f64 },
+    /// Two parts that turn each other, as meshed gears, a belt or a chain do: for each turn of `a` about its
+    /// axis, `b` makes `ratio` turns about its own. Negative when they turn opposite ways, as two gears in
+    /// mesh do. It holds while the mechanism moves; it does not place the parts.
+    Gear { ratio: f64 },
+    /// A screw and its nut, or a pinion and its rack: for each turn of `a` about its axis (relative to `b`),
+    /// `b` slides `lead` mm along its own axis.
+    Screw { lead: f64 },
+}
+
+impl MateKind {
+    /// Holds only while the mechanism moves: a gear or a screw.
+    pub fn is_coupling(&self) -> bool {
+        matches!(self, MateKind::Gear { .. } | MateKind::Screw { .. })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -235,6 +281,10 @@ fn residual(kind: &MateKind, a: World, b: World) -> Result<Vec<f64>, String> {
             let facing = if *flip { sub(na, nb) } else { add(na, nb) };
             join(v(scale(facing, ARM)), vec![dot(sub(pa, pb), nb)])
         }
+        // Gears and screws say how parts move together, not where they sit.
+        (MateKind::Gear { .. } | MateKind::Screw { .. }, Axis(..), Axis(..)) => vec![],
+        (MateKind::Gear { .. }, _, _) => return Err("a gear joins the two axes the parts turn about".into()),
+        (MateKind::Screw { .. }, _, _) => return Err("a screw joins the axis one part turns about and the axis the other slides along".into()),
         (MateKind::Concentric, _, _) => return Err("concentric joins two axes: straight edges, or the centre lines of holes and shafts".into()),
         (MateKind::Parallel, a, b) => match (direction_of(&a), direction_of(&b)) {
             (Some(da), Some(db)) => match (a, b) {
@@ -272,12 +322,71 @@ fn residual(kind: &MateKind, a: World, b: World) -> Result<Vec<f64>, String> {
 
 // --- solving -----------------------------------------------------------------
 
-fn all_residuals(assembly: &Assembly, parts: &[Instance]) -> Vec<f64> {
-    let _ = assembly;
-    assembly.mates.iter().flat_map(|m| match (parts.get(m.a.part), parts.get(m.b.part)) {
+/// One small move of a mechanism: where the parts were, and how far the driven part is to go from there.
+struct Step<'a> {
+    from: &'a [Instance],
+    drive: Option<(&'a Drive, f64)>,
+}
+
+fn conjugate(q: Quat) -> Quat {
+    [q[0], -q[1], -q[2], -q[3]]
+}
+
+/// How far a part has turned about a direction since `was`, in radians.
+fn twist(now: &Instance, was: &Instance, about: V3) -> f64 {
+    let q = quat_mul(now.rotation, conjugate(was.rotation));
+    let mut angle = 2.0 * dot([q[1], q[2], q[3]], about).atan2(q[0]);
+    if angle > std::f64::consts::PI {
+        angle -= std::f64::consts::TAU;
+    } else if angle < -std::f64::consts::PI {
+        angle += std::f64::consts::TAU;
+    }
+    angle
+}
+
+fn axis_of(place: &Place) -> Option<(V3, V3)> {
+    match place {
+        Place::Axis { at, direction } => Some((*at, *direction)),
+        _ => None,
+    }
+}
+
+fn all_residuals(assembly: &Assembly, parts: &[Instance], step: Option<&Step>) -> Vec<f64> {
+    let mut all: Vec<f64> = assembly.mates.iter().flat_map(|m| match (parts.get(m.a.part), parts.get(m.b.part)) {
         (Some(a), Some(b)) => residual(&m.kind, world(a, &m.a.place), world(b, &m.b.place)).unwrap_or_default(),
         _ => vec![],
-    }).collect()
+    }).collect();
+    let Some(step) = step else { return all };
+    // What moving adds: gears and screws carry motion across, and the driven part goes where it is sent.
+    for mate in assembly.mates.iter().filter(|m| m.kind.is_coupling()) {
+        let (Some(a), Some(b), Some(was_a), Some(was_b)) = (parts.get(mate.a.part), parts.get(mate.b.part), step.from.get(mate.a.part), step.from.get(mate.b.part)) else { continue };
+        let (Some((at_a, dir_a)), Some((at_b, dir_b))) = (axis_of(&mate.a.place), axis_of(&mate.b.place)) else { continue };
+        let (da, db) = (unit(was_a.direction(dir_a)), unit(was_b.direction(dir_b)));
+        match mate.kind {
+            MateKind::Gear { ratio } => all.push((twist(b, was_b, db) - ratio * twist(a, was_a, da)) * ARM),
+            MateKind::Screw { lead } => {
+                let turned = twist(a, was_a, da) - twist(b, was_b, da);
+                let slid = dot(sub(sub(b.point(at_b), was_b.point(at_b)), sub(a.point(at_a), was_a.point(at_a))), db);
+                all.push(slid - lead * turned / std::f64::consts::TAU);
+            }
+            _ => {}
+        }
+    }
+    if let Some((drive, amount)) = step.drive {
+        if let (Some(now), Some(was)) = (parts.get(drive.part), step.from.get(drive.part)) {
+            let (at, d) = (was.point(drive.at), unit(was.direction(drive.direction)));
+            if drive.slide {
+                all.push(dot(sub(now.point(drive.at), at), d) - amount);
+                // Slid, not turned.
+                all.push(twist(now, was, d) * ARM);
+            } else {
+                all.push((twist(now, was, d) - amount.to_radians()) * ARM);
+                // About this axis, not one beside it.
+                all.extend(off_line(now.point(drive.at), at, d));
+            }
+        }
+    }
+    all
 }
 
 /// Move each free part by six numbers: a shift, and a small turn about its own position (scaled by ARM).
@@ -349,50 +458,43 @@ fn rank(j: &mut [f64], m: usize, n: usize) -> usize {
     row
 }
 
-fn jacobian(assembly: &Assembly, parts: &[Instance], free: &[usize], base: &[f64]) -> Vec<f64> {
+fn jacobian(assembly: &Assembly, parts: &[Instance], free: &[usize], base: &[f64], step: Option<&Step>) -> Vec<f64> {
     let (m, n) = (base.len(), free.len() * 6);
     let mut j = vec![0.0; m * n];
-    let step = 1e-6;
+    let small = 1e-6;
     let mut x = vec![0.0; n];
     for col in 0..n {
-        x[col] = step;
-        let moved = all_residuals(assembly, &nudged(parts, free, &x));
+        x[col] = small;
+        let moved = all_residuals(assembly, &nudged(parts, free, &x), step);
         x[col] = 0.0;
         for row in 0..m {
-            j[row * n + col] = (moved[row] - base[row]) / step;
+            j[row * n + col] = (moved[row] - base[row]) / small;
         }
     }
     j
 }
 
-/// Move the free parts until the mates hold, moving them as little as possible.
-/// With no part fixed, the first is treated as fixed.
-pub fn solve(assembly: &mut Assembly) -> Report {
-    let mut invalid = vec![];
-    for mate in &assembly.mates {
-        match (assembly.parts.get(mate.a.part), assembly.parts.get(mate.b.part)) {
-            (Some(a), Some(b)) if mate.a.part != mate.b.part => {
-                if let Err(why) = residual(&mate.kind, world(a, &mate.a.place), world(b, &mate.b.place)) {
-                    invalid.push((mate.id.clone(), why));
-                }
-            }
-            (Some(_), Some(_)) => invalid.push((mate.id.clone(), "a mate joins two different parts".into())),
-            _ => invalid.push((mate.id.clone(), "it names a part that is not in the assembly".into())),
-        }
-    }
+fn norm(r: &[f64]) -> f64 {
+    r.iter().map(|v| v * v).sum::<f64>().sqrt()
+}
+
+/// The parts that may be moved. With no part fixed, the first is treated as fixed.
+fn free_parts(assembly: &Assembly) -> Vec<usize> {
     let anchored = assembly.parts.iter().any(|p| p.fixed);
-    let free: Vec<usize> = assembly.parts.iter().enumerate().filter(|(i, p)| !(p.fixed || (!anchored && *i == 0))).map(|(i, _)| i).collect();
+    assembly.parts.iter().enumerate().filter(|(i, p)| !(p.fixed || (!anchored && *i == 0))).map(|(i, _)| i).collect()
+}
+
+/// Move the free parts, as little as possible, until everything asked of them holds. Returns where they end up and what is left over.
+fn settle(assembly: &Assembly, mut parts: Vec<Instance>, free: &[usize], step: Option<&Step>) -> (Vec<Instance>, Vec<f64>) {
     let n = free.len() * 6;
-    let mut parts = assembly.parts.clone();
     let mut damping = 1e-6;
-    let mut r = all_residuals(assembly, &parts);
-    let norm = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let mut r = all_residuals(assembly, &parts, step);
     for _ in 0..200 {
         if norm(&r) < 1e-9 || n == 0 || r.is_empty() {
             break;
         }
         let m = r.len();
-        let j = jacobian(assembly, &parts, &free, &r);
+        let j = jacobian(assembly, &parts, free, &r, step);
         // The smallest move that reduces every residual: x = Jᵀ (J Jᵀ + λ)⁻¹ (−r).
         let mut jjt = vec![0.0; m * m];
         for a in 0..m {
@@ -411,8 +513,8 @@ pub fn solve(assembly: &mut Assembly) -> Report {
         if biggest > ARM {
             x.iter_mut().for_each(|v| *v *= ARM / biggest);
         }
-        let tried = nudged(&parts, &free, &x);
-        let after = all_residuals(assembly, &tried);
+        let tried = nudged(&parts, free, &x);
+        let after = all_residuals(assembly, &tried, step);
         if norm(&after) < norm(&r) {
             parts = tried;
             r = after;
@@ -424,6 +526,27 @@ pub fn solve(assembly: &mut Assembly) -> Report {
             }
         }
     }
+    (parts, r)
+}
+
+/// Move the free parts until the mates hold, moving them as little as possible.
+/// With no part fixed, the first is treated as fixed.
+pub fn solve(assembly: &mut Assembly) -> Report {
+    let mut invalid = vec![];
+    for mate in &assembly.mates {
+        match (assembly.parts.get(mate.a.part), assembly.parts.get(mate.b.part)) {
+            (Some(a), Some(b)) if mate.a.part != mate.b.part => {
+                if let Err(why) = residual(&mate.kind, world(a, &mate.a.place), world(b, &mate.b.place)) {
+                    invalid.push((mate.id.clone(), why));
+                }
+            }
+            (Some(_), Some(_)) => invalid.push((mate.id.clone(), "a mate joins two different parts".into())),
+            _ => invalid.push((mate.id.clone(), "it names a part that is not in the assembly".into())),
+        }
+    }
+    let free = free_parts(assembly);
+    let n = free.len() * 6;
+    let (parts, _) = settle(assembly, assembly.parts.clone(), &free, None);
 
     // Which mates are still off, each judged on its own.
     let mut unmet = vec![];
@@ -437,16 +560,135 @@ pub fn solve(assembly: &mut Assembly) -> Report {
             }
         }
     }
+    // The ways left to move, counting a gear or a screw as tying two of them into one.
+    let still = Step { from: &parts, drive: None };
+    let r = all_residuals(assembly, &parts, Some(&still));
     let freedom = if n == 0 {
         0
     } else if r.is_empty() {
         n
     } else {
-        let mut j = jacobian(assembly, &parts, &free, &r);
+        let mut j = jacobian(assembly, &parts, &free, &r, Some(&still));
         n - rank(&mut j, r.len(), n)
     };
     assembly.parts = parts;
     Report { solved: unmet.is_empty() && invalid.is_empty(), freedom, unmet, invalid }
+}
+
+/// How a move went.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Moved {
+    /// How far the driven part got, in degrees or mm: all of what was asked unless something stopped it.
+    pub reached: f64,
+    /// Why it stopped short, if it did.
+    pub blocked: Option<String>,
+}
+
+/// Move the driven part on by `amount` (degrees, or mm for a slide) from where the parts are now, and let
+/// the others follow by their mates. It goes a little at a time, so that parts swing round the way real
+/// ones would; if the mechanism binds, it stops at the last place everything still held.
+pub fn advance(assembly: &mut Assembly, drive: &Drive, amount: f64) -> Moved {
+    let Some(driven) = assembly.parts.get(drive.part).map(|p| p.id.clone()) else { return Moved { reached: 0.0, blocked: Some("the driven part is not in the assembly".into()) } };
+    let free = free_parts(assembly);
+    if !free.contains(&drive.part) {
+        return Moved { reached: 0.0, blocked: Some(format!("{driven} is fixed: fix another part instead, or drive one that can move")) };
+    }
+    // Small enough steps that the fastest gear turns well under half a turn in one.
+    let fastest = assembly.mates.iter().filter_map(|m| if let MateKind::Gear { ratio } = m.kind { Some(ratio.abs()) } else { None }).fold(1.0, f64::max);
+    let steps = ((amount.abs() * fastest / 5.0).ceil() as usize).max(1);
+    let each = amount / steps as f64;
+    for done in 0..steps {
+        let from = assembly.parts.clone();
+        let step = Step { from: &from, drive: Some((drive, each)) };
+        let (parts, left) = settle(assembly, from.clone(), &free, Some(&step));
+        if norm(&left) > 1e-5 {
+            // Say which mate gave out, where one did; otherwise it is the drive itself that cannot be followed.
+            let worst = assembly.mates.iter().filter(|m| !m.kind.is_coupling()).filter_map(|m| {
+                let off = norm(&residual(&m.kind, world(parts.get(m.a.part)?, &m.a.place), world(parts.get(m.b.part)?, &m.b.place)).ok()?);
+                (off > 1e-6).then_some((off, m.id.as_str()))
+            }).max_by(|a, b| a.0.total_cmp(&b.0));
+            let how = if drive.slide { "slide along" } else { "turn about" };
+            let why = match worst {
+                Some((_, mate)) => format!("{driven} cannot {how} that axis any further: the mate “{mate}” would no longer hold"),
+                None => format!("{driven} cannot {how} that axis: its mates hold it"),
+            };
+            return Moved { reached: each * done as f64, blocked: Some(why) };
+        }
+        assembly.parts = parts;
+    }
+    Moved { reached: amount, blocked: None }
+}
+
+/// How far each part moves when the assembly is pulled apart to show how it goes together: 0 is assembled,
+/// 1 fully apart. Each part leaves the one it is mated to along the mate between them (out of a hole, off
+/// a face), and parts further down the chain go further. `boxes` are the parts' extents in their own coordinates.
+pub fn exploded(assembly: &Assembly, boxes: &[(V3, V3)], amount: f64) -> Vec<V3> {
+    let count = assembly.parts.len();
+    let mut offset = vec![[0.0; 3]; count];
+    if count == 0 || amount == 0.0 {
+        return offset;
+    }
+    let corners = |i: usize| -> Vec<V3> {
+        let (low, high) = boxes.get(i).copied().unwrap_or(([-10.0; 3], [10.0; 3]));
+        (0..8).map(|k| assembly.parts[i].point([if k & 1 == 0 { low[0] } else { high[0] }, if k & 2 == 0 { low[1] } else { high[1] }, if k & 4 == 0 { low[2] } else { high[2] }])).collect()
+    };
+    let middle = |i: usize| scale(corners(i).iter().fold([0.0; 3], |sum, c| add(sum, *c)), 1.0 / 8.0);
+    // Half of how far a part reaches along a direction.
+    let reach = |i: usize, d: V3| {
+        let along: Vec<f64> = corners(i).iter().map(|c| dot(*c, d)).collect();
+        (along.iter().fold(f64::MIN, |a, v| a.max(*v)) - along.iter().fold(f64::MAX, |a, v| a.min(*v))) / 2.0
+    };
+    let anchored = assembly.parts.iter().any(|p| p.fixed);
+    let mut placed: Vec<bool> = assembly.parts.iter().enumerate().map(|(i, p)| p.fixed || (!anchored && i == 0)).collect();
+    let mut depth = vec![0usize; count];
+    let overall = scale((0..count).fold([0.0; 3], |sum, i| add(sum, middle(i))), 1.0 / count as f64);
+    // The way a part leaves the one it is mated to, and how telling the mate is: a part seated on a face lifts
+    // off it (1); one on a shared axis draws out along it (2); any other mate only hints at a direction (3).
+    let leaving = |m: &Mate, parent: usize, child: usize, offset: &[V3]| -> Option<(u8, V3)> {
+        let (on_parent, on_child) = if m.a.part == parent { (m.a, m.b) } else { (m.b, m.a) };
+        let seats = matches!(m.kind, MateKind::Coincident { flip: false } | MateKind::Distance { .. });
+        if let (true, Place::Plane { normal, .. }, Place::Plane { .. }) = (seats, on_parent.place, on_child.place) {
+            return Some((1, unit(assembly.parts[parent].direction(normal))));
+        }
+        let (rank, d) = match (m.kind, on_parent.place, on_child.place) {
+            (MateKind::Concentric | MateKind::Coincident { .. }, Place::Axis { direction, .. }, Place::Axis { .. }) => (2, unit(assembly.parts[parent].direction(direction))),
+            (_, Place::Axis { direction, .. }, _) => (3, unit(assembly.parts[parent].direction(direction))),
+            (_, _, Place::Axis { direction, .. }) => (3, unit(assembly.parts[child].direction(direction))),
+            (_, Place::Plane { normal, .. }, _) => (3, unit(assembly.parts[parent].direction(normal))),
+            _ => return None,
+        };
+        // A stack keeps going the way it has been coming apart; otherwise, to the side the part is on.
+        let going = dot(offset[parent], d);
+        let lean = if going.abs() > 1e-9 { going } else { dot(sub(middle(child), middle(parent)), d) };
+        Some((rank, if lean < -1e-6 { scale(d, -1.0) } else { d }))
+    };
+    loop {
+        // Of every part that could be placed next, take the one with the most telling mate, nearest the fixed part.
+        let mut best: Option<((u8, usize), usize, usize, V3)> = None;
+        for m in assembly.mates.iter().filter(|m| !m.kind.is_coupling()) {
+            for (parent, child) in [(m.a.part, m.b.part), (m.b.part, m.a.part)] {
+                if parent >= count || child >= count || !placed[parent] || placed[child] {
+                    continue;
+                }
+                let (rank, way) = leaving(m, parent, child, &offset).unwrap_or((4, unit(sub(middle(child), middle(parent)))));
+                if best.as_ref().is_none_or(|b| (rank, depth[parent]) < b.0) {
+                    best = Some(((rank, depth[parent]), parent, child, way));
+                }
+            }
+        }
+        if let Some((_, parent, child, way)) = best {
+            offset[child] = add(offset[parent], scale(way, amount * 1.5 * (reach(parent, way) + reach(child, way))));
+            depth[child] = depth[parent] + 1;
+            placed[child] = true;
+            continue;
+        }
+        // Parts mated to nothing reached so far move straight out from the middle, and anything mated to them follows.
+        let Some(loose) = (0..count).find(|i| !placed[*i]) else { break };
+        let way = unit(sub(middle(loose), overall));
+        offset[loose] = scale(way, amount * 1.5 * reach(loose, way));
+        placed[loose] = true;
+    }
+    offset
 }
 
 #[cfg(test)]
@@ -472,6 +714,7 @@ mod tests {
         // The plate: top face at z = 10, hole axis along z through (20, 15).
         // The pin: its axis along its own x, its shoulder a face at x = 0 looking along -x.
         let mut assembly = Assembly {
+            drive: None,
             parts: vec![part("plate", true, [0.0; 3]), part("pin", false, [80.0, -30.0, 40.0])],
             mates: vec![
                 mate("in the hole", MateKind::Concentric, (0, Place::Axis { at: [20.0, 15.0, 0.0], direction: Z }), (1, Place::Axis { at: [0.0; 3], direction: X })),
@@ -496,13 +739,14 @@ mod tests {
     #[test]
     fn points_edges_and_distances() {
         // A block hung from a corner: point to point leaves it free to turn every way.
-        let mut assembly = Assembly { parts: vec![part("a", true, [0.0; 3]), part("b", false, [5.0, 5.0, 5.0])], mates: vec![mate("corner", MateKind::Coincident { flip: false }, (0, Place::Point { at: [10.0, 0.0, 0.0] }), (1, Place::Point { at: [0.0, 0.0, 2.0] }))] };
+        let mut assembly = Assembly { drive: None, parts: vec![part("a", true, [0.0; 3]), part("b", false, [5.0, 5.0, 5.0])], mates: vec![mate("corner", MateKind::Coincident { flip: false }, (0, Place::Point { at: [10.0, 0.0, 0.0] }), (1, Place::Point { at: [0.0, 0.0, 2.0] }))] };
         let report = solve(&mut assembly);
         assert!(report.solved && report.freedom == 3, "{report:?}");
         assert!(close(assembly.parts[1].point([0.0, 0.0, 2.0]), [10.0, 0.0, 0.0]));
 
         // Edge on edge, then a point 25 mm from a face: it can still turn about the edge... but not slide.
         let mut assembly = Assembly {
+            drive: None,
             parts: vec![part("a", true, [0.0; 3]), part("b", false, [3.0, -7.0, 11.0])],
             mates: vec![
                 mate("edge on edge", MateKind::Coincident { flip: false }, (0, Place::Axis { at: [0.0; 3], direction: X }), (1, Place::Axis { at: [0.0, 4.0, 0.0], direction: Y })),
@@ -516,6 +760,7 @@ mod tests {
 
         // Two faces held 12 apart and a 30 degree angle between two edges.
         let mut assembly = Assembly {
+            drive: None,
             parts: vec![part("a", true, [0.0; 3]), part("b", false, [0.0, 0.0, 40.0])],
             mates: vec![
                 mate("gap", MateKind::Distance { value: 12.0 }, (0, Place::Plane { at: [0.0, 0.0, 10.0], normal: Z }), (1, Place::Plane { at: [0.0; 3], normal: [0.0, 0.0, -1.0] })),
@@ -533,12 +778,13 @@ mod tests {
         // The same two faces asked to be both touching and 5 apart.
         let touching = (0, Place::Plane { at: [0.0; 3], normal: Z });
         let other = (1, Place::Plane { at: [0.0; 3], normal: [0.0, 0.0, -1.0] });
-        let mut assembly = Assembly { parts: vec![part("a", true, [0.0; 3]), part("b", false, [0.0, 0.0, 9.0])], mates: vec![mate("touch", MateKind::Coincident { flip: false }, touching, other), mate("apart", MateKind::Distance { value: 5.0 }, touching, other)] };
+        let mut assembly = Assembly { drive: None, parts: vec![part("a", true, [0.0; 3]), part("b", false, [0.0, 0.0, 9.0])], mates: vec![mate("touch", MateKind::Coincident { flip: false }, touching, other), mate("apart", MateKind::Distance { value: 5.0 }, touching, other)] };
         let report = solve(&mut assembly);
         assert!(!report.solved && !report.unmet.is_empty(), "{report:?}");
 
         // A mate that makes no sense for its places, and one naming a part that is not there.
         let mut assembly = Assembly {
+            drive: None,
             parts: vec![part("a", true, [0.0; 3]), part("b", false, [0.0; 3])],
             mates: vec![mate("odd", MateKind::Concentric, (0, Place::Point { at: [0.0; 3] }), (1, Place::Point { at: [0.0; 3] })), mate("lost", MateKind::Parallel, (0, Place::Axis { at: [0.0; 3], direction: X }), (7, Place::Axis { at: [0.0; 3], direction: X }))],
         };
@@ -554,5 +800,165 @@ mod tests {
         assert_eq!(serde_json::from_str::<Assembly>(&serde_json::to_string(&read).unwrap()).unwrap(), read);
         let report = solve(&mut read);
         assert!(report.solved && report.freedom == 1 && close(read.parts[1].position, [20.0, 15.0, 10.0]), "{report:?} {:?}", read.parts[1]);
+    }
+
+    fn axis(at: V3, direction: V3) -> Place {
+        Place::Axis { at, direction }
+    }
+    fn plane(at: V3, normal: V3) -> Place {
+        Place::Plane { at, normal }
+    }
+    /// A part that turns on a pin of the base at `at`, about z, sitting on the base's top face (z = 0).
+    fn hinged(assembly: &mut Assembly, name: &str, at: V3) -> usize {
+        let index = assembly.parts.len();
+        assembly.parts.push(part(name, false, at));
+        assembly.mates.push(mate(&format!("{name} on its pin"), MateKind::Concentric, (0, axis(at, Z)), (index, axis([0.0; 3], Z))));
+        assembly.mates.push(mate(&format!("{name} seated"), MateKind::Coincident { flip: false }, (0, plane([0.0; 3], Z)), (index, plane([0.0; 3], [0.0, 0.0, -1.0]))));
+        index
+    }
+    fn turn_of(part: usize) -> Drive {
+        Drive { part, at: [0.0; 3], direction: Z, slide: false, from: 0.0, to: 360.0 }
+    }
+
+    #[test]
+    fn gears_turn_each_other() {
+        let mut assembly = Assembly { parts: vec![part("base", true, [0.0; 3])], ..Default::default() };
+        let (small, large) = (hinged(&mut assembly, "small", [0.0; 3]), hinged(&mut assembly, "large", [30.0, 0.0, 0.0]));
+        assert_eq!(solve(&mut assembly).freedom, 2, "each spins on its own");
+        // 12 teeth driving 24: the large one makes half a turn the other way for each turn of the small.
+        assembly.mates.push(mate("mesh", MateKind::Gear { ratio: -0.5 }, (small, axis([0.0; 3], Z)), (large, axis([0.0; 3], Z))));
+        let report = solve(&mut assembly);
+        assert!(report.solved && report.freedom == 1, "in mesh they move as one: {report:?}");
+
+        let moved = advance(&mut assembly, &turn_of(small), 90.0);
+        assert_eq!(moved, Moved { reached: 90.0, blocked: None });
+        assert!(close(assembly.parts[small].direction(X), Y), "{:?}", assembly.parts[small].direction(X));
+        let d = assembly.parts[large].direction(X);
+        assert!((d[0] - 45f64.to_radians().cos()).abs() < 1e-6 && (d[1] + 45f64.to_radians().sin()).abs() < 1e-6, "45° back: {d:?}");
+        assert!(close(assembly.parts[large].position, [30.0, 0.0, 0.0]), "it stays on its pin");
+        // Either end can be the one that is driven; many turns add up without drifting.
+        advance(&mut assembly, &turn_of(large), -45.0 - 360.0 * 3.0);
+        let d = assembly.parts[small].direction(X);
+        assert!((d[0] + 1.0).abs() < 1e-6 && d[1].abs() < 1e-6, "the small one has gone on to 180° (90 + 90 + six whole turns): {d:?}");
+        assert!(solve(&mut assembly).solved);
+    }
+
+    #[test]
+    fn a_cycloidal_disc_orbits_and_creeps_backwards() {
+        // An input shaft with an eccentric 2 mm off its centre; a ten-lobed disc rides on the eccentric.
+        let mut assembly = Assembly { parts: vec![part("housing", true, [0.0; 3])], ..Default::default() };
+        let shaft = hinged(&mut assembly, "shaft", [0.0; 3]);
+        assembly.parts.push(part("disc", false, [2.0, 0.0, 3.0]));
+        let disc = 2;
+        assembly.mates.extend([
+            mate("disc on the eccentric", MateKind::Concentric, (shaft, axis([2.0, 0.0, 0.0], Z)), (disc, axis([0.0; 3], Z))),
+            mate("disc level", MateKind::Coincident { flip: true }, (0, plane([0.0, 0.0, 3.0], Z)), (disc, plane([0.0; 3], Z))),
+            // The ring pins turn it back one lobe for each turn of the shaft.
+            mate("lobes on ring pins", MateKind::Gear { ratio: -0.1 }, (shaft, axis([0.0; 3], Z)), (disc, axis([0.0; 3], Z))),
+        ]);
+        let report = solve(&mut assembly);
+        assert!(report.solved && report.freedom == 1, "{report:?}");
+        let turned = |a: &Assembly| {
+            let d = a.parts[disc].direction(X);
+            d[1].atan2(d[0]).to_degrees()
+        };
+        // Half a turn in: the disc's centre has swung to the other side, and it has turned 18° the other way.
+        advance(&mut assembly, &turn_of(shaft), 180.0);
+        assert!(close(assembly.parts[disc].position, [-2.0, 0.0, 3.0]), "{:?}", assembly.parts[disc].position);
+        assert!((turned(&assembly) + 18.0).abs() < 1e-5, "{}", turned(&assembly));
+        // Ten turns of the shaft bring the disc once round, backwards, to where it began.
+        advance(&mut assembly, &turn_of(shaft), 180.0 + 360.0 * 4.0);
+        assert!((turned(&assembly).abs() - 180.0).abs() < 1e-4, "five turns in, half way round: {}", turned(&assembly));
+        advance(&mut assembly, &turn_of(shaft), 360.0 * 5.0);
+        assert!(turned(&assembly).abs() < 1e-4 && close(assembly.parts[disc].position, [2.0, 0.0, 3.0]), "{} {:?}", turned(&assembly), assembly.parts[disc].position);
+    }
+
+    #[test]
+    fn a_crank_pushes_a_slider() {
+        // Crank: turns at the origin, with a pin 10 mm out. Rod: 40 mm between its eyes. Slider: runs along x.
+        let mut assembly = Assembly { parts: vec![part("base", true, [0.0; 3])], ..Default::default() };
+        let crank = hinged(&mut assembly, "crank", [0.0; 3]);
+        assembly.parts.push(part("rod", false, [10.0, 0.0, 5.0]));
+        assembly.parts.push(part("slider", false, [50.0, 0.0, 5.0]));
+        let (rod, slider) = (2, 3);
+        assembly.mates.extend([
+            mate("rod on crank pin", MateKind::Concentric, (crank, axis([10.0, 0.0, 0.0], Z)), (rod, axis([0.0; 3], Z))),
+            mate("rod on slider pin", MateKind::Concentric, (rod, axis([40.0, 0.0, 0.0], Z)), (slider, axis([0.0; 3], Z))),
+            mate("slider in its guide", MateKind::Concentric, (0, axis([0.0, 0.0, 5.0], X)), (slider, axis([0.0; 3], X))),
+            mate("rod level", MateKind::Coincident { flip: true }, (0, plane([0.0, 0.0, 5.0], Z)), (rod, plane([0.0; 3], Z))),
+        ]);
+        let report = solve(&mut assembly);
+        assert!(report.solved && report.freedom == 1, "one way to move, the crank's: {report:?}");
+        assert!(close(assembly.parts[slider].position, [50.0, 0.0, 5.0]));
+
+        let drive = turn_of(crank);
+        // A quarter turn: the pin is at (0, 10), the rod leans, the slider is at sqrt(40² − 10²).
+        assert!(advance(&mut assembly, &drive, 90.0).blocked.is_none());
+        let at = assembly.parts[slider].position;
+        assert!((at[0] - 1500f64.sqrt()).abs() < 1e-5 && at[1].abs() < 1e-6, "{at:?}");
+        // Half a turn: pulled right back.
+        advance(&mut assembly, &drive, 90.0);
+        assert!(close(assembly.parts[slider].position, [30.0, 0.0, 5.0]), "{:?}", assembly.parts[slider].position);
+        // And round again to where it began.
+        advance(&mut assembly, &drive, 180.0);
+        assert!((assembly.parts[slider].position[0] - 50.0).abs() < 1e-5 && close(assembly.parts[rod].direction(X), X));
+
+        // Driven from the other end it binds at the end of its stroke, and says so, stopping where everything still held.
+        let push = Drive { part: slider, at: [0.0; 3], direction: X, slide: true, from: 0.0, to: 10.0 };
+        let moved = advance(&mut assembly, &push, 10.0);
+        assert!(moved.reached < 10.0 && moved.blocked.as_deref().is_some_and(|why| why.contains("slider cannot slide")), "{moved:?}");
+        assert!(solve(&mut assembly).solved);
+        // A fixed part cannot be driven.
+        assert!(advance(&mut assembly, &turn_of(0), 10.0).blocked.unwrap().contains("fixed"));
+    }
+
+    #[test]
+    fn a_screw_moves_its_nut() {
+        let mut assembly = Assembly { parts: vec![part("base", true, [0.0; 3])], ..Default::default() };
+        let screw = hinged(&mut assembly, "screw", [0.0; 3]);
+        assembly.parts.push(part("nut", false, [0.0, 0.0, 10.0]));
+        assembly.mates.extend([
+            mate("nut on the screw", MateKind::Concentric, (screw, axis([0.0; 3], Z)), (2, axis([0.0; 3], Z))),
+            mate("nut kept from turning", MateKind::Parallel, (0, plane([0.0; 3], X)), (2, plane([0.0; 3], X))),
+            mate("thread", MateKind::Screw { lead: 2.0 }, (screw, axis([0.0; 3], Z)), (2, axis([0.0; 3], Z))),
+        ]);
+        let report = solve(&mut assembly);
+        assert!(report.solved && report.freedom == 1, "{report:?}");
+        // Three turns of a 2 mm thread.
+        assert!(advance(&mut assembly, &turn_of(screw), 1080.0).blocked.is_none());
+        assert!(close(assembly.parts[2].position, [0.0, 0.0, 16.0]), "{:?}", assembly.parts[2].position);
+        assert!(close(assembly.parts[2].direction(X), X), "the nut has not turned");
+
+        // The drive and the couplings are kept in the file.
+        assembly.drive = Some(turn_of(screw));
+        let text = serde_json::to_string(&assembly).unwrap();
+        assert!(text.contains(r#""type":"screw","lead":2.0"#) && text.contains(r#""drive":{"part":1"#), "{text}");
+        let read: Assembly = serde_json::from_str(&text).unwrap();
+        assert_eq!((read.drive, &read.mates), (assembly.drive, &assembly.mates));
+    }
+
+    #[test]
+    fn parts_come_apart_along_their_mates() {
+        // A plate (10 thick, top at z = 10), a pin down through a hole in it, and a washer under the pin's head.
+        let assembly = Assembly {
+            drive: None,
+            parts: vec![part("plate", true, [0.0; 3]), part("washer", false, [20.0, 15.0, 10.0]), part("pin", false, [20.0, 15.0, 12.0]), part("spare", false, [200.0, 0.0, 0.0])],
+            mates: vec![
+                mate("washer on plate", MateKind::Coincident { flip: false }, (0, plane([0.0, 0.0, 10.0], Z)), (1, plane([0.0; 3], [0.0, 0.0, -1.0]))),
+                mate("washer round hole", MateKind::Concentric, (0, axis([20.0, 15.0, 0.0], Z)), (1, axis([0.0; 3], Z))),
+                mate("pin in washer", MateKind::Concentric, (2, axis([0.0; 3], Z)), (1, axis([0.0; 3], Z))),
+            ],
+        };
+        let boxes = [([0.0, 0.0, 0.0], [60.0, 40.0, 10.0]), ([-8.0, -8.0, 0.0], [8.0, 8.0, 2.0]), ([-3.0, -3.0, -12.0], [3.0, 3.0, 4.0]), ([-5.0; 3], [5.0; 3])];
+        assert_eq!(exploded(&assembly, &boxes, 0.0), vec![[0.0; 3]; 4]);
+        let apart = exploded(&assembly, &boxes, 1.0);
+        assert_eq!(apart[0], [0.0; 3], "the fixed part stays");
+        // The washer lifts off the top face; the pin, mated to the washer, goes the same way and further.
+        assert!(apart[1][2] > 5.0 && apart[1][0].abs() < 1e-9 && apart[1][1].abs() < 1e-9, "{:?}", apart[1]);
+        assert!(apart[2][2] > apart[1][2] + 5.0 && apart[2][0].abs() < 1e-9, "{:?}", apart[2]);
+        // What is mated to nothing moves away from the rest.
+        assert!(apart[3][0] > 1.0);
+        // Halfway is half as far.
+        assert!((exploded(&assembly, &boxes, 0.5)[2][2] - apart[2][2] / 2.0).abs() < 1e-9);
     }
 }

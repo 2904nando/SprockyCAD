@@ -6,6 +6,7 @@ mod chat;
 mod ghost;
 mod markdown;
 mod outline;
+pub mod report;
 mod picture;
 mod faces;
 mod sketch_ui;
@@ -25,6 +26,8 @@ pub fn write_png(path: &std::path::Path, image: &egui::ColorImage) {
 }
 
 pub fn run() -> Result<(), String> {
+    // An error nobody expected is caught, shown and can be reported; it does not close the program.
+    sprocky_core::crash::install();
     let options = eframe::NativeOptions {
         viewport: {
             let window = egui::ViewportBuilder::default().with_title("SprockyCAD").with_app_id("sprockycad").with_inner_size([1440.0, 900.0]).with_min_inner_size([960.0, 600.0]);

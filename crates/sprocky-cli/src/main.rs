@@ -115,6 +115,7 @@ fn main() -> ExitCode {
         }
         [] | ["app"] => {
             update::check_in_background();
+            sprocky_app::report::set_build(sprocky_app::report::Build { version: update::VERSION.into(), channel: update::channel(), commit: update::COMMIT.into(), target: update::TARGET.into() });
             finish(sprocky_app::run())
         }
         ["assemble", path] => {

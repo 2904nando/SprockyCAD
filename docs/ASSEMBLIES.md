@@ -86,3 +86,60 @@ hole with its shoulder seated has 1, because it can spin). `unmet` lists mates
 that could not be satisfied with how far off each is; `invalid` lists mates
 that make no sense for the places they join. When mates conflict, nothing is
 forced and the file is left unchanged.
+
+## Mechanisms
+
+An assembly that can still move is a mechanism. A **drive** says what sets it in
+motion, and playing it moves that part a little at a time while every other
+part follows by its mates.
+
+```json
+"drive": {"part": 1, "at": [0, 0, 0], "direction": [0, 0, 1], "from": 0, "to": 360}
+```
+
+`part` is the part that is moved; `at` and `direction` are an axis in that
+part's own coordinates. It is turned about the axis (degrees), or slid along it
+(mm) with `"slide": true`. `from` and `to` are counted from where the parts are
+saved, which is where the motion starts. The file always keeps that starting
+position, wherever the motion has been played to.
+
+In the app: click a round edge (or a straight one) on the part that drives the
+mechanism and choose **Turn** or **Slide** on the *Motion* tab of the bar. Then play it, drag
+the slider, or set the range. A range of whole turns loops; any other range
+runs there and back. Where the mechanism binds it turns back, and if it cannot
+move at all it says which mate holds it.
+
+### Parts that move each other by touching
+
+Mates place parts; they do not know that gear teeth push each other. Two mates
+carry motion across instead. Both join the two axes the parts turn about (or
+slide along), and hold only while the mechanism moves:
+
+| Mate | Fields | Meaning |
+|---|---|---|
+| `gear` | `ratio` | For each turn of `a`, `b` makes `ratio` turns about its own axis. Negative when they turn opposite ways, as two gears in mesh do. For gears: teeth of `a` / teeth of `b`. Also belts and chains (positive). |
+| `screw` | `lead` | For each turn of `a` (relative to `b`), `b` slides `lead` mm along its axis. Also a rack and pinion: `lead` is then the pinion's pitch circumference. |
+
+Turns are counted about each part's own axis, wherever that axis is carried, so
+a planet on a carrier or a cycloidal disc on its eccentric is a `gear` mate
+too: a disc with N lobes in N + 1 ring pins turns -1/N for each turn of the
+input shaft.
+
+The motion is what the mates say, not what the shapes would do: a 10:1 gear
+mate turns 10:1 even between gears whose teeth would not mesh. **Check for
+collisions** runs the whole motion and lists the parts that run into each other
+and where, which is what catches that.
+
+### Exploded view
+
+The exploded view pulls the parts apart to show how the assembly goes together.
+Each part leaves the one it is mated to along the mate between them: off the
+face it sits on, or out along a shared axis, and parts further down the chain
+go further. It is a way of looking, with a slider and a button that plays it;
+nothing in the file changes.
+
+### For agents
+
+`assemble` takes `drive`, gear and screw mates, `move_to` (leave it at one
+point of the motion, so that `look` shows it), `sweep` (run the whole motion,
+report collisions and binding) and `explode`.

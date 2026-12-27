@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/sprocky-core", "crates/sprocky-ai", "crates/sprocky-occt", "crates/sprocky-cli", "crates/sprocky-app"]
 
 [workspace.package]
-version = "0.6.3"
+version = "0.7.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -15,5 +15,6 @@ serde_json = "1"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = true
-panic = "abort"
+# Names are kept so that an error report can say where it happened; an unexpected error is caught and shown, not fatal.
+strip = "debuginfo"
+panic = "unwind"
