@@ -174,7 +174,6 @@ const ALL_ACTIONS: &[Action] = &[
     Action::ToggleSection,
     Action::ToggleExplode,
     Action::NewDrawing,
-    Action::CycleDisplay,
     Action::ExportStl,
     Action::ExportStep,
 ];
@@ -413,6 +412,8 @@ pub struct App {
     group_choice: Vec<Tool>,
     /// Which set of tools the bar shows.
     ribbon: Ribbon,
+    /// The row of display styles is open beside its button in the view.
+    display_open: bool,
     /// What kind of work was on screen when the bar last looked: an assembly, a sketch.
     ribbon_seen: (bool, bool),
     /// The bar changed the assembly this frame.
@@ -543,6 +544,7 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             group_choice: TOOL_GROUPS.iter().map(|g| g.1[0]).collect(),
             ribbon: Ribbon::Solid,
+            display_open: false,
             ribbon_seen: (false, false),
             ribbon_changed: false,
             recent: vec![],
@@ -1475,16 +1477,7 @@ impl App {
             },
             Action::NormalTo => self.normal_to(),
             // Opens the row of styles; it stays until one is chosen.
-            Action::CycleDisplay => {
-                // Round the four styles in turn.
-                self.display = match self.display {
-                    Display::ShadedEdges => Display::Shaded,
-                    Display::Shaded => Display::HiddenRemoved,
-                    Display::HiddenRemoved => Display::Wireframe,
-                    Display::Wireframe => Display::ShadedEdges,
-                };
-                self.scene_dirty = true;
-            }
+            Action::CycleDisplay => self.display_open = !self.display_open,
             Action::ToggleChat => self.chat.toggle(),
             // Asking for the style already showing goes back to the usual one, so W switches wireframe on and off.
             Action::Show(style) => {
@@ -3524,7 +3517,62 @@ if open == Some(true) {
         }
         response.on_hover_text("Click an axis to look along it");
 
-        // Views, display styles, section and the rest are on the View tab of the bar, and on the keyboard.
+        let mut y = area.bottom() + 8.0;
+        // The size the buttons above came out at, so the style buttons match them.
+        let mut size = egui::vec2(theme::HIT, theme::HIT);
+        for action in [Action::Fit, Action::ViewIso, Action::NormalTo, Action::ToggleProjection, Action::ToggleSection, Action::ToggleExplode, Action::CycleDisplay] {
+            let slot = Rect::from_min_size(Pos2::new(rect.right() - 58.0 - theme::HIT / 2.0, y), egui::vec2(theme::HIT, theme::HIT));
+            let (glyph, name) = action.info();
+            let active = (action == Action::ToggleProjection && !self.camera.orthographic) || (action == Action::ToggleExplode && self.assembly.as_ref().is_some_and(|d| d.explode > 0.0));
+            let tip = match action.shortcut() {
+                Some(s) => format!("{name}  ({})", ui.ctx().format_shortcut(&s)),
+                None => name.to_string(),
+            };
+            if !self.enabled(action) {
+                continue;
+            }
+            if action == Action::CycleDisplay {
+                // The button shows the style in use. A click opens the four styles in a row
+                // to its left, and they stay until one is chosen (or the button is clicked again).
+                let (_, now) = Action::Show(self.display).info();
+                let slot = Rect::from_center_size(slot.center(), size);
+                let fill = |on: bool| if on { theme::accent_wash() } else { theme::veil(true) };
+                let main = ui.put(slot, egui::Button::new("").min_size(size).fill(fill(self.display_open)));
+                display_icon(ui.painter(), slot.center(), self.display, theme::text());
+                if main.on_hover_text(format!("Display style: {now}")).clicked() {
+                    self.display_open = !self.display_open;
+                }
+                let open = ui.ctx().animate_bool_with_time(ui.scope_id().with("display styles"), self.display_open, 0.12);
+                if open > 0.0 {
+                    let styles = [Display::Wireframe, Display::HiddenRemoved, Display::Shaded, Display::ShadedEdges];
+                    for (i, style) in styles.into_iter().enumerate() {
+                        let offset = (i + 1) as f32 * (size.x + 4.0) * open;
+                        let place = slot.translate(egui::vec2(-offset, 0.0));
+                        let choice = Action::Show(style);
+                        let tip = match choice.shortcut() {
+                            Some(s) => format!("{}  ({})", choice.info().1, ui.ctx().format_shortcut(&s)),
+                            None => choice.info().1.to_string(),
+                        };
+                        let button = ui.put(place, egui::Button::new("").min_size(size).fill(fill(self.display == style)));
+                        display_icon(ui.painter(), place.center(), style, theme::text().gamma_multiply(open));
+                        if button.on_hover_text(tip).clicked() && self.display_open {
+                            self.display = style;
+                            self.scene_dirty = true;
+                            self.display_open = false;
+                        }
+                    }
+                }
+                y += theme::HIT + 4.0;
+                continue;
+            }
+            let button = egui::Button::new(RichText::new(glyph).size(16.0)).selected(active).fill(theme::veil(true));
+            let placed = ui.put(slot, button);
+            size = placed.rect.size();
+            if placed.on_hover_text(tip).clicked() {
+                self.pending.push(action);
+            }
+            y += theme::HIT + 4.0;
+        }
     }
 
     /// While a plane is being chosen: says so, top centre, with a way out.
@@ -3790,7 +3838,7 @@ if open == Some(true) {
             "empty" => self.tree_hover_plane = None,
             "wireframe" => self.display = Display::Wireframe,
             "hidden" => self.display = Display::HiddenRemoved,
-            "styles" => self.ribbon = Ribbon::View,
+            "styles" => self.display_open = true,
             "tabs" => {
                 self.project = Some(std::env::current_dir().unwrap_or_default().join("examples"));
                 self.new_tab();
@@ -4687,3 +4735,27 @@ impl App {
     }
 }
 
+/// A small cube drawn the way each display style shows a part, for the style buttons.
+fn display_icon(painter: &egui::Painter, center: Pos2, style: Display, color: Color32) {
+    let r = 8.0;
+    let corner = |k: usize| center + egui::Vec2::angled(std::f32::consts::TAU * (k as f32 / 6.0 - 0.25)) * r;
+    // Corners run clockwise from the top; the nearest corner of the cube sits at the centre.
+    let (top, upper_right, lower_right, bottom, lower_left, upper_left) = (corner(0), corner(1), corner(2), corner(3), corner(4), corner(5));
+    let line = Stroke::new(1.3, color);
+    if matches!(style, Display::ShadedEdges | Display::Shaded) {
+        for (face, strength) in [([top, upper_right, center, upper_left], 0.22), ([upper_left, center, bottom, lower_left], 0.45), ([center, upper_right, lower_right, bottom], 0.7)] {
+            painter.add(egui::Shape::convex_polygon(face.to_vec(), color.gamma_multiply(strength), Stroke::NONE));
+        }
+    }
+    if style != Display::Shaded {
+        painter.add(egui::Shape::closed_line(vec![top, upper_right, lower_right, bottom, lower_left, upper_left], line));
+        for end in [upper_left, upper_right, bottom] {
+            painter.line_segment([center, end], line);
+        }
+    }
+    if style == Display::Wireframe {
+        for end in [top, lower_left, lower_right] {
+            painter.extend(egui::Shape::dashed_line(&[center, end], Stroke::new(1.0, color.gamma_multiply(0.75)), 2.0, 1.8));
+        }
+    }
+}
