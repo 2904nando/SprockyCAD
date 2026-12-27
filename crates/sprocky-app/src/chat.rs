@@ -109,6 +109,10 @@ pub enum Ask {
     Assemble(Value),
     /// A picture of the assembly on screen.
     LookAtAssembly(Value),
+    /// Make or change a drawing, or just read it.
+    Drawing(Value),
+    /// A picture of the drawing on screen.
+    LookAtDrawing,
 }
 
 /// Changes waiting for the person's verdict.
@@ -155,6 +159,8 @@ pub struct Chat {
     pub workspace: String,
     /// The tab on screen is an assembly: part tools do not apply to it.
     pub in_assembly: bool,
+    /// The tab on screen is a drawing.
+    pub in_drawing: bool,
     /// The folder of the project being worked on. Its `.sprocky` folder keeps the notes and past sessions.
     pub project: Option<std::path::PathBuf>,
     /// The file this session is saved to, once it has something in it.
@@ -227,6 +233,7 @@ impl Chat {
             other_changes: 0,
             workspace: String::new(),
             in_assembly: false,
+            in_drawing: false,
             project: None,
             session_file: None,
             saved_mark: (0, 0, 0),
@@ -754,6 +761,15 @@ impl Chat {
             self.asks.push((Ask::LookAtAssembly(request.args.clone()), request.reply));
             return false;
         }
+        if self.in_drawing && request.tool == "look" {
+            self.items.push(Item::Step(Step { title: "Looked at the drawing".into(), detail: String::new(), ok: true, feature: None, checkpoint: None, undone: false, from: from.clone(), doc: self.active_doc.clone() }));
+            self.asks.push((Ask::LookAtDrawing, request.reply));
+            return false;
+        }
+        if self.in_drawing && matches!(request.tool.as_str(), "apply" | "print_check" | "save_part") {
+            let _ = request.reply.send(ToolResult::failed("The tab on screen is a drawing, which has no features of its own. Use `drawing` to change it (it is saved as you go), or `tabs` to bring the part on screen first."));
+            return false;
+        }
         if self.in_assembly && matches!(request.tool.as_str(), "apply" | "print_check" | "save_part") {
             let _ = request.reply.send(ToolResult::failed("The tab on screen is an assembly, which has no features of its own. Use `assemble` to add parts and mates (and `save_as` there to save it), or `new_part` to start another part."));
             return false;
@@ -797,6 +813,26 @@ impl Chat {
                 let did = if request.args.as_object().is_none_or(|o| o.is_empty()) { "Read the assembly".to_string() } else { format!("Assembled: {} added, {} mated", count(request.args["add_parts"].as_array().map_or(0, Vec::len), "part"), count(request.args["mates"].as_array().map_or(0, Vec::len), "pair")) };
                 self.items.push(Item::Info(format!("{}  {did}", icon::STACK)));
                 self.asks.push((Ask::Assemble(request.args.clone()), request.reply));
+                return false;
+            }
+            "drawing" => {
+                let count = |key: &str| request.args[key].as_array().map_or(0, Vec::len);
+                let did = if request.args.as_object().is_none_or(|o| o.is_empty()) {
+                    "Read the drawing".to_string()
+                } else if let Some(of) = request.args["standard_views_of"].as_str() {
+                    format!("Drew the views of {of}")
+                } else if let Some(file) = request.args["export"].as_str() {
+                    format!("Wrote the drawing to {file}")
+                } else {
+                    let parts: Vec<String> = [("views", "views"), ("dimensions", "dimensions"), ("notes", "notes"), ("draw", "lines"), ("balloons", "balloons")].iter().filter(|(k, _)| count(k) > 0).map(|(k, n)| format!("{} {n}", count(k))).collect();
+                    if parts.is_empty() { "Changed the drawing".to_string() } else { format!("Drawing: {} added", parts.join(", ")) }
+                };
+                self.items.push(Item::Info(format!("{}  {did}", icon::FILE_TEXT)));
+                self.asks.push((Ask::Drawing(request.args.clone()), request.reply));
+                return false;
+            }
+            "get_part" if self.in_drawing => {
+                self.asks.push((Ask::Drawing(json!({})), request.reply));
                 return false;
             }
             "get_part" if self.in_assembly => {

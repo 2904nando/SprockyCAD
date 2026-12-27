@@ -8,6 +8,7 @@
 pub mod assembly;
 pub mod command;
 pub mod crash;
+pub mod drawing;
 pub mod engine;
 pub mod error;
 pub mod kernel;

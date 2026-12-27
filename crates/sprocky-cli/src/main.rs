@@ -118,6 +118,16 @@ fn main() -> ExitCode {
             sprocky_app::report::set_build(sprocky_app::report::Build { version: update::VERSION.into(), channel: update::channel(), commit: update::COMMIT.into(), target: update::TARGET.into() });
             finish(sprocky_app::run())
         }
+        ["drawing", file, out] => {
+            // Write a drawing out as PDF, DXF, SVG or PNG, drawing its views from the parts as they are now.
+            let written = sprocky_app::export_drawing(std::path::Path::new(file), std::path::Path::new(out)).map(|problems| {
+                for problem in problems {
+                    eprintln!("note: {problem}");
+                }
+                println!("{out}");
+            });
+            finish(written)
+        }
         ["assemble", path] => {
             // Solve an assembly's mates, write the parts' new places back, and say how it went.
             let solved = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}")).and_then(|text| serde_json::from_str::<sprocky_core::assembly::Assembly>(&text).map_err(|e| format!("{path}: {e}"))).and_then(|mut assembly| {
@@ -164,7 +174,7 @@ fn main() -> ExitCode {
         ["channel", name] => finish(update::switch_channel(name)),
         _ => {
             eprintln!(
-                "usage:\n  sprocky                      open the app\n  sprocky run <script.json>\n  sprocky serve\n  sprocky assemble <file.assembly.json>   solve an assembly's mates\n  sprocky mcp [--file <part.json>]   MCP server for AI agents\n  sprocky version\n  sprocky update [--force]\n  sprocky channel [stable | main | preview/<name>]"
+                "usage:\n  sprocky                      open the app\n  sprocky run <script.json>\n  sprocky serve\n  sprocky assemble <file.assembly.json>   solve an assembly's mates\n  sprocky drawing <file.drawing.json> <out.pdf|.dxf|.svg|.png>   write a drawing out\n  sprocky mcp [--file <part.json>]   MCP server for AI agents\n  sprocky version\n  sprocky update [--force]\n  sprocky channel [stable | main | preview/<name>]"
             );
             ExitCode::from(2)
         }

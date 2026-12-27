@@ -3,7 +3,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-const KINDS: [&str; 2] = [".sprocky.json", ".assembly.json"];
+const KINDS: [&str; 3] = [".sprocky.json", ".assembly.json", ".drawing.json"];
 
 fn kind_of(file: &Path) -> Option<&'static str> {
     let name = file.file_name()?.to_string_lossy().to_lowercase();
@@ -38,7 +38,7 @@ pub fn files(folder: &Path) -> Vec<PathBuf> {
 pub fn name_of(folder: &Path, file: &Path) -> String {
     let inside = file.strip_prefix(folder).unwrap_or(file);
     let mut name = inside.components().filter_map(|c| if let Component::Normal(n) = c { Some(n.to_string_lossy().into_owned()) } else { None }).collect::<Vec<_>>().join("/");
-    for ending in [".json", ".sprocky", ".assembly"] {
+    for ending in [".json", ".sprocky", ".assembly", ".drawing"] {
         if name.to_lowercase().ends_with(ending) {
             name.truncate(name.len() - ending.len());
         }
@@ -48,7 +48,7 @@ pub fn name_of(folder: &Path, file: &Path) -> String {
 
 fn bare(name: &str) -> String {
     let mut name = name.trim().replace('\\', "/");
-    for ending in [".json", ".sprocky", ".assembly"] {
+    for ending in [".json", ".sprocky", ".assembly", ".drawing"] {
         if name.to_lowercase().ends_with(ending) {
             name.truncate(name.len() - ending.len());
         }
@@ -101,7 +101,7 @@ pub fn relative(from: &Path, file: &Path) -> String {
 pub struct Renamed {
     pub from: PathBuf,
     pub to: PathBuf,
-    /// The assemblies whose files were rewritten to name the part by its new place.
+    /// The assemblies and drawings whose files were rewritten to name the part by its new place.
     pub assemblies: Vec<PathBuf>,
 }
 
@@ -137,19 +137,21 @@ pub fn rename(folder: &Path, from: &str, to: &str) -> Result<Renamed, String> {
     // Assemblies name their parts by file: point each one that used the old name at the new, and, if it is an
     // assembly that moved, its own parts from where it now is.
     let mut assemblies = vec![];
-    for file in files(folder).into_iter().filter(|f| kind_of(f) == Some(".assembly.json")) {
+    for file in files(folder).into_iter().filter(|f| matches!(kind_of(f), Some(".assembly.json" | ".drawing.json"))) {
         let Some(mut value) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { continue };
+        // An assembly names its parts' files; a drawing, the files its views show.
+        let (list, field) = if kind_of(&file) == Some(".drawing.json") { ("views", "source") } else { ("parts", "file") };
         let here = file.parent().unwrap_or(folder).to_path_buf();
         // Where this assembly's parts were written relative to: its own old place, if it is the file that moved.
         let was_here = if tidy(&file) == tidy(&new) { old.parent().unwrap_or(folder).to_path_buf() } else { here.clone() };
         let mut changed = false;
-        for part in value["parts"].as_array_mut().into_iter().flatten() {
-            let Some(named) = part["file"].as_str() else { continue };
+        for part in value[list].as_array_mut().into_iter().flatten() {
+            let Some(named) = part[field].as_str() else { continue };
             let target = tidy(&was_here.join(named));
             let target = if target == tidy(&old) { new.clone() } else { target };
             let now = relative(&here, &target);
             if now != named {
-                part["file"] = serde_json::Value::String(now);
+                part[field] = serde_json::Value::String(now);
                 changed = true;
             }
         }

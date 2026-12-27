@@ -1,77 +1,106 @@
 # Where SprockyCAD could go next
 
-Ideas, ordered inside each group by how much they would change the experience
-for the effort. Nothing here is promised; it is a menu.
+Two lists: what is known to be missing from what is already there, and what
+could be built next. Nothing here is promised; it is a menu. Version 0.9.0.
 
-## What makes it shine: the assistant
+## Known gaps
 
-The assistant is what no other small CAD has. These make it something people
-show each other.
+Things that exist and stop short. Each is small next to a new feature, and
+they are the first thing someone using the program for real work will meet.
 
-1. **Ghost preview.** Draw what is under review in a tint (added material
-   green, removed red) over the part as it was, so a change is judged at a
-   glance instead of by reading steps.
-2. **Print-ready in one message.** `print_check` already measures overhang and
-   bed contact for each way up. Next: wall-thickness and bridge checks, and a
-   "Make printable" button that runs check → fix → check and reports the
-   before and after numbers.
-3. **From a photo or drawing to a part.** Pictures already reach the model.
-   Add a "set the scale" step (click two points, type the distance) so
-   dimensions read off a photo are real.
-4. **Explain and tidy.** "Explain this part" walks the tree in plain words;
-   "Tidy" renames `Extrude7` to what it is and fully defines loose sketches.
-5. **Variations.** "Three versions of this bracket" built side by side as
-   switchable alternatives, keep one.
-6. **Parameters by name.** Named dimensions (`wall = 6`) that features refer
-   to, so "make the wall 8" is one edit, by you or the assistant, and a part
-   becomes a family of parts.
-7. **Saved chats and a recipe.** Keep the conversation with the part; export
-   the steps that were kept as a script that rebuilds it.
-8. **Voice.** Hold a key, say the change. The plumbing (notes mid-build) is
-   already there.
+### Drawings
 
-## What makes it a real CAD
+- **Sheet dimensions measure, they do not drive.** To set a drawn line to a
+  length you type it while drawing, or in the panel, and tick "keep as it is".
+  Double-clicking a dimension to type the size should do the same.
+- **Trim lets go of relations.** The pieces of a trimmed line or circle are
+  free; they should stay joined to what they were cut against.
+- **Tangent moves both things.** The solver moves everything as little as
+  possible, so a circle made tangent to a line changes size a little. Usually
+  one of the two is meant to stay put; the tool should ask which, or hold the
+  first one clicked.
+- **Projected views from a turned view** do not carry the turn over.
+- **One break per view**, and sections are one flat cut: no stepped, aligned
+  or half sections, and the section line is not drawn on the parent view.
+- **No symbols**: surface finish, welds, geometric tolerances, datum marks.
+- **No fillet, chamfer or pattern** on the drafting sheet.
+- **Circles in views are exported as short line segments** to DXF and PDF, so
+  a laser cutter reading a view's DXF gets polylines. Drafted circles are true.
+- **Several sheets** in one drawing; a revision table.
+- **Dimension to an edge**, not only to its ends: the distance between two
+  parallel edges, picked as edges.
 
-1. **Stable references.** Fillets and "up to face" name edges and faces by a
-   point today; an earlier edit can leave them pointing at nothing. Naming
-   them by what made them is the single biggest robustness gain.
-2. **Hole tool.** Counterbore, countersink and tapped-size holes from a point,
-   with standard sizes.
-3. **Measure.** Click two things: distance, angle, radius. Small, and used
-   constantly.
-4. **Section view.** Cut the view with a plane to see inside.
-5. **Reference geometry.** Planes through three points or at an angle, axes,
-   and patterns about any axis.
-6. **Sketch depth.** Trim and offset for splines and ellipses, text, and
-   projecting solid edges into the sketch as live geometry.
-7. **Assemblies.** Parts as files, mates, and an exploded view. The big one;
-   it wants stable references first.
-8. **Drawings.** Views with dimensions to PDF and DXF.
+### Assemblies and motion
 
-## What makes it easy to hand to people
+- Parts are found in space by their mates only; there is no way to fix a part
+  where it is other than making it the first.
+- Collision during a motion is checked by overlap of the solids at each step;
+  thin parts moving fast between steps can be missed.
+- No limits on a mate (a slider that stops at each end) and no springs.
+- An assembly cannot hold another assembly.
 
-1. **Real installers.** A signed `.app`/`.dmg` on macOS, an installer on
-   Windows, an AppImage on Linux, so nobody needs a terminal.
-2. **First-run tour.** Three clicks to a first part, and example parts to open.
-3. **Open what people have.** STEP and STL import, so it is useful on day one.
-4. **3MF export** with units, for slicers.
-5. **Crash safety.** Autosave and recovery; an error report the user can read
-   and choose to send.
-6. **A gallery.** Parts people made, each with the prompt or steps that made
-   it, opening straight in the app.
+### Modelling
 
-## Suggested order
+- **References by position.** A fillet names its edges by a point on them. It
+  follows an edit where it is clear which edge was meant, and can still lose
+  one. Naming edges by what made them is the real fix.
+- No named parameters: "make the wall 8" is an edit per feature.
+- No STEP or STL **import**. Export only.
+- No draft or rib; sweeps follow lines and arcs only, not splines.
+- Sketch trim and offset do not work on splines and ellipses; no text in
+  sketches.
 
-Ghost preview, measure and the hole tool are each small and make every
-session better. Stable references comes next because assemblies and reliable
-AI edits both stand on it. Real installers before telling many people.
+### The assistant
 
-## Later: simulation beyond motion
+- It cannot see a motion play; it reads positions and collisions as numbers.
+- Web research needs the provider to allow it, and is off until switched on.
+- No review step for drawings: its changes to a sheet are saved as it goes
+  (undo takes them back).
 
-Motion today is kinematic: parts go where their mates and couplings say. The steps after it, in order:
+### The program
 
-1. **Materials and mass**: a material per part (density first), giving mass, centre of gravity and inertia. Needed by everything below.
-2. **Forces along the motion**: with masses and a driving torque or speed, the loads at each joint through the cycle.
-3. **Stress analysis (FEA)**: a volume mesher and a linear solver as an optional add-on, not in the core build, showing stress and deflection as a heatmap on the part.
-4. **The assistant in the loop**: parts are lists of commands, so the assistant can read a stress result, change a wall or add a rib, and run it again until it meets a target.
-5. **Organic shapes (topology optimisation)**: the result is a mesh, not sketches and extrudes, so it needs a mesh-body feature or a way to rebuild smooth surfaces from it.
+- **Side by side** shows one live tab and pictures of the others, and a
+  drawing that is not the live one shows only a placeholder.
+- **Unsigned builds.** macOS and Windows warn on first run until a signing
+  certificate is added ([SIGNING.md](SIGNING.md)).
+- No first-run tour or example parts to open.
+- Only parts of the app have been driven by a real mouse in testing. The
+  drawing tools that have not: Detail, Section, Balloon, the Add part menu.
+
+## What could come next
+
+In the order agreed so far.
+
+1. **Materials and mass.** A material per part (a short built-in list:
+   plastics for printing, aluminium, steel, brass, wood), giving density,
+   colour and strength. Mass, centre of mass and moments of inertia for a part
+   and for an assembly; the material and mass filled into a drawing's title
+   block and parts list. The assistant can answer "how heavy is it" and "will
+   it balance".
+2. **Loads through a motion.** With masses known: the torque a drive needs
+   through its travel, the force at each joint, as a plot against the drive's
+   position. Gravity, and a load applied to a part.
+3. **Stress analysis** as an optional add-on: fix some faces, load others, and
+   see where a part is stressed and how far it bends, as colours on the part.
+   Linear, static, one part at a time to begin with.
+4. **The assistant improving parts.** Feed the analysis back: "make this
+   bracket lighter without letting it bend more than 0.5 mm". It changes
+   dimensions, runs the analysis again and shows the trade. Later, shapes it
+   grows itself (topology optimization).
+
+Smaller things that would fit between those:
+
+- **Named parameters** (`wall = 6`) that features and drawings refer to.
+- **STEP and STL import**, so the program is useful on day one with files
+  people already have.
+- **Stable references**, before the modelling tools multiply.
+- **Driving dimensions and symbols on drawings** (the gaps above).
+- **A first-run tour** and a few example projects.
+- **3MF export** with units and material, for slicers.
+
+## Done, from earlier versions of this list
+
+Ghost preview of the assistant's changes, saved chats, print checks, the hole
+tool, measure, section view, reference planes, assemblies with mates, motion
+and exploded views, drawings, installers, error reports with recovery copies,
+tabs and projects.

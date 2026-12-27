@@ -40,6 +40,8 @@ pub enum Action {
     ToggleSection,
     /// Pull an assembly's parts apart to show how it goes together, or put it back.
     ToggleExplode,
+    /// Start a drawing: of what is on screen if it is saved, else a blank sheet.
+    NewDrawing,
     ExportStl,
     ExportStep,
     Undo,
@@ -171,6 +173,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::ToggleSplit,
     Action::ToggleSection,
     Action::ToggleExplode,
+    Action::NewDrawing,
     Action::ExportStl,
     Action::ExportStep,
 ];
@@ -202,6 +205,7 @@ impl Action {
             Action::New => (icon::FILE_PLUS, "New part"),
             Action::NewProject => (icon::FOLDER_PLUS, "New project…"),
             Action::NewAssembly => (icon::STACK, "New assembly"),
+            Action::NewDrawing => (icon::FILE_TEXT, "New drawing"),
             Action::OpenFolder => (icon::FOLDER, "Open project folder…"),
             Action::CloseTab => (icon::X, "Close this tab"),
             Action::NextTab => (icon::ARROW_RIGHT, "Next tab"),
@@ -439,6 +443,8 @@ pub struct App {
     next_doc: u64,
     /// The tab on screen is an assembly, not a part.
     assembly: Option<crate::assembly_ui::AssemblyDoc>,
+    /// The tab on screen is a drawing: a sheet, not a model.
+    drawing: Option<crate::drawing_ui::DrawingDoc>,
     /// The assembly was drawn in a new pose without making its faces and edges pickable there yet.
     pose_stale: bool,
     /// In an assembly, which part each triangle of the mesh on screen belongs to.
@@ -455,6 +461,10 @@ pub struct App {
     agent_acting: bool,
     /// The tab the tab row last scrolled into view.
     tab_shown: usize,
+    /// The tab being dragged along the bar.
+    tab_drag: Option<usize>,
+    /// A file being dragged out of the project list, to drop on a drawing.
+    file_drag: Option<PathBuf>,
     assembly_demo: bool,
     /// Steps of the side-by-side picture for the documentation still to do.
     split_demo: u8,
@@ -485,6 +495,7 @@ struct Parked {
     expanded: std::collections::HashSet<String>,
     display: Display,
     assembly: Option<crate::assembly_ui::AssemblyDoc>,
+    drawing: Option<crate::drawing_ui::DrawingDoc>,
     id: u64,
     /// The assistant's changes in it that are still waiting for review, and the body before them.
     review: Option<crate::chat::Review>,
@@ -496,7 +507,7 @@ struct Parked {
 
 fn tab_title(path: &Option<PathBuf>) -> String {
     let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
-    name.trim_end_matches(".json").trim_end_matches(".sprocky").trim_end_matches(".assembly").to_string()
+    name.trim_end_matches(".json").trim_end_matches(".sprocky").trim_end_matches(".assembly").trim_end_matches(".drawing").to_string()
 }
 
 impl App {
@@ -559,6 +570,7 @@ impl App {
             doc_id: 0,
             next_doc: 1,
             assembly: None,
+            drawing: None,
             pose_stale: false,
             tri_owner: vec![],
             dragging_part: None,
@@ -567,6 +579,8 @@ impl App {
             section: None,
             agent_acting: false,
             tab_shown: usize::MAX,
+            tab_drag: None,
+            file_drag: None,
             split_demo: 0,
             assembly_demo: false,
         }
@@ -635,6 +649,17 @@ impl App {
     }
 
     fn refresh_mesh(&mut self) {
+        if self.drawing.is_some() {
+            // A sheet, not a model: nothing for the 3D view.
+            self.faces = FaceMap::default();
+            self.edges = EdgeMap::default();
+            self.last_mesh = None;
+            if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
+                scene.set_mesh(&render.device, None, &[], &[]);
+            }
+            self.scene_dirty = true;
+            return;
+        }
         if self.assembly.is_some() {
             return self.refresh_assembly();
         }
@@ -697,8 +722,8 @@ impl App {
         self.tabs
             .iter()
             .map(|tab| match tab {
-                Some(doc) => (if doc.assembly.is_some() && doc.path.is_none() { "New assembly".to_string() } else { tab_title(&doc.path) }, doc.assembly.is_some(), doc.modified, doc.review.is_some(), false),
-                None => (if self.assembly.is_some() && self.path.is_none() { "New assembly".to_string() } else { tab_title(&self.path) }, self.assembly.is_some(), self.modified, self.chat.reviewing(), true),
+                Some(doc) => (if doc.drawing.is_some() && doc.path.is_none() { "New drawing".to_string() } else if doc.assembly.is_some() && doc.path.is_none() { "New assembly".to_string() } else { tab_title(&doc.path) }, doc.assembly.is_some(), doc.modified, doc.review.is_some(), false),
+                None => (if self.drawing.is_some() && self.path.is_none() { "New drawing".to_string() } else if self.assembly.is_some() && self.path.is_none() { "New assembly".to_string() } else { tab_title(&self.path) }, self.assembly.is_some(), self.modified, self.chat.reviewing(), true),
             })
             .collect()
     }
@@ -741,10 +766,16 @@ impl App {
         if let Some(doc) = &mut self.assembly {
             doc.file_renamed(own.as_deref(), &done.from, &done.to);
         }
+        if let Some(doc) = &mut self.drawing {
+            doc.file_renamed(own.as_deref(), &done.from, &done.to);
+        }
         for tab in self.tabs.iter_mut().flatten() {
             moved(&mut tab.path);
             let own = tab.path.clone();
             if let Some(doc) = &mut tab.assembly {
+                doc.file_renamed(own.as_deref(), &done.from, &done.to);
+            }
+            if let Some(doc) = &mut tab.drawing {
                 doc.file_renamed(own.as_deref(), &done.from, &done.to);
             }
         }
@@ -755,6 +786,10 @@ impl App {
 
     /// A part was saved: every open assembly that uses it shows the new shape.
     fn part_saved(&mut self, file: &std::path::Path) {
+        // Drawings that show it are made again from the new shape.
+        for doc in self.tabs.iter_mut().flatten().filter_map(|d| d.drawing.as_mut()).chain(self.drawing.as_mut()) {
+            doc.file_changed(file);
+        }
         for doc in self.tabs.iter_mut().flatten().filter_map(|d| d.assembly.as_mut()) {
             doc.part_saved(file);
         }
@@ -831,6 +866,7 @@ impl App {
             expanded: std::mem::take(&mut self.expanded),
             display: self.display,
             assembly: self.assembly.take(),
+            drawing: self.drawing.take(),
             id,
             review,
             review_base,
@@ -853,6 +889,7 @@ impl App {
         self.expanded = doc.expanded;
         self.display = doc.display;
         self.assembly = doc.assembly;
+        self.drawing = doc.drawing;
         self.doc_id = doc.id;
         self.chat.active_doc = doc.id;
         self.chat.put_review(doc.review);
@@ -934,7 +971,25 @@ impl App {
         if self.path.as_ref() == Some(&path) {
             return;
         }
-        let blank = self.path.is_none() && !self.modified && self.engine.features().is_empty() && self.assembly.is_none();
+        let blank = self.path.is_none() && !self.modified && self.engine.features().is_empty() && self.assembly.is_none() && self.drawing.is_none();
+        if path.to_string_lossy().ends_with(".drawing.json") {
+            match crate::drawing_ui::DrawingDoc::open(&path) {
+                Ok(doc) => {
+                    if !blank {
+                        if self.held_here().is_some() {
+                            return self.new_tab(); // says why not
+                        }
+                        self.new_tab();
+                    }
+                    self.drawing = Some(doc);
+                    self.path = Some(path);
+                    self.modified = false;
+                    self.refresh_mesh();
+                }
+                Err(e) => self.toast(ToastKind::Bad, format!("{}: {e}", tab_title(&Some(path))), None),
+            }
+            return;
+        }
         if path.to_string_lossy().ends_with(".assembly.json") {
             match crate::assembly_ui::AssemblyDoc::open(&path) {
                 Ok(doc) => {
@@ -974,63 +1029,167 @@ impl App {
     /// The row of open documents under the toolbar.
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let active = self.active_tab();
-        let (mut go, mut close) = (None, None);
+        let (mut go, mut close, mut swap, mut tear) = (None, Vec::new(), None, None);
         let jump = std::mem::replace(&mut self.tab_shown, active) != active;
+        let bar = ui.max_rect();
+        let count = self.tabs.len();
         ui.horizontal_centered(|ui| {
             // "Side by side" keeps its place at the right; the tabs scroll in what is left.
             let side = if self.tabs.len() > 1 || self.split { 118.0 } else { 0.0 };
             let room = (ui.available_width() - side).max(60.0);
             let over = ui.rect_contains_pointer(ui.max_rect());
-            egui::ScrollArea::horizontal().max_width(room).auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            egui::ScrollArea::horizontal().max_width(room).auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).scroll_source(egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..egui::scroll_area::ScrollSource::ALL }).show(ui, |ui| {
                 // An ordinary mouse wheel scrolls the tabs sideways.
                 let wheel = ui.input(|i| i.smooth_scroll_delta);
                 if over && wheel.y != 0.0 && wheel.x == 0.0 {
                     ui.scroll_with_delta(egui::vec2(wheel.y, 0.0));
                 }
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let mut pills: Vec<Rect> = Vec::with_capacity(count);
                     for (i, tab) in self.tabs.iter().enumerate() {
-                        let (path, modified, together) = match tab {
-                            Some(doc) => (&doc.path, doc.modified, doc.assembly.is_some()),
-                            None => (&self.path, self.modified, self.assembly.is_some()),
+                        let (path, modified, together, sheet) = match tab {
+                            Some(doc) => (&doc.path, doc.modified, doc.assembly.is_some(), doc.drawing.is_some()),
+                            None => (&self.path, self.modified, self.assembly.is_some(), self.drawing.is_some()),
                         };
                         let on = i == active;
-                        let title = if together && path.is_none() { "New assembly".to_string() } else { tab_title(path) };
-                        let text = RichText::new(format!("{}  {}{}", if together { icon::STACK } else { icon::CUBE }, title, if modified { "  •" } else { "" })).size(12.5).color(if on { theme::text() } else { theme::muted() });
-                        let button = ui.add(egui::Button::new(text).fill(if on { theme::viewport() } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if on { theme::border() } else { Color32::TRANSPARENT })).min_size(egui::vec2(0.0, 24.0)));
+                        let title = if sheet && path.is_none() { "New drawing".to_string() } else if together && path.is_none() { "New assembly".to_string() } else { tab_title(path) };
+                        let text = RichText::new(format!("{}  {}{}", if sheet { icon::FILE_TEXT } else if together { icon::STACK } else { icon::CUBE }, title, if modified { "  •" } else { "" })).size(12.5).color(if on { theme::text() } else { theme::muted() });
+                        // One pill holds the name and its close button, so it is plain which tab the × belongs to.
+                        let held = self.tab_drag == Some(i);
+                        let pill = egui::Frame::new()
+                            .fill(if on { theme::viewport() } else if held { theme::hover() } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::new(1.0, if on || held { theme::border() } else { Color32::TRANSPARENT }))
+                            .corner_radius(5.0)
+                            .inner_margin(egui::Margin { left: 8, right: 4, top: 2, bottom: 2 })
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let name = ui.add(egui::Label::new(text).selectable(false).sense(Sense::click_and_drag()));
+                                let shut = ui.add(egui::Button::new(RichText::new(icon::X).size(10.0).color(if on { theme::muted() } else { theme::faint() })).frame(false).min_size(egui::vec2(16.0, 18.0))).on_hover_text("Close");
+                                (name, shut.clicked())
+                            });
+                        let (name, shut) = pill.inner;
+                        pills.push(pill.response.rect);
                         if on && jump {
-                            button.scroll_to_me(Some(Align::Center));
+                            pill.response.scroll_to_me(Some(Align::Center));
                         }
-                        let button = button.on_hover_text(path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Not saved yet".into()));
-                        if button.clicked() {
+                        if name.clicked() {
                             go = Some(i);
                         }
-                        if button.middle_clicked() || ui.add(egui::Button::new(RichText::new(icon::X).size(10.0).color(theme::faint())).frame(false)).on_hover_text("Close").clicked() {
-                            close = Some(i);
+                        if name.middle_clicked() || shut {
+                            close.push(i);
                         }
-                        ui.add_space(4.0);
+                        if name.drag_started() {
+                            self.tab_drag = Some(i);
+                        }
+                        let name = name.on_hover_text(path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Not saved yet".into()));
+                        name.context_menu(|ui| {
+                            ui.set_min_width(170.0);
+                            if ui.button("Close").clicked() {
+                                close.push(i);
+                                ui.close();
+                            }
+                            if ui.add_enabled(count > 1, egui::Button::new("Close others")).clicked() {
+                                close.extend((0..count).filter(|&k| k != i));
+                                ui.close();
+                            }
+                            if ui.add_enabled(i > 0, egui::Button::new("Close all to the left")).clicked() {
+                                close.extend(0..i);
+                                ui.close();
+                            }
+                            if ui.add_enabled(i + 1 < count, egui::Button::new("Close all to the right")).clicked() {
+                                close.extend(i + 1..count);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.add_enabled(count > 1, egui::Button::new("Show side by side")).clicked() {
+                                tear = Some(i);
+                                ui.close();
+                            }
+                        });
                     }
-                    if ui.add(egui::Button::new(RichText::new(icon::PLUS).size(13.0).color(theme::muted())).frame(false)).on_hover_text("New part in a new tab").clicked() {
-                        self.pending.push(Action::New);
+                    // The drag is followed by which tab it is, not by the widget under the pointer: once two tabs
+                    // change places the widget that began the drag belongs to the other one.
+                    let (down, at) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+                    if let Some(i) = self.tab_drag.filter(|&i| i < count) {
+                        if down {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            if let Some(at) = at.filter(|p| p.y <= bar.bottom() + 24.0) {
+                                // It changes places with a neighbour once the pointer is past that neighbour's middle.
+                                if i > 0 && at.x < pills[i - 1].center().x {
+                                    swap = Some((i, i - 1));
+                                } else if i + 1 < count && at.x > pills[i + 1].center().x {
+                                    swap = Some((i, i + 1));
+                                }
+                            }
+                        } else {
+                            self.tab_drag = None;
+                            // Let go over the view: show the tabs side by side, with this one in hand.
+                            if at.is_some_and(|p| p.y > bar.bottom() + 24.0) && count > 1 {
+                                tear = Some(i);
+                            }
+                        }
+                    } else {
+                        self.tab_drag = None;
                     }
-                    if ui.add(egui::Button::new(RichText::new(format!("{}  Assembly", icon::STACK)).size(12.0).color(theme::muted())).frame(false)).on_hover_text("New assembly: put parts together with mates").clicked() {
-                        self.pending.push(Action::NewAssembly);
-                    }
+                    ui.add_space(2.0);
+                    // One button for everything new.
+                    ui.menu_button(RichText::new(icon::PLUS).size(13.0).color(theme::muted()), |ui| {
+                        ui.set_min_width(170.0);
+                        for (action, glyph, label, hint) in [
+                            (Action::New, icon::CUBE, "New part", "An empty part in a new tab"),
+                            (Action::NewAssembly, icon::STACK, "New assembly", "Put saved parts together with mates"),
+                            (Action::NewDrawing, icon::FILE_TEXT, "New drawing", "Views of what is on screen on a sheet, or a blank sheet to draw on"),
+                        ] {
+                            if ui.add_enabled(self.enabled(action), egui::Button::new(format!("{glyph}  {label}"))).on_hover_text(hint).clicked() {
+                                self.pending.push(action);
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("New part, assembly or drawing");
                 });
             });
             if side > 0.0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let text = RichText::new(format!("{}  Side by side", icon::SQUARES_FOUR)).size(12.0).color(if self.split { theme::accent() } else { theme::muted() });
-                    if ui.add(egui::Button::new(text).frame(false)).on_hover_text("Show the open tabs next to each other. Click one to work in it.").clicked() {
+                    if ui.add(egui::Button::new(text).frame(false)).on_hover_text("Show the open tabs next to each other. Click one to work in it. Dragging a tab down into the view does the same.").clicked() {
                         self.pending.push(Action::ToggleSplit);
                     }
                 });
             }
         });
-        if let Some(i) = close {
-            self.close_tab(i);
+        if let Some((from, to)) = swap {
+            self.move_tab(from, to);
+        } else if !close.is_empty() {
+            self.close_tabs(close);
+        } else if let Some(i) = tear {
+            self.switch_tab(i);
+            self.split = true;
         } else if let Some(i) = go {
             self.switch_tab(i);
+        }
+    }
+
+    /// A tab changes places with another; what is on screen stays on screen.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from < self.tabs.len() && to < self.tabs.len() && from != to {
+            self.tabs.swap(from, to);
+            self.tab_shown = self.active_tab();
+            if self.tab_drag == Some(from) {
+                self.tab_drag = Some(to);
+            }
+        }
+    }
+
+    /// Close several tabs. Each one with unsaved changes still asks, and stays if the answer is no.
+    fn close_tabs(&mut self, mut which: Vec<usize>) {
+        // From the right, so the places of those still to close do not shift.
+        which.sort_unstable_by(|a, b| b.cmp(a));
+        which.dedup();
+        for index in which {
+            self.close_tab(index);
         }
     }
 
@@ -1066,11 +1225,14 @@ impl App {
                         let size = egui::vec2(doc.pictured[0] as f32, doc.pictured[1] as f32);
                         let fitted = Rect::from_center_size(pane.center(), size * (pane.width() / size.x).min(pane.height() / size.y));
                         painter.image(picture, fitted, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                    } else {
+                        // Nothing drawn for it yet (a drawing, or a tab not looked at): say how to get to it.
+                        painter.text(pane.center(), Align2::CENTER_CENTER, "Click to show it here", FontId::proportional(12.5), theme::faint());
                     }
                     painter.rect_stroke(pane, 0.0, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
-                    painter.text(pane.left_top() + egui::vec2(12.0, 10.0), Align2::LEFT_TOP, format!("{}  {}{}", icon::CUBE, tab_title(&doc.path), if doc.modified { "  •" } else { "" }), FontId::proportional(12.5), theme::muted());
+                    painter.text(pane.left_top() + egui::vec2(12.0, 10.0), Align2::LEFT_TOP, format!("{}  {}{}", if doc.drawing.is_some() { icon::FILE_TEXT } else if doc.assembly.is_some() { icon::STACK } else { icon::CUBE }, tab_title(&doc.path), if doc.modified { "  •" } else { "" }), FontId::proportional(12.5), theme::muted());
                     let response = ui.interact(pane, ui.scope_id().with(("pane", tab)), Sense::click());
-                    if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to work in this part").clicked() {
+                    if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to work in this one").clicked() {
                         go = Some(tab);
                     }
                 }
@@ -1120,18 +1282,33 @@ impl App {
         });
         let mut open = None;
         let mut rename: Option<(String, String)> = None;
+        let (mut drag, mut draw) = (None, None);
+        let on_sheet = self.drawing.is_some();
         for file in &self.project_files {
             let here = self.path.as_ref() == Some(file);
             let name = crate::project::name_of(&folder, file);
-            let glyph = if file.to_string_lossy().ends_with(".assembly.json") { icon::STACK } else { icon::CUBE };
+            let glyph = if file.to_string_lossy().ends_with(".assembly.json") { icon::STACK } else if file.to_string_lossy().ends_with(".drawing.json") { icon::FILE_TEXT } else { icon::CUBE };
             let label = RichText::new(format!("{glyph}  {name}")).color(if here { theme::text() } else { theme::muted() });
-            let row = ui.add(egui::Button::new(label).fill(if here { theme::accent_wash() } else { Color32::TRANSPARENT }).frame(here).min_size(egui::vec2(ui.available_width(), theme::ROW)).right_text(""));
+            let sheet = file.to_string_lossy().ends_with(".drawing.json");
+            let row = ui.add(egui::Button::new(label).fill(if here { theme::accent_wash() } else { Color32::TRANSPARENT }).frame(here).min_size(egui::vec2(ui.available_width(), theme::ROW)).right_text("").sense(Sense::click_and_drag()));
             if row.clicked() {
                 open = Some(file.clone());
             }
+            // A part or assembly can be dragged onto a drawing.
+            if row.drag_started() && !sheet {
+                drag = Some(file.clone());
+            }
+            let row = if on_sheet && !sheet { row.on_hover_text("Drag onto the sheet to add views of it") } else { row };
             // Right-click: a new name, or `folder/name` to move it.
             row.context_menu(|ui| {
                 ui.set_min_width(240.0);
+                if !sheet {
+                    if ui.button(format!("{}  New drawing of this", icon::FILE_TEXT)).clicked() {
+                        draw = Some(file.clone());
+                        ui.close();
+                    }
+                    ui.separator();
+                }
                 ui.label(RichText::new("Rename or move").size(12.0).color(theme::muted()));
                 let draft = ui.scope_id().with(("rename", file));
                 let mut text = ui.data_mut(|d| d.get_temp::<String>(draft)).unwrap_or_else(|| name.clone());
@@ -1146,6 +1323,43 @@ impl App {
                     ui.data_mut(|d| d.insert_temp(draft, text));
                 }
             });
+        }
+        if drag.is_some() {
+            self.file_drag = drag;
+        }
+        if let Some(file) = self.file_drag.clone() {
+            let (down, at) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+            let panel = ui.clip_rect();
+            if down {
+                // Its name follows the pointer.
+                if let Some(at) = at {
+                    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("file drag")));
+                    let words = painter.layout_no_wrap(format!("{}  {}", icon::CUBE, crate::project::name_of(&folder, &file)), FontId::proportional(12.5), theme::text());
+                    let frame = Rect::from_min_size(at + egui::vec2(12.0, 8.0), words.size() + egui::vec2(14.0, 8.0));
+                    painter.rect_filled(frame, 5.0, theme::raised());
+                    painter.rect_stroke(frame, 5.0, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+                    painter.galley(frame.min + egui::vec2(7.0, 4.0), words, theme::text());
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+            } else {
+                self.file_drag = None;
+                if at.is_some_and(|p| !panel.contains(p)) {
+                    match &mut self.drawing {
+                        Some(doc) => {
+                            doc.drop_file(&crate::project::relative(&doc.folder.clone(), &file));
+                            self.ribbon = Ribbon::Drawing;
+                        }
+                        None => self.toast(ToastKind::Info, "Open a drawing first", Some("A part dragged onto a drawing gets its views there. Right-click the part for a new drawing of it.".into())),
+                    }
+                }
+            }
+        }
+        if let Some(file) = draw.filter(|_| self.held_here().is_none()) {
+            let name = crate::project::name_of(&folder, &file);
+            self.new_tab();
+            self.drawing = Some(crate::drawing_ui::DrawingDoc::of_file(folder.clone(), &crate::project::relative(&folder, &file), &name));
+            self.modified = true;
+            self.refresh_mesh();
         }
         if let Some((from, to)) = rename {
             match self.rename_file(&from, &to) {
@@ -1169,13 +1383,22 @@ impl App {
     // --- actions ----------------------------------------------------------------
 
     fn enabled(&self, action: Action) -> bool {
+        // A drawing is a sheet: files, tabs and the assistant apply, and its own undo.
+        if let Some(doc) = &self.drawing {
+            return match action {
+                Action::Undo => doc.can_undo(),
+                Action::New | Action::NewProject | Action::NewAssembly | Action::NewDrawing | Action::Open | Action::OpenFolder | Action::CloseTab | Action::Save | Action::SaveAs | Action::Palette | Action::ToggleChat | Action::ToggleTheme | Action::Fit => true,
+                Action::NextTab => self.tabs.len() > 1,
+                _ => false,
+            };
+        }
         // An assembly has no features of its own: only files, tabs, the view and the assistant apply.
         if let Some(doc) = &self.assembly {
             return match action {
                 Action::Undo => doc.can_undo(),
                 Action::Save | Action::SaveAs => !doc.assembly.parts.is_empty(),
                 Action::ToggleExplode => doc.assembly.parts.len() > 1,
-                Action::New | Action::NewProject | Action::NewAssembly | Action::Open | Action::OpenFolder | Action::CloseTab | Action::ToggleSplit | Action::ToggleSection | Action::Palette | Action::ToggleChat | Action::ToggleTheme | Action::CycleDisplay | Action::Show(_) | Action::Fit | Action::ViewFront | Action::ViewTop | Action::ViewRight | Action::ViewIso => true,
+                Action::New | Action::NewProject | Action::NewAssembly | Action::NewDrawing | Action::Open | Action::OpenFolder | Action::CloseTab | Action::ToggleSplit | Action::ToggleSection | Action::Palette | Action::ToggleChat | Action::ToggleTheme | Action::CycleDisplay | Action::Show(_) | Action::Fit | Action::ViewFront | Action::ViewTop | Action::ViewRight | Action::ViewIso => true,
                 Action::NextTab => self.tabs.len() > 1,
                 _ => false,
             };
@@ -1183,7 +1406,7 @@ impl App {
         let sketching = self.sketch.is_some();
         let busy = sketching || self.editing.is_some();
         match action {
-            Action::New | Action::NewProject | Action::NewAssembly | Action::Open | Action::OpenFolder | Action::CloseTab => !busy,
+            Action::New | Action::NewProject | Action::NewAssembly | Action::NewDrawing | Action::Open | Action::OpenFolder | Action::CloseTab => !busy,
             Action::NextTab => !busy && self.tabs.len() > 1,
             Action::ToggleSplit => self.tabs.len() > 1 || self.split,
             Action::ToggleSection => self.section.is_some() || self.last_mesh.is_some(),
@@ -1239,6 +1462,56 @@ impl App {
                     self.refresh_mesh();
                 } else {
                     self.new_tab(); // says why not
+                }
+            }
+            Action::NewDrawing => {
+                if self.held_here().is_none() {
+                    // A drawing of what is on screen, if that is saved; else a blank sheet in the project.
+                    let shown = self.path.clone().filter(|p| p.is_absolute() && self.drawing.is_none());
+                    let folder = shown.as_ref().and_then(|p| p.parent().map(PathBuf::from)).or_else(|| self.project.clone()).unwrap_or_default();
+                    let unsaved = self.path.is_none() && (self.assembly.is_some() || !self.engine.features().is_empty());
+                    self.new_tab();
+                    self.drawing = Some(match &shown {
+                        Some(file) => crate::drawing_ui::DrawingDoc::of_file(folder.clone(), &crate::project::relative(&folder, file), &tab_title(&shown)),
+                        None => crate::drawing_ui::DrawingDoc::new(folder),
+                    });
+                    self.modified = shown.is_some();
+                    self.refresh_mesh();
+                    if unsaved {
+                        self.toast(ToastKind::Info, "A blank sheet", Some("Save the part first to get views of it. Views are made from saved files.".into()));
+                    }
+                } else {
+                    self.new_tab(); // says why not
+                }
+            }
+            Action::Save | Action::SaveAs if self.drawing.is_some() => {
+                let named = self.drawing.as_ref().map(|d| d.drawing.title.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "drawing".into());
+                let path = match (&self.path, action) {
+                    (Some(p), Action::Save) if p.is_absolute() => Some(p.clone()),
+                    _ => rfd::FileDialog::new().add_filter("SprockyCAD drawing", &["json"]).set_file_name(format!("{named}.drawing.json")).set_directory(self.drawing.as_ref().map(|d| d.folder.clone()).unwrap_or_default()).save_file(),
+                };
+                if let (Some(path), Some(doc)) = (path, &mut self.drawing) {
+                    match doc.save(&path) {
+                        Ok(()) => {
+                            let from = self.path.clone();
+                            doc.file_renamed(Some(&path), from.as_deref().unwrap_or(&path), &path);
+                            self.path = Some(path);
+                            self.modified = false;
+                            self.project_listed = f64::NEG_INFINITY;
+                            self.toast(ToastKind::Good, "Saved", self.path.as_ref().map(|p| p.display().to_string()));
+                        }
+                        Err(e) => self.toast(ToastKind::Bad, e, None),
+                    }
+                }
+            }
+            Action::Undo if self.drawing.is_some() => {
+                if self.drawing.as_mut().is_some_and(|doc| doc.undo()) {
+                    self.modified = true;
+                }
+            }
+            Action::Fit if self.drawing.is_some() => {
+                if let Some(doc) = &mut self.drawing {
+                    doc.fit();
                 }
             }
             Action::Save | Action::SaveAs if self.assembly.is_some() => {
@@ -1973,8 +2246,17 @@ impl App {
     /// Keep the bar on tools that suit what is on screen: an assembly's when an assembly is opened,
     /// the sketch tools while sketching.
     fn settle_ribbon(&mut self) {
-        let now = (self.assembly.is_some(), self.sketch.is_some());
+        // A drawing counts as its own kind of document, told apart from an assembly by the sketch flag it never has.
+        let sheet = self.drawing.is_some();
+        let now = (self.assembly.is_some() || sheet, self.sketch.is_some());
         let seen = std::mem::replace(&mut self.ribbon_seen, now);
+        if sheet {
+            if !Ribbon::for_document(false, true).contains(&self.ribbon) {
+                // An empty sheet is for drawing on; one with views opens on them.
+                self.ribbon = if self.drawing.as_ref().is_some_and(|d| d.drawing.views.is_empty() && !d.drawing.draft.is_empty()) { Ribbon::Draft } else { Ribbon::Drawing };
+            }
+            return;
+        }
         if now.0 != seen.0 {
             self.ribbon = if now.0 { Ribbon::Assembly } else if now.1 { Ribbon::Sketch } else { Ribbon::Solid };
         } else if now.1 && !seen.1 {
@@ -1982,8 +2264,8 @@ impl App {
         } else if !now.1 && seen.1 && self.ribbon == Ribbon::Sketch {
             self.ribbon = Ribbon::Solid;
         }
-        if !Ribbon::for_document(now.0).contains(&self.ribbon) {
-            self.ribbon = Ribbon::for_document(now.0)[0];
+        if !Ribbon::for_document(now.0, false).contains(&self.ribbon) {
+            self.ribbon = Ribbon::for_document(now.0, false)[0];
         }
     }
 
@@ -2015,7 +2297,7 @@ impl App {
             ui.add_space(4.0);
             ui.label(RichText::new(self.title()).color(theme::muted()));
             ui.add_space(14.0);
-            for tab in Ribbon::for_document(self.assembly.is_some()) {
+            for tab in Ribbon::for_document(self.assembly.is_some(), self.drawing.is_some()) {
                 let active = self.ribbon == *tab;
                 let text = egui::WidgetText::from(RichText::new(tab.name()).size(13.0)).into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button);
                 let (rect, response) = ui.allocate_exact_size(egui::vec2(text.size().x + 22.0, 28.0), Sense::click());
@@ -2067,6 +2349,16 @@ impl App {
                 Ribbon::Solid => self.solid_tools(ui),
                 Ribbon::Sketch => self.sketch_tools(ui),
                 Ribbon::View => self.view_tools(ui),
+                Ribbon::Drawing | Ribbon::Draft => {
+                    let draft = self.ribbon == Ribbon::Draft;
+                    if let Some(doc) = &mut self.drawing {
+                        // The parts and assemblies a view can be made of: the project's, named from the drawing's folder.
+                        let files: Vec<String> = self.project.iter().chain(std::iter::once(&doc.folder)).next().map(|f| crate::project::files(f)).unwrap_or_default().iter().filter(|f| !f.to_string_lossy().ends_with(".drawing.json")).map(|f| crate::project::relative(&doc.folder, f)).collect();
+                        if if draft { doc.ribbon_draft(ui) } else { doc.ribbon_drawing(ui, &files) } {
+                            self.modified = true;
+                        }
+                    }
+                }
                 Ribbon::Assembly | Ribbon::Motion => {
                     let motion = self.ribbon == Ribbon::Motion;
                     if let Some(doc) = &mut self.assembly {
@@ -2193,6 +2485,12 @@ impl App {
     fn feature_tree(&mut self, ui: &mut egui::Ui) {
         self.project_list(ui);
         let from_bar = std::mem::take(&mut self.ribbon_changed);
+        if let Some(doc) = &mut self.drawing {
+            if egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| doc.panel(ui)).inner {
+                self.modified = true;
+            }
+            return;
+        }
         if let Some(doc) = &mut self.assembly {
             let parts = doc.assembly.parts.len();
             // The lists of parts and mates can outgrow the window.
@@ -2929,6 +3227,8 @@ if open == Some(true) {
                 "Click edges to add or remove them. Type a size; Enter keeps the feature, Esc discards it."
             } else if self.editing.is_some() {
                 "Type a distance; the model updates as you go. Enter keeps the feature, Esc discards it."
+            } else if let Some(doc) = &self.drawing {
+                doc.hint()
             } else if self.plane_pick {
                 "Click a plane or a flat face to sketch on it. Esc cancels."
             } else if !self.selected_edges.is_empty() {
@@ -2958,6 +3258,13 @@ if open == Some(true) {
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui) {
+        // A drawing has a sheet where a model has a 3D view.
+        if let Some(doc) = &mut self.drawing {
+            if doc.canvas(ui) {
+                self.modified = true;
+            }
+            return;
+        }
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let sketching = self.sketch.is_some();
 
@@ -3646,6 +3953,59 @@ if open == Some(true) {
     }
 
     /// Scripted states used to render screenshots of the interface for review.
+    /// For pictures: a drawing of the part on screen, or a sheet drawn on by hand.
+    fn demo_drawing(&mut self, name: &str) {
+        // A drawing of the part on screen: saved first, since views are made from files.
+        let dir = std::env::temp_dir().join("sprocky-drawing-demo");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        self.engine.apply(Command::Save { path: dir.join("bracket.sprocky.json").to_string_lossy().into_owned() });
+        let mut doc = if name == "draft" { crate::drawing_ui::DrawingDoc::new(dir.clone()) } else { crate::drawing_ui::DrawingDoc::of_file(dir.clone(), "bracket.sprocky.json", "Bracket") };
+        doc.drawing.title = sprocky_core::drawing::Title { title: if name == "draft" { "Gasket" } else { "Bracket" }.into(), number: "SP-0001".into(), drawn_by: "N. Ando".into(), date: "2026-12-27".into(), material: "PLA".into() };
+        if name == "draft" {
+            // Drawn straight onto the sheet: a flange outline with its bolt circle.
+            let mut draw = vec![serde_json::json!({"type": "circle", "center": [210, 165], "radius": 60}), serde_json::json!({"type": "circle", "center": [210, 165], "radius": 28}), serde_json::json!({"type": "circle", "center": [210, 165], "radius": 45, "pen": "centre"})];
+            for k in 0..6 {
+                let a = (k as f64 * 60.0).to_radians();
+                draw.push(serde_json::json!({"type": "circle", "center": [210.0 + 45.0 * a.cos(), 165.0 + 45.0 * a.sin()], "radius": 4.5}));
+            }
+            draw.push(serde_json::json!({"type": "line", "a": [140, 165], "b": [280, 165], "pen": "centre"}));
+            draw.push(serde_json::json!({"type": "line", "a": [210, 95], "b": [210, 235], "pen": "centre"}));
+            draw.push(serde_json::json!({"type": "text", "at": [300, 230], "text": "6 holes Ø9 equally spaced"}));
+            let _ = doc.agent(&serde_json::json!({"sheet": {"size": "A3"}, "draw": draw, "dimensions": [
+                {"a": [210, 165, 0], "b": [252.42641, 207.42641, 0], "kind": "diameter", "offset": 14},
+                {"a": [210, 165, 0], "b": [190.20101, 145.20101, 0], "kind": "diameter", "offset": 50},
+                {"a": [150, 165, 0], "b": [270, 165, 0], "kind": "horizontal", "offset": -75}],
+                "notes": [{"at": [20, 280], "text": "Gasket, 2 mm sheet\nAll dimensions in mm"}]}));
+            doc.tool = crate::drawing_ui::Tool::Line;
+            self.ribbon = Ribbon::Draft;
+        } else {
+            doc.overall_dimensions("front");
+            doc.overall_dimensions("top");
+            // Four holes the same: say so once, with their fit.
+            if let Some(d) = doc.drawing.dimensions.last_mut().filter(|d| d.kind == sprocky_core::drawing::DimKind::Diameter) {
+                d.prefix = "4×".into();
+                d.fit = "H7".into();
+            }
+            let made = doc.agent(&serde_json::json!({"notes": [{"at": [20, 280], "text": "All dimensions in mm\nBreak sharp edges"}],
+                "views": [{"id": "section", "of": "bracket", "look": "right", "at": [100, 100], "scale": 1, "hidden": false, "cut": std::env::var("SPROCKY_CUT").ok().and_then(|c| c.parse::<f64>().ok()).unwrap_or(12.0)},
+        {"id": "detail", "of": "bracket", "look": "top", "at": [325, 105], "scale": 4, "hidden": true, "detail": {"at": [22, 0, -14], "radius": 7}}]}));
+            if let Err(why) = &made {
+                eprintln!("drawing demo: {why}");
+            }
+            self.ribbon = Ribbon::Drawing;
+        }
+        if let Ok(out) = std::env::var("SPROCKY_DRAWING_OUT") {
+            for kind in ["pdf", "dxf", "svg", "png"] {
+                let _ = doc.write(std::path::Path::new(&format!("{out}.{kind}")));
+            }
+        }
+        self.project = Some(dir);
+        self.new_tab();
+        self.drawing = Some(doc);
+        self.refresh_mesh();
+    }
+
     fn load_demo(&mut self, name: &str) {
         // A part of one's own for the pictures: a file of commands, run before anything else.
         if let Some(commands) = std::env::var_os("SPROCKY_DEMO_PART").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Vec<Command>>(&t).ok()) {
@@ -3668,6 +4028,7 @@ if open == Some(true) {
                 "wireframe" => self.display = Display::Wireframe,
                 "hidden" => self.display = Display::HiddenRemoved,
                 "dark" => {}
+                "drawing" | "draft" => self.demo_drawing(name),
                 _ => self.selected = self.engine.features().last().map(|f| f.id.clone()),
             }
             self.camera.finish_animation();
@@ -3777,6 +4138,35 @@ if open == Some(true) {
                 self.project = None;
                 self.refresh_mesh();
                 self.fit(Some(iso_rotation()));
+            }
+            "drawing" | "draft" => self.demo_drawing(name),
+            "partslist" => {
+                // The mechanism of the motion pictures, saved and drawn pulled apart with its parts numbered.
+                self.load_demo("exploded");
+                let dir = std::env::temp_dir().join("sprocky-motion-demo");
+                if let Some(doc) = &self.assembly {
+                    let _ = doc.save(&dir.join("mechanism.assembly.json"));
+                }
+                self.path = Some(dir.join("mechanism.assembly.json"));
+                self.modified = false;
+                let mut doc = crate::drawing_ui::DrawingDoc::new(dir.clone());
+                doc.drawing.title = sprocky_core::drawing::Title { title: "Crank and slider".into(), number: "SP-0100".into(), drawn_by: "N. Ando".into(), date: "2026-12-27".into(), material: String::new() };
+                let made = doc.agent(&serde_json::json!({"views": [
+                    {"id": "apart", "of": "mechanism", "look": "iso", "at": [150, 170], "scale": 1, "hidden": false, "exploded": 1.0},
+                    {"id": "together", "of": "mechanism", "look": "top", "at": [330, 110], "scale": 1, "hidden": true},
+                    {"id": "side", "of": "mechanism", "look": "front", "at": [330, 195], "scale": 1, "hidden": true}],
+                    "balloon_every_part_of": "apart", "parts_list": true}));
+                if let Err(why) = &made {
+                    eprintln!("parts list demo: {why}");
+                }
+                if let Ok(out) = std::env::var("SPROCKY_DRAWING_OUT") {
+                    let _ = doc.write(std::path::Path::new(&format!("{out}.pdf")));
+                }
+                self.new_tab();
+                self.project = Some(dir);
+                self.drawing = Some(doc);
+                self.ribbon = Ribbon::Drawing;
+                self.refresh_mesh();
             }
             "split" => {
                 // Three parts open, each drawn once so it has a picture, then shown side by side.
@@ -3978,12 +4368,18 @@ pub enum Ribbon {
     Assembly,
     Motion,
     View,
+    /// A drawing: views, dimensions and notes on a sheet.
+    Drawing,
+    /// A drawing: lines and circles put straight onto the sheet.
+    Draft,
 }
 
 impl Ribbon {
     /// The tabs a part has, or an assembly.
-    fn for_document(assembly: bool) -> &'static [Ribbon] {
-        if assembly {
+    fn for_document(assembly: bool, drawing: bool) -> &'static [Ribbon] {
+        if drawing {
+            &[Ribbon::Drawing, Ribbon::Draft]
+        } else if assembly {
             &[Ribbon::Assembly, Ribbon::Motion, Ribbon::View]
         } else {
             &[Ribbon::Solid, Ribbon::Sketch, Ribbon::View]
@@ -3997,6 +4393,8 @@ impl Ribbon {
             Ribbon::Assembly => "Assembly",
             Ribbon::Motion => "Motion",
             Ribbon::View => "View",
+            Ribbon::Drawing => "Drawing",
+            Ribbon::Draft => "Draft",
         }
     }
 
@@ -4007,6 +4405,8 @@ impl Ribbon {
             Ribbon::Assembly => "Bring parts in and join them",
             Ribbon::Motion => "Set the mechanism in motion and check it",
             Ribbon::View => "Where the model is seen from and how it is drawn",
+            Ribbon::Drawing => "Views of parts on the sheet, dimensions, notes, and writing it out",
+            Ribbon::Draft => "Draw straight onto the sheet",
         }
     }
 }
@@ -4067,9 +4467,10 @@ impl App {
             let dir = theme::config_dir()?.join("recovery");
             std::fs::create_dir_all(&dir).ok()?;
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| if self.assembly.is_some() { "untitled.assembly.json".into() } else { "untitled.sprocky.json".into() });
+            let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| if self.drawing.is_some() { "untitled.drawing.json".into() } else if self.assembly.is_some() { "untitled.assembly.json".into() } else { "untitled.sprocky.json".into() });
             let file = dir.join(format!("{stamp}-{name}"));
             match &self.assembly {
+                _ if self.drawing.is_some() => self.drawing.as_ref()?.save(&file).ok()?,
                 Some(doc) => doc.save(&file).ok()?,
                 None if self.engine.features().is_empty() => return None,
                 None => std::fs::write(&file, serde_json::to_string_pretty(&self.engine.document()).ok()?).ok()?,
@@ -4080,6 +4481,10 @@ impl App {
         .flatten();
         let _ = sprocky_core::crash::reported();
         let mut context = vec![match &self.assembly {
+            _ if self.drawing.is_some() => {
+                let d = &self.drawing.as_ref().expect("checked").drawing;
+                format!("A drawing with {} views, {} dimensions and {} drawn lines", d.views.len(), d.dimensions.len(), d.draft.len())
+            }
             Some(doc) => format!("An assembly with {} parts and {} mates{}", doc.assembly.parts.len(), doc.assembly.mates.len(), if doc.assembly.drive.is_some() { ", with a drive" } else { "" }),
             None => format!("A part with {} features{}", self.engine.features().len(), if self.sketch.is_some() { ", in a sketch" } else { "" }),
         }];
@@ -4254,6 +4659,7 @@ impl App {
             doc.follow_selection(&self.faces, &self.edges, self.selected_face, &self.selected_edges);
         }
         self.chat.in_assembly = self.assembly.is_some();
+        self.chat.in_drawing = self.drawing.is_some();
         {
             let facts = self.tab_facts();
             let on_screen = facts.iter().find(|f| f.4).map(|f| format!("“{}” ({})", f.0, if f.1 { "an assembly" } else { "a part" })).unwrap_or_default();
@@ -4322,7 +4728,7 @@ impl App {
                         .iter()
                         .flat_map(|f| crate::project::files(f).into_iter().map(move |file| (crate::project::name_of(f, &file), file)))
                         .filter(|(name, _)| !facts.iter().any(|f| name.rsplit('/').next().is_some_and(|last| last.eq_ignore_ascii_case(&f.0))))
-                        .map(|(name, file)| format!("{name}{}", if file.to_string_lossy().ends_with(".assembly.json") { " (assembly)" } else { "" }))
+                        .map(|(name, file)| format!("{name}{}", if file.to_string_lossy().ends_with(".assembly.json") { " (assembly)" } else if file.to_string_lossy().ends_with(".drawing.json") { " (drawing)" } else { "" }))
                         .collect();
                     let state = serde_json::json!({"open_tabs": open, "in_the_project_but_not_open": closed});
                     match done {
@@ -4359,6 +4765,71 @@ impl App {
                     match self.assembly.as_mut().and_then(|doc| Some((doc.picture(view)?, doc.colours()))) {
                         Some((png, colours)) => sprocky_ai::ToolResult { ok: true, text: format!("A picture of the assembly. {colours}."), pictures: vec![sprocky_ai::tools::Picture::png(&png)] },
                         None => sprocky_ai::ToolResult::failed("There is nothing in the assembly to draw yet."),
+                    }
+                }
+                (crate::chat::Ask::LookAtDrawing, _) => match self.drawing.as_mut() {
+                    Some(doc) => sprocky_ai::ToolResult { ok: true, text: "The sheet as it stands.".into(), pictures: vec![sprocky_ai::tools::Picture::png(&doc.picture(1600))] },
+                    None => sprocky_ai::ToolResult::failed("No drawing is on screen."),
+                },
+                (crate::chat::Ask::Drawing(args), folder) => {
+                    // Which drawing: the one named, else the one on screen. A new one when the name is new, or nothing is open.
+                    let named = args["drawing"].as_str().map(clean).filter(|n| !n.is_empty());
+                    let on_screen = self.drawing.is_some().then(|| tab_title(&self.path));
+                    let reading = args.as_object().is_none_or(|o| o.keys().all(|k| k == "drawing"));
+                    let elsewhere = named.is_some() && named.as_deref().map(str::to_lowercase) != on_screen.as_deref().map(str::to_lowercase);
+                    let mut trouble = None;
+                    if elsewhere || self.drawing.is_none() {
+                        let file = named.as_ref().zip(folder.as_ref()).map(|(n, f)| f.join(format!("{n}.drawing.json")));
+                        let tab = file.as_ref().and_then(|f| self.tabs.iter().position(|t| t.as_ref().is_some_and(|t| t.path.as_ref() == Some(f))));
+                        if let Some(index) = tab {
+                            self.switch_tab(index);
+                        } else if let Some(file) = file.clone().filter(|f| f.exists()) {
+                            self.open_path(file);
+                        } else if reading {
+                            trouble = Some(match &named {
+                                Some(name) => format!("There is no drawing called “{name}”. Give `standard_views_of` or `views` to start it."),
+                                None => "No drawing is open. Call `drawing` with `standard_views_of` to start one.".to_string(),
+                            });
+                        } else {
+                            // A new one in a tab of its own, named after what it shows when no name was given.
+                            let name = named.clone().or_else(|| args["standard_views_of"].as_str().map(clean)).or_else(|| args["views"][0]["of"].as_str().map(clean)).filter(|n| !n.is_empty()).unwrap_or_else(|| "Drawing".to_string());
+                            let from = self.active_tab();
+                            self.tabs[from] = Some(self.park());
+                            self.tabs.push(None);
+                            let folder = folder.clone().unwrap_or_default();
+                            self.path = (!folder.as_os_str().is_empty()).then(|| folder.join(format!("{name}.drawing.json")));
+                            let mut doc = crate::drawing_ui::DrawingDoc::new(folder);
+                            doc.drawing.title.title = name;
+                            self.drawing = Some(doc);
+                            self.ribbon = Ribbon::Drawing;
+                            self.refresh_mesh();
+                        }
+                    }
+                    self.chat.in_assembly = self.assembly.is_some();
+                    self.chat.in_drawing = self.drawing.is_some();
+                    match (trouble, self.drawing.as_mut()) {
+                        (Some(why), _) => sprocky_ai::ToolResult::failed(why),
+                        (None, None) => sprocky_ai::ToolResult::failed("That drawing could not be opened."),
+                        (None, Some(doc)) => match doc.agent(&args) {
+                            Err(why) => sprocky_ai::ToolResult::failed(why),
+                            Ok(state) => {
+                                let picture = (!reading).then(|| sprocky_ai::tools::Picture::png(&doc.picture(1600)));
+                                let mut saved = String::new();
+                                if !reading {
+                                    self.modified = true;
+                                    if let Some(path) = self.path.clone().filter(|p| p.is_absolute()) {
+                                        match doc.save(&path) {
+                                            Ok(()) => {
+                                                self.modified = false;
+                                                self.project_listed = f64::NEG_INFINITY;
+                                            }
+                                            Err(why) => saved = format!(" It could not be saved: {why}"),
+                                        }
+                                    }
+                                }
+                                sprocky_ai::ToolResult { ok: true, text: format!("{state}{saved}"), pictures: picture.into_iter().collect() }
+                            }
+                        },
                     }
                 }
                 (crate::chat::Ask::Assemble(args), folder) => {
@@ -4405,6 +4876,7 @@ impl App {
                             self.assembly = Some(crate::assembly_ui::AssemblyDoc::new(folder));
                         }
                         self.chat.in_assembly = self.assembly.is_some();
+        self.chat.in_drawing = self.drawing.is_some();
                         if let Some(why) = trouble.or_else(|| self.assembly.is_none().then(|| "That assembly could not be opened.".to_string())) {
                             let _ = reply.send(sprocky_ai::ToolResult::failed(why));
                             continue;
