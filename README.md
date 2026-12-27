@@ -66,15 +66,21 @@ together. Drag a part while it is apart to place it by hand.
 
 ### Drawings, and a sheet to draw on
 
-A drawing is a sheet made from a part or an assembly. **Standard** lays out the
-front, top, right and isometric views at the largest usual scale that fits,
-with hidden edges dashed and centre marks on every hole. Add a section, which
-hatches what it cuts, or a detail that shows a small area larger. Dimension by
-clicking two corners, or a circle for its diameter. Fill in the title block and
-write the sheet out as PDF, DXF, SVG or PNG. When the part changes, the views
-are drawn again.
+A drawing is a sheet made from a part or an assembly. Drag a part from the
+project list onto the sheet and its front view lands there; move away from it
+and click to project the top, the sides and the isometric, each lined up with
+it. Hidden edges are dashed and every hole gets its centre marks. Add a
+**section**, which hatches what it cuts, a **detail** that shows a small area
+larger, a **break** that leaves out the middle of a long part, or an
+**auxiliary** view square to a slanted face.
 
 ![A drawing of the bracket: four views, a section, a detail and a title block](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/drawing.png)
+
+**Dimensions follow the part.** Click two corners, a circle for its diameter,
+or three points for an angle. Each dimension holds on to the edges it was put
+on, so when the part changes the sizes on the sheet change with it. Give one a
+tolerance, a fit, or "4×" in front. Write the sheet out as PDF, DXF, SVG or
+PNG.
 
 A drawing of an assembly can show it pulled apart, with a numbered balloon on
 every part and a parts list that counts them.
@@ -82,9 +88,9 @@ every part and a parts list that counts them.
 ![An exploded assembly with numbered balloons and a parts list](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/partslist.png)
 
 The **Draft** tab turns the same sheet into a drawing board: lines, rectangles,
-circles, arcs and text in four line types, snapping to ends, middles, centres
-and a 5 mm grid, with dimensions on what you drew. A gasket or a laser-cut
-plate never needs a 3D part.
+circles, arcs and text in four line types, with snaps, sizes typed as you draw,
+and trim, offset and mirror. A gasket or a laser-cut plate never needs a 3D
+part.
 
 The assistant can do all of it: ask for "a drawing of the bracket with the
 dimensions someone needs to make it" and it lays out the views, reads their
@@ -224,11 +230,11 @@ The working rules are in [CLAUDE.md](CLAUDE.md).
 | 0.6.1 – 0.6.3 | 26 – 27 Dec | True wireframe outlines; sessions that are never lost |
 | 0.7.0 | 27 Dec | Mechanisms in motion, gear and screw mates, collision check, exploded views, tools in tabs, errors that do not close the program |
 | 0.8.0 – 0.8.1 | 27 Dec | Polish: drag parts, mate by corners, place the exploded view by hand, a colour per part, rename and move files, tables in replies, web research with every provider |
-| 0.9.0 | 27 Dec | Drawings: views, sections, details, dimensions, balloons and parts lists, PDF and DXF; a 2D drafting sheet; the assistant draws and dimensions |
+| 0.9.0 | 27 Dec | Drawings: views placed by dragging and projecting, sections, details, broken and auxiliary views, dimensions that follow the part, angles and tolerances, balloons and parts lists, PDF and DXF; a 2D drafting sheet with trim, offset and mirror; the assistant draws and dimensions |
 
 ## What's next
 
-- Dimensions that follow the part when it changes, and tolerances on them
+- Constraints on the drafting sheet (the sketcher's solver, on paper)
 - Materials and mass properties
 - Loads through a motion, then stress analysis as an optional add-on
 - Signed builds: the build signs itself once a certificate is added ([docs/SIGNING.md](docs/SIGNING.md))

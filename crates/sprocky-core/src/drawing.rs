@@ -86,6 +86,7 @@ impl Sheet {
             "A2" => (594.0, 420.0),
             "A4" => (297.0, 210.0),
             "LETTER" => (279.4, 215.9),
+            "TABLOID" => (431.8, 279.4),
             _ => (420.0, 297.0),
         };
         if self.portrait {
@@ -752,7 +753,8 @@ pub fn project(mesh: &RenderMesh, look: Look, hidden: bool, cut: Option<f64>) ->
 
     // Every line that could be drawn: the model's edges, and the outlines of its curved faces from here.
     let mut lines: Vec<(V3, V3)> = mesh.edges.chunks_exact(2).map(|p| (v3(p[0]), v3(p[1]))).collect();
-    lines.extend(outlines(mesh, toward));
+    let rims = outlines(mesh, toward);
+    lines.extend(rims.iter().copied());
     if let Some(depth) = cut {
         lines = lines.into_iter().filter_map(|(a, b)| behind(a, b, toward, depth)).collect();
     }
@@ -892,6 +894,26 @@ pub fn project(mesh: &RenderMesh, look: Look, hidden: bool, cut: Option<f64>) ->
                     out.corners.push((at, end));
                 }
             }
+        }
+    }
+    // The ends of the outlines of curved faces can be measured from too: the far side of a round end, the side of
+    // a boss. They belong to this view alone, so a dimension on one does not follow the part.
+    let key = |p: V3| [(p[0] * 2000.0).round() as i64, (p[1] * 2000.0).round() as i64, (p[2] * 2000.0).round() as i64];
+    let mut met: HashMap<[i64; 3], (V3, usize)> = HashMap::new();
+    for (a, b) in &rims {
+        for p in [*a, *b] {
+            met.entry(key(p)).or_insert((p, 0)).1 += 1;
+        }
+    }
+    let mut ends: Vec<V3> = met.into_values().filter(|(_, times)| *times == 1).map(|(p, _)| p).collect();
+    ends.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    for end in ends {
+        if cut.is_some_and(|depth| dot(end, toward) > depth + 1e-6) {
+            continue;
+        }
+        let at = flat(end).0;
+        if !out.corners.iter().any(|(have, _)| gap(*have, at) < near) {
+            out.corners.push((at, end));
         }
     }
     (out.low, out.high) = (low, high);

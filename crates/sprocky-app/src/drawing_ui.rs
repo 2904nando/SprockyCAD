@@ -619,7 +619,7 @@ impl DrawingDoc {
             (Tool::Break, 0) => "Click in a view where the stretch to leave out begins.",
             (Tool::Break, _) => "Click where it ends. Dimensions across the break still read the full size.",
             (Tool::Auxiliary, 0) => "Click a slanted edge in a view to look square at its face.",
-            (Tool::Auxiliary, _) => "Click where the auxiliary view goes: the side you move to is the side it is seen from.",
+            (Tool::Auxiliary, _) => "Click where the auxiliary view goes. It looks square at the face from outside the part.",
             (Tool::Trim, _) => "Click the piece of a line, circle or arc to cut away, back to where it meets the others.",
             (Tool::Offset, _) => "Click a line, circle or arc on the side its copy should go. The distance is in the bar above.",
             (Tool::Mirror, 0) => "Click the first point of the line to mirror about.",
@@ -1303,7 +1303,7 @@ impl DrawingDoc {
             _ => {}
         }
         if exact {
-            say([here.at[0], here.at[1] - 14.0 / self.zoom as f64], format!("{} ⏎", self.typed.trim()));
+            say([here.at[0], here.at[1] - 14.0 / self.zoom as f64], format!("{}  (Enter)", self.typed.trim()));
         }
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         if !(response.clicked() || enter) {
@@ -1430,16 +1430,16 @@ impl DrawingDoc {
             }
             (Tool::Auxiliary, [edge]) => {
                 if let Some(parent) = edge.view.as_ref().and_then(|id| self.view(id)).cloned() {
-                    // Square to the edge, from the side the pointer went to (the far side, in first angle).
+                    // Square to the edge, looking at its face from outside the part: the side of the edge away from
+                    // the middle of the view.
                     let (right, up, _) = parent.look.basis();
                     let model = |v: P2| [0, 1, 2].map(|k| right[k] * v[0] + up[k] * v[1]);
                     let along = [edge.model[0], edge.model[1]];
                     let mut out = [-along[1], along[0]];
-                    if (raw[0] - edge.at[0]) * out[0] + (raw[1] - edge.at[1]) * out[1] < 0.0 {
+                    if (edge.at[0] - parent.at[0]) * out[0] + (edge.at[1] - parent.at[1]) * out[1] < 0.0 {
                         out = [-out[0], -out[1]];
                     }
-                    let side = if self.first_angle { -1.0 } else { 1.0 };
-                    let toward = model(out).map(|c| c * side);
+                    let toward = model(out);
                     let e = model(along);
                     // Up on the paper is chosen so that the edge lies level in the new view.
                     let look = Look::facing(toward, [toward[1] * e[2] - toward[2] * e[1], toward[2] * e[0] - toward[0] * e[2], toward[0] * e[1] - toward[1] * e[0]]);

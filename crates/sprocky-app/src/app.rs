@@ -3982,6 +3982,11 @@ if open == Some(true) {
         } else {
             doc.overall_dimensions("front");
             doc.overall_dimensions("top");
+            // Four holes the same: say so once, with their fit.
+            if let Some(d) = doc.drawing.dimensions.last_mut().filter(|d| d.kind == sprocky_core::drawing::DimKind::Diameter) {
+                d.prefix = "4×".into();
+                d.fit = "H7".into();
+            }
             let made = doc.agent(&serde_json::json!({"notes": [{"at": [20, 280], "text": "All dimensions in mm\nBreak sharp edges"}],
                 "views": [{"id": "section", "of": "bracket", "look": "right", "at": [100, 100], "scale": 1, "hidden": false, "cut": std::env::var("SPROCKY_CUT").ok().and_then(|c| c.parse::<f64>().ok()).unwrap_or(12.0)},
         {"id": "detail", "of": "bracket", "look": "top", "at": [325, 105], "scale": 4, "hidden": true, "detail": {"at": [22, 0, -14], "radius": 7}}]}));

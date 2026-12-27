@@ -7,37 +7,72 @@ assemblies it shows.
 
 ## In the app
 
-**File › New drawing**, or **+ Drawing** in the tab bar. With a saved part or
-assembly on screen you get its standard views straight away; otherwise a blank
-sheet.
+**+ › New drawing** in the tab bar gives a sheet: with a saved part or assembly
+on screen, its standard views; otherwise blank. Right-click a part in the
+project list for **New drawing of this**.
 
-The **Drawing** tab of the bar:
+### Putting parts on the sheet
+
+- **Drag a part** from the project list onto the sheet. Its front view lands
+  where you let go.
+- Or **Add part** in the bar, choose the file, and click where the front view
+  goes.
+- The pointer then goes on to **project** more views from it: move away from
+  the view across or up for a side view, lined up with it, or out on a diagonal
+  for the isometric, and click. Esc when you have the ones you want.
+  **Projected** starts the same thing later from any selected view.
+- **Standard** lays out front, top, right and isometric in one go, at the
+  largest usual scale that fits the sheet.
+
+Views are laid out in **first angle** (ISO, as used in Brazil and Europe): the
+view below the front is the top, the view to its right is the left side.
+Switch **Views laid** in the panel to third angle (ANSI) and it is the other
+way round.
+
+Dragging a view moves it; when it is nearly level with another view, or
+straight above or below one, it falls into line with it and a dashed line shows
+which. Hold Alt to put it anywhere.
+
+### The Drawing tab
 
 | Button | What it does |
 |---|---|
-| Views of | Which saved part or assembly the next views show |
-| Standard | Front, top, right and isometric views, at the largest usual scale that fits the sheet |
-| Front, Top, Right, Iso | One more view |
+| Add part | Put a part or assembly of the project on the sheet |
+| Projected | More views of the selected view's part, lined up with it |
+| Standard | Front, top, right and isometric views in one go |
 | Section | A view cut through the middle of the part; what it cuts is hatched. Which way it looks and how deep it cuts are set in the panel on the left |
+| Detail | Click a spot in a view, move out to take in as much as you want, then click where the detail goes. It is drawn at twice the scale and lettered on the view it came from |
+| Break | Leave out a stretch of a long part: click in a view where the stretch begins and where it ends. Dimensions across the break still read the full size. "Make whole again" is in the panel |
+| Auxiliary | Look square at a slanted face: click its edge in a view, then where the new view goes |
 | Select | Drag a view, a dimension, a note or a balloon to move it; Delete removes it |
 | Dimension | Click two corners, then where the size goes: beside them for a level or upright size, along them for an aligned one. Click a circle for its diameter |
+| Angle | Click the corner, a point on each side, then where the arc goes |
 | Note | Click, type, Enter |
 | Balloon | On a view of an assembly: click a part, then where its number goes |
-| Detail | Click a spot in a view, move out to take in as much as you want, then click where the detail goes. It is drawn at twice the scale and lettered on the view it came from |
 | Parts list | A table of the assembly's parts, numbered to match the balloons. Parts of the same name are one row, counted |
 | PDF, DXF, SVG | Write the sheet out |
 
-The panel on the left holds the sheet size (A4 to A0, letter, tabloid, upright
-or not), the title block, and each view's direction, scale, hidden lines,
-section depth and, for an assembly, how far it is pulled apart.
+The panel on the left holds the sheet size (A4 to A0, letter, upright or not),
+the title block, and each view's direction, scale, hidden lines, section depth
+and, for an assembly, how far it is pulled apart.
 
-Views are laid out in **first angle** (ISO, as used in Brazil and Europe): the
-top view goes below the front, the right view to its left. Switch **Views
-laid** to third angle (ANSI) and Standard puts them the other way round.
+### Dimensions that follow the part
 
-When a part is saved again, every drawing of it that is open draws its views
-again. Renaming or moving a file from the project list keeps drawings pointing
-at it.
+A dimension placed on a corner or a circle of a view holds on to that edge of
+the part. When the part is saved again, with a new length or a hole somewhere
+else, the views are drawn again and the dimension moves and reads the new
+size. The panel says "Follows the part when it changes" for a selected
+dimension that does.
+
+Two cases do not follow. A point on the outline of a round face (the far side
+of a rounded end, the side of a boss) belongs to that view only; it stays where
+it was. And if a change removes the edge a dimension held (the hole is deleted),
+the sheet says how many dimension points were lost and leaves them where they
+last were, for you to delete or place again.
+
+Select a dimension to give it words before the size (**2×**), a **tolerance**
+above and below (equal ones read ±0.1, unequal +0.2/-0.1) and a **fit** or note
+after it (H7).
 
 From a terminal, `sprocky drawing bracket.drawing.json bracket.pdf` writes a
 saved drawing out (`.pdf`, `.dxf`, `.svg` or `.png`), with its views drawn from
@@ -49,9 +84,23 @@ keep up to date.
 The **Draft** tab draws straight onto the sheet, with no 3D part behind it:
 line, rectangle, circle, arc and text, in four line types (outline, thin,
 hidden, centre). Points snap to the ends and middles of lines, the centres and
-quadrants of circles, and a 5 mm grid. The Dimension tool measures between
-points you drew the same way it measures a view. A drawing can mix both: views
-of a part, and lines of your own on top.
+quadrants of circles, and a 5 mm grid, and a line that is nearly level or
+upright becomes exactly so.
+
+- **Exact sizes.** While a line, circle or rectangle is being pulled out, type
+  a number and press Enter: the length of the line, the diameter of the circle,
+  or `40x25` for the rectangle. Select anything drawn to change its numbers in
+  the panel: ends, length and angle of a line, centre and diameter of a circle.
+- **Trim** cuts away the piece you click, back to where it meets the other
+  lines and circles. A circle cut this way becomes an arc.
+- **Offset** makes a copy of a line, circle or arc a set distance away, on the
+  side you click.
+- **Mirror**: click two points of the line to mirror about, then each thing to
+  mirror.
+- **Dimension** and **Angle** measure what you drew the same way they measure
+  a view.
+
+A drawing can mix both: views of a part, and lines of your own on top.
 
 ## What is drawn
 
@@ -79,9 +128,13 @@ The `drawing` tool does everything above. A typical exchange:
    measures between those points. `a` and `b` are in the part's own
    coordinates, so the same two corners can be dimensioned in any view that
    shows them.
+   A point given at a corner or a circle holds on to it, and follows the part.
+   `"kind": "angle"` takes a third point `c`; `"plus"`, `"minus"`, `"fit"` and
+   `"prefix"` add a tolerance, a fit and words before the size.
 3. `{"views": [{"of": "bracket", "look": "right", "at": [100, 100], "cut": 12}]}`
    adds a section; `"detail": {"at": [x,y,z], "radius": 7}` with a larger
-   `scale` makes a detail.
+   `scale` makes a detail; `"broken": {"across": true, "from": 20, "to": 180}`
+   leaves out a stretch of a long part.
 4. `{"title": {...}, "notes": [...], "export": "bracket.pdf"}` finishes it.
 
 For an assembly, `{"views": [{"of": "gearbox", "look": "iso", "at": [150,170], "exploded": 1}], "balloon_every_part_of": "iso", "parts_list": true}`.
@@ -107,21 +160,28 @@ Everything on the sheet is in mm from its bottom left corner. The border is
 ```
 
 `source` is a path relative to the drawing's folder. `look` is one of `front`,
-`back`, `top`, `bottom`, `right`, `left`, `iso`.
+`back`, `top`, `bottom`, `right`, `left`, `iso`, or
+`{"custom": {"toward": [x,y,z], "up": [x,y,z]}}` for any other direction. A
+dimension also carries `hold`, the edge each of its points follows, which the
+program fills in.
 
 ## What it does not do yet
 
-- **Dimensions do not follow the part.** A dimension remembers two points of
-  the model. If the part changes so that a corner moves, the views are drawn
-  again but the dimension still measures between the old points, and needs
-  placing again. This is the main thing to fix next.
-- No tolerances, surface finish or weld symbols; no angle dimensions.
-- No broken, auxiliary or aligned-section views. A section is one flat cut,
-  straight across.
+- **No constraint solver on the sheet.** Drafting is exact (typed sizes,
+  snaps, numbers in the panel) but nothing remembers that two lines are
+  parallel or a circle is tangent: move one and the other stays. The sketcher's
+  solver is not on the sheet yet.
+- Dimensions on the outline of a round face do not follow the part (see above).
+  After a change that adds or removes faces, check the dimensions near it: a
+  dimension follows the edge with the number it held.
+- An auxiliary view is drawn with the chosen edge level, not turned to line up
+  with the view it came from.
+- A break is one stretch per view. Sections are one flat cut, straight across;
+  no stepped or aligned sections.
+- No surface finish, weld or geometric tolerance symbols.
 - Hidden lines come from the display mesh, so a very fine feature on a very
-  large part can lose a short piece of line. Circles are exported as short
-  line segments in views (drafted circles are true circles in DXF and PDF).
-- Drafting has snaps but no constraints: the sketcher's solver is not on the
-  sheet yet. There is no trim, offset or mirror there either.
+  large part can lose a short piece of line. Circles in views are exported as
+  short line segments (drafted circles are true circles in DXF and PDF).
+- No fillet, chamfer or pattern tools on the drafting sheet.
 - Text in PDF uses the reader's Helvetica; in DXF it is a TEXT entity in the
   CAD program's standard font.
