@@ -407,6 +407,12 @@ pub struct App {
     ctx: egui::Context,
     /// The variant last used in each toolbar group.
     group_choice: Vec<Tool>,
+    /// Which set of tools the bar shows.
+    ribbon: Ribbon,
+    /// What kind of work was on screen when the bar last looked: an assembly, a sketch.
+    ribbon_seen: (bool, bool),
+    /// The bar changed the assembly this frame.
+    ribbon_changed: bool,
     toasts: Vec<Toast>,
     palette: Option<Palette>,
     pending: Vec<Action>,
@@ -518,6 +524,9 @@ impl App {
             expanded: Default::default(),
             ctx: cc.egui_ctx.clone(),
             group_choice: TOOL_GROUPS.iter().map(|g| g.1[0]).collect(),
+            ribbon: Ribbon::Solid,
+            ribbon_seen: (false, false),
+            ribbon_changed: false,
             toasts: vec![],
             palette: None,
             pending: vec![],
@@ -1822,6 +1831,9 @@ impl App {
             } else if self.plane_pick {
                 self.plane_pick = false;
             } else {
+                if let Some(doc) = &mut self.assembly {
+                    doc.clear_picks();
+                }
                 self.selected = None;
                 self.selected_plane = None;
                 self.selected_face = None;
@@ -1879,27 +1891,40 @@ impl App {
         }
     }
 
+    /// Keep the bar on tools that suit what is on screen: an assembly's when an assembly is opened,
+    /// the sketch tools while sketching.
+    fn settle_ribbon(&mut self) {
+        let now = (self.assembly.is_some(), self.sketch.is_some());
+        let seen = std::mem::replace(&mut self.ribbon_seen, now);
+        if now.0 != seen.0 {
+            self.ribbon = if now.0 { Ribbon::Assembly } else if now.1 { Ribbon::Sketch } else { Ribbon::Solid };
+        } else if now.1 && !seen.1 {
+            self.ribbon = Ribbon::Sketch;
+        } else if !now.1 && seen.1 && self.ribbon == Ribbon::Sketch {
+            self.ribbon = Ribbon::Solid;
+        }
+        if !Ribbon::for_document(now.0).contains(&self.ribbon) {
+            self.ribbon = Ribbon::for_document(now.0)[0];
+        }
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_centered(|ui| {
+        self.settle_ribbon();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let width = ui.available_width();
+        // First row: the menu, the document's name, the tabs of tools, and what is always at hand.
+        ui.allocate_ui_with_layout(egui::vec2(width, 28.0), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.scope(|ui| {
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                 ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-                ui.menu_button(RichText::new(icon::LIST).size(18.0), |ui| {
+                ui.menu_button(RichText::new(icon::LIST).size(17.0), |ui| {
                     ui.set_min_width(230.0);
                     for a in [Action::New, Action::Open, Action::Save, Action::SaveAs] {
                         self.menu_item(ui, a);
                     }
                     ui.separator();
                     for a in [Action::ExportStl, Action::ExportStep] {
-                        self.menu_item(ui, a);
-                    }
-                    ui.separator();
-                    for a in [Action::Fit, Action::ViewFront, Action::ViewTop, Action::ViewRight, Action::ViewIso, Action::NormalTo, Action::ToggleProjection] {
-                        self.menu_item(ui, a);
-                    }
-                    ui.separator();
-                    for a in [Action::Show(Display::ShadedEdges), Action::Show(Display::Shaded), Action::Show(Display::HiddenRemoved), Action::Show(Display::Wireframe)] {
                         self.menu_item(ui, a);
                     }
                     ui.separator();
@@ -1910,81 +1935,154 @@ impl App {
             });
             ui.add_space(4.0);
             ui.label(RichText::new(self.title()).color(theme::muted()));
-            ui.add_space(8.0);
-            bar_rule(ui);
-
-            if let Some(tool) = self.sketch.as_ref().map(|s| s.tool) {
-                // Names fit on a normal window; on a narrow one the icons carry it.
-                let labels = ui.available_width() > 1200.0;
-                self.bar_action(ui, Action::FinishSketch, "Finish", labels, false, Some(theme::good()));
-                self.bar_action(ui, Action::CancelSketch, "Cancel", labels, false, Some(theme::bad()));
-                bar_rule(ui);
-                for (i, (name, tools)) in TOOL_GROUPS.iter().enumerate() {
-                    if tools.contains(&tool) {
-                        self.group_choice[i] = tool;
-                    }
-                    let shown = self.group_choice[i];
-                    self.bar_action(ui, Action::Tool(shown), name, labels, tool == shown, None);
-                    if tools.len() > 1 {
-                        let variants: Vec<Action> = tools.iter().map(|t| Action::Tool(*t)).collect();
-                        self.bar_more(ui, &name.to_lowercase(), &variants);
-                    }
-                    if i == 0 {
-                        bar_rule(ui);
-                    }
+            ui.add_space(14.0);
+            for tab in Ribbon::for_document(self.assembly.is_some()) {
+                let active = self.ribbon == *tab;
+                let text = egui::WidgetText::from(RichText::new(tab.name()).size(13.0)).into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button);
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(text.size().x + 22.0, 28.0), Sense::click());
+                let ink = if active { theme::text() } else if response.hovered() { theme::text() } else { theme::muted() };
+                if response.hovered() && !active {
+                    ui.painter().rect_filled(rect.shrink2(egui::vec2(1.0, 3.0)), theme::RADIUS, theme::hover());
                 }
-                bar_rule(ui);
-                if matches!(tool, Tool::Fillet | Tool::Chamfer) {
-                    self.corner_choice = tool;
+                ui.painter().galley(rect.center() - text.size() / 2.0, text, ink);
+                if active {
+                    ui.painter().hline((rect.left() + 8.0)..=(rect.right() - 8.0), rect.bottom() - 1.0, Stroke::new(2.0, theme::accent()));
                 }
-                let corner = self.corner_choice;
-                self.bar_action(ui, Action::Tool(corner), if corner == Tool::Fillet { "Fillet" } else { "Chamfer" }, labels, tool == corner, None);
-                self.bar_more(ui, "corner", &[Action::Tool(Tool::Fillet), Action::Tool(Tool::Chamfer)]);
-                self.bar_action(ui, Action::Tool(Tool::Trim), "Trim", labels, tool == Tool::Trim, None);
-                let offsetting = self.sketch.as_ref().and_then(|s| s.pattern.as_ref()).is_some_and(|p| p.kind == PatternKind::Offset);
-                self.bar_action(ui, Action::Offset, "Offset", labels, offsetting, None);
-                self.bar_action(ui, Action::Mirror, "Mirror", labels, false, None);
-                let circular = self.sketch.as_ref().and_then(|s| s.pattern.as_ref()).is_some_and(|p| p.kind == PatternKind::Circular);
-                let offsetting = self.sketch.as_ref().and_then(|s| s.pattern.as_ref()).is_some_and(|p| p.kind == PatternKind::Offset);
-                let patterning = self.sketch.as_ref().is_some_and(|s| s.pattern.is_some()) && !offsetting;
-                self.bar_action(ui, if circular { Action::PatternCircular } else { Action::PatternLinear }, "Pattern", labels, patterning, None);
-                self.bar_more(ui, "pattern", &[Action::PatternLinear, Action::PatternCircular]);
-                bar_rule(ui);
-                self.bar_action(ui, Action::Tool(Tool::Dimension), "Dimension", labels, tool == Tool::Dimension, None);
-            } else {
-                self.bar_action(ui, Action::Sketch, "Sketch", true, self.plane_pick, None);
-                bar_rule(ui);
-                self.bar_action(ui, Action::Extrude, "Extrude", true, false, None);
-                self.bar_action(ui, Action::Cut, "Cut", true, false, None);
-                self.bar_action(ui, Action::Revolve, "Revolve", true, false, None);
-                self.bar_action(ui, Action::Sweep, "Sweep", true, false, None);
-                self.bar_action(ui, Action::Loft, "Loft", true, false, None);
-                bar_rule(ui);
-                self.bar_action(ui, Action::Fillet, "Fillet", true, false, None);
-                self.bar_action(ui, Action::Chamfer, "Chamfer", true, false, None);
-                self.bar_action(ui, Action::Shell, "Shell", true, false, None);
-                self.bar_action(ui, Action::Hole, "Hole", true, false, None);
-                bar_rule(ui);
-                self.bar_action(ui, Action::FeatureLinear, "Pattern", true, false, None);
-                self.bar_more(ui, "pattern", &[Action::FeatureLinear, Action::FeatureCircular]);
-                self.bar_action(ui, Action::FeatureMirror, "Mirror", true, false, None);
+                if response.on_hover_text(tab.about()).clicked() {
+                    self.ribbon = *tab;
+                }
             }
-
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let shortcut = ui.ctx().format_shortcut(&Action::Palette.shortcut().expect("has a shortcut"));
-                if bar_button(ui, icon::MAGNIFYING_GLASS, None, false, true, Some(theme::muted())).on_hover_text(format!("Search commands  ({shortcut})")).clicked() {
+                let small = |ui: &mut egui::Ui, glyph: &str, active: bool, enabled: bool, tint: Color32| {
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(30.0, 26.0), if enabled { Sense::click() } else { Sense::hover() });
+                    if active {
+                        ui.painter().rect_filled(rect, theme::RADIUS, theme::accent_wash());
+                    } else if enabled && response.hovered() {
+                        ui.painter().rect_filled(rect, theme::RADIUS, theme::hover());
+                    }
+                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(17.0), if !enabled { theme::faint() } else if active { theme::accent() } else { tint });
+                    response
+                };
+                let shortcut = |ui: &egui::Ui, action: Action| ui.ctx().format_shortcut(&action.shortcut().expect("has a shortcut"));
+                if small(ui, icon::MAGNIFYING_GLASS, false, true, theme::muted()).on_hover_text(format!("Search commands  ({})", shortcut(ui, Action::Palette))).clicked() {
                     self.pending.push(Action::Palette);
                 }
-                let shortcut = ui.ctx().format_shortcut(&Action::ToggleChat.shortcut().expect("has a shortcut"));
                 let tint = if self.chat.reviewing() { theme::accent() } else { theme::muted() };
-                if bar_button(ui, icon::SPARKLE, None, self.chat.open, true, Some(tint)).on_hover_text(format!("Assistant: describe a part or a change  ({shortcut})")).clicked() {
+                if small(ui, icon::SPARKLE, self.chat.open, true, tint).on_hover_text(format!("Assistant: describe a part or a change  ({})", shortcut(ui, Action::ToggleChat))).clicked() {
                     self.pending.push(Action::ToggleChat);
                 }
-                self.bar_action(ui, Action::Redo, "", false, false, None);
-                self.bar_action(ui, Action::Undo, "", false, false, None);
+                for action in [Action::Redo, Action::Undo] {
+                    let (glyph, name) = action.info();
+                    if small(ui, glyph, false, self.enabled(action), theme::text()).on_hover_text(format!("{name}  ({})", shortcut(ui, action))).clicked() {
+                        self.pending.push(action);
+                    }
+                }
             });
         });
+        // Second row: the tools of the tab.
+        ui.allocate_ui_with_layout(egui::vec2(width, theme::TOP_BAR - 28.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space(2.0);
+            match self.ribbon {
+                Ribbon::Solid => self.solid_tools(ui),
+                Ribbon::Sketch => self.sketch_tools(ui),
+                Ribbon::View => self.view_tools(ui),
+                Ribbon::Assembly | Ribbon::Motion => {
+                    let motion = self.ribbon == Ribbon::Motion;
+                    if let Some(doc) = &mut self.assembly {
+                        self.ribbon_changed |= if motion { doc.ribbon_motion(ui) } else { doc.ribbon_assemble(ui) };
+                    }
+                }
+            }
+        });
+    }
+
+    fn solid_tools(&mut self, ui: &mut egui::Ui) {
+        self.bar_action(ui, Action::Sketch, "Sketch", true, self.plane_pick, None);
+        bar_rule(ui);
+        self.bar_action(ui, Action::Extrude, "Extrude", true, false, None);
+        self.bar_action(ui, Action::Cut, "Cut", true, false, None);
+        self.bar_action(ui, Action::Revolve, "Revolve", true, false, None);
+        self.bar_action(ui, Action::Sweep, "Sweep", true, false, None);
+        self.bar_action(ui, Action::Loft, "Loft", true, false, None);
+        bar_rule(ui);
+        self.bar_action(ui, Action::Fillet, "Fillet", true, false, None);
+        self.bar_action(ui, Action::Chamfer, "Chamfer", true, false, None);
+        self.bar_action(ui, Action::Shell, "Shell", true, false, None);
+        self.bar_action(ui, Action::Hole, "Hole", true, false, None);
+        bar_rule(ui);
+        self.bar_action(ui, Action::FeatureLinear, "Pattern", true, false, None);
+        self.bar_more(ui, "pattern", &[Action::FeatureLinear, Action::FeatureCircular]);
+        self.bar_action(ui, Action::FeatureMirror, "Mirror", true, false, None);
+    }
+
+    /// The sketch tools. Outside a sketch they wait, greyed, behind the button that starts one.
+    fn sketch_tools(&mut self, ui: &mut egui::Ui) {
+        let tool = self.sketch.as_ref().map(|s| s.tool);
+        // Names fit on a normal window; on a narrow one the icons carry it.
+        let labels = ui.available_width() > 1200.0;
+        if tool.is_some() {
+            self.bar_action(ui, Action::FinishSketch, "Finish", labels, false, Some(theme::good()));
+            self.bar_action(ui, Action::CancelSketch, "Cancel", labels, false, Some(theme::bad()));
+        } else {
+            self.bar_action(ui, Action::Sketch, "New sketch", true, self.plane_pick, None);
+        }
+        bar_rule(ui);
+        for (i, (name, tools)) in TOOL_GROUPS.iter().enumerate() {
+            if let Some(tool) = tool.filter(|t| tools.contains(t)) {
+                self.group_choice[i] = tool;
+            }
+            let shown = self.group_choice[i];
+            self.bar_action(ui, Action::Tool(shown), name, labels, tool == Some(shown), None);
+            if tools.len() > 1 {
+                let variants: Vec<Action> = tools.iter().map(|t| Action::Tool(*t)).collect();
+                self.bar_more(ui, &name.to_lowercase(), &variants);
+            }
+            if i == 0 {
+                bar_rule(ui);
+            }
+        }
+        bar_rule(ui);
+        if let Some(tool) = tool.filter(|t| matches!(t, Tool::Fillet | Tool::Chamfer)) {
+            self.corner_choice = tool;
+        }
+        let corner = self.corner_choice;
+        self.bar_action(ui, Action::Tool(corner), if corner == Tool::Fillet { "Fillet" } else { "Chamfer" }, labels, tool == Some(corner), None);
+        self.bar_more(ui, "corner", &[Action::Tool(Tool::Fillet), Action::Tool(Tool::Chamfer)]);
+        self.bar_action(ui, Action::Tool(Tool::Trim), "Trim", labels, tool == Some(Tool::Trim), None);
+        let offsetting = self.sketch.as_ref().and_then(|s| s.pattern.as_ref()).is_some_and(|p| p.kind == PatternKind::Offset);
+        self.bar_action(ui, Action::Offset, "Offset", labels, offsetting, None);
+        self.bar_action(ui, Action::Mirror, "Mirror", labels, false, None);
+        let circular = self.sketch.as_ref().and_then(|s| s.pattern.as_ref()).is_some_and(|p| p.kind == PatternKind::Circular);
+        let patterning = self.sketch.as_ref().is_some_and(|s| s.pattern.is_some()) && !offsetting;
+        self.bar_action(ui, if circular { Action::PatternCircular } else { Action::PatternLinear }, "Pattern", labels, patterning, None);
+        self.bar_more(ui, "pattern", &[Action::PatternLinear, Action::PatternCircular]);
+        bar_rule(ui);
+        self.bar_action(ui, Action::Tool(Tool::Dimension), "Dimension", labels, tool == Some(Tool::Dimension), None);
+    }
+
+    /// How the model is looked at: from where, drawn how, cut open or pulled apart.
+    fn view_tools(&mut self, ui: &mut egui::Ui) {
+        self.bar_action(ui, Action::Fit, "Fit", true, false, None);
+        self.bar_action(ui, Action::ViewIso, "Isometric", true, false, None);
+        self.bar_action(ui, Action::ViewFront, "Front", true, false, None);
+        self.bar_action(ui, Action::ViewTop, "Top", true, false, None);
+        self.bar_action(ui, Action::ViewRight, "Right", true, false, None);
+        self.bar_action(ui, Action::NormalTo, "Normal to", true, false, None);
+        bar_rule(ui);
+        for (style, name) in [(Display::ShadedEdges, "Edges"), (Display::Shaded, "Shaded"), (Display::HiddenRemoved, "Hidden"), (Display::Wireframe, "Wireframe")] {
+            self.bar_action(ui, Action::Show(style), name, true, self.display == style, None);
+        }
+        bar_rule(ui);
+        self.bar_action(ui, Action::ToggleSection, "Section", true, self.section.is_some(), None);
+        self.bar_action(ui, Action::ToggleProjection, "Perspective", true, !self.camera.orthographic, None);
+        if self.assembly.is_some() {
+            let apart = self.assembly.as_ref().is_some_and(|d| d.explode > 0.0);
+            self.bar_action(ui, Action::ToggleExplode, "Explode", true, apart, None);
+        }
+        bar_rule(ui);
+        self.bar_action(ui, Action::ToggleSplit, "Side by side", true, self.split, None);
     }
 
     /// One line of the tree. Returns the row's response and whether its arrow was clicked.
@@ -2015,10 +2113,11 @@ impl App {
     /// its arrow to reach the sketch.
     fn feature_tree(&mut self, ui: &mut egui::Ui) {
         self.project_list(ui);
+        let from_bar = std::mem::take(&mut self.ribbon_changed);
         if let Some(doc) = &mut self.assembly {
             let parts = doc.assembly.parts.len();
             // The lists of parts and mates can outgrow the window.
-            let drawn = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| doc.ui(ui)).inner;
+            let drawn = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| doc.ui(ui)).inner | from_bar;
             // What plays (the mechanism, the exploded view) moves on with the clock.
             let moved = doc.tick(ui.input(|i| i.stable_dt));
             let playing = doc.animating();
@@ -2862,6 +2961,30 @@ if open == Some(true) {
 
         self.origin_triad(ui, rect);
         self.view_controls(ui, rect);
+        // What the motion has to say: where it binds, what the collision check found.
+        let notices = self.assembly.as_ref().map(|d| d.notices()).unwrap_or_default();
+        if !notices.is_empty() {
+            let card = Rect::from_min_size(rect.left_top() + egui::vec2(12.0, 12.0), egui::vec2(380.0_f32.min(rect.width() - 24.0), 0.0));
+            let mut dismiss = false;
+            ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(card.min, egui::vec2(card.width(), rect.height() - 24.0))), |ui| {
+                egui::Frame::new().fill(theme::raised()).stroke(Stroke::new(1.0, theme::border())).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Motion").size(12.0).color(theme::muted()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            dismiss = ui.add(egui::Button::new(RichText::new(icon::X).size(11.0).color(theme::faint())).frame(false)).on_hover_text("Dismiss").clicked();
+                        });
+                    });
+                    for (line, good) in &notices {
+                        ui.add(egui::Label::new(RichText::new(line).size(12.5).color(if *good { theme::good() } else { theme::bad() })).wrap());
+                    }
+                });
+            });
+            if dismiss {
+                if let Some(doc) = &mut self.assembly {
+                    doc.dismiss_notices();
+                }
+            }
+        }
         // The section's controls, along the bottom of the view.
         if let Some(mut section) = self.section.filter(|_| !sketching) {
             let before = section;
@@ -3495,8 +3618,12 @@ if open == Some(true) {
                     if let Err(why) = &made {
                         eprintln!("motion demo: {why}");
                     }
+                    self.ribbon_seen = (true, false);
+                    self.ribbon = if name == "exploded" { Ribbon::Assembly } else { Ribbon::Motion };
                     match name {
                         "motion" => {
+                            doc.move_to(70.0);
+                            doc.sweep(36);
                             doc.move_to(70.0);
                         }
                         "moving" => doc.play(),
@@ -3681,7 +3808,7 @@ fn loop_outline(l: &Loop) -> Vec<[f64; 2]> {
 }
 
 /// A toolbar button: an icon above a short name, the same size as its neighbours.
-fn bar_button(ui: &mut egui::Ui, glyph: &str, label: Option<&str>, active: bool, enabled: bool, tint: Option<Color32>) -> egui::Response {
+pub(crate) fn bar_button(ui: &mut egui::Ui, glyph: &str, label: Option<&str>, active: bool, enabled: bool, tint: Option<Color32>) -> egui::Response {
     let size = egui::vec2(if label.is_some() { 56.0 } else { 36.0 }, 48.0);
     let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let painter = ui.painter();
@@ -3701,8 +3828,49 @@ fn bar_button(ui: &mut egui::Ui, glyph: &str, label: Option<&str>, active: bool,
     response
 }
 
+/// The sets of tools the bar can show, one at a time, as tabs along its top.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Ribbon {
+    Solid,
+    Sketch,
+    Assembly,
+    Motion,
+    View,
+}
+
+impl Ribbon {
+    /// The tabs a part has, or an assembly.
+    fn for_document(assembly: bool) -> &'static [Ribbon] {
+        if assembly {
+            &[Ribbon::Assembly, Ribbon::Motion, Ribbon::View]
+        } else {
+            &[Ribbon::Solid, Ribbon::Sketch, Ribbon::View]
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Ribbon::Solid => "Solid",
+            Ribbon::Sketch => "Sketch",
+            Ribbon::Assembly => "Assembly",
+            Ribbon::Motion => "Motion",
+            Ribbon::View => "View",
+        }
+    }
+
+    fn about(self) -> &'static str {
+        match self {
+            Ribbon::Solid => "Make and shape the solid: extrude, cut, round, pattern",
+            Ribbon::Sketch => "Draw and dimension a sketch",
+            Ribbon::Assembly => "Bring parts in and join them",
+            Ribbon::Motion => "Set the mechanism in motion and check it",
+            Ribbon::View => "Where the model is seen from and how it is drawn",
+        }
+    }
+}
+
 /// A thin vertical rule between groups of toolbar buttons.
-fn bar_rule(ui: &mut egui::Ui) {
+pub(crate) fn bar_rule(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 36.0), Sense::hover());
     ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0, theme::border()));
 }

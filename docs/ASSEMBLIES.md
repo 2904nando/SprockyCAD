@@ -104,7 +104,7 @@ saved, which is where the motion starts. The file always keeps that starting
 position, wherever the motion has been played to.
 
 In the app: click a round edge (or a straight one) on the part that drives the
-mechanism and choose **Turn** or **Slide** under *Motion*. Then play it, drag
+mechanism and choose **Turn** or **Slide** on the *Motion* tab of the bar. Then play it, drag
 the slider, or set the range. A range of whole turns loops; any other range
 runs there and back. Where the mechanism binds it turns back, and if it cannot
 move at all it says which mate holds it.

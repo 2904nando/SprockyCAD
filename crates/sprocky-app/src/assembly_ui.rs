@@ -6,6 +6,7 @@ use crate::theme;
 use eframe::egui::{self, Align, Layout, RichText};
 use egui_phosphor::regular as icon;
 use glam::Vec3;
+use crate::app::{bar_button, bar_rule};
 use sprocky_core::assembly::{self, Anchor, Assembly, Drive, Instance, Mate, MateKind, Place, Report, V3};
 use sprocky_core::{Command, Engine, RenderMesh};
 use sprocky_occt::OcctKernel;
@@ -41,8 +42,6 @@ pub struct AssemblyDoc {
     picks: Vec<Pick>,
     /// What was selected in the view last frame, to notice new clicks.
     seen: (Option<u32>, Vec<u32>),
-    choice: usize,
-    value: f64,
     undo: Vec<Assembly>,
     /// For each part, the first edge number it has in the combined mesh.
     edge_start: Vec<u32>,
@@ -61,9 +60,6 @@ pub struct AssemblyDoc {
     swept: Option<Vec<String>>,
     /// The parts are shown somewhere new since the view was last drawn.
     pose_changed: bool,
-    /// For a new gear mate: turns of the second part per turn of the first, and whether they turn opposite ways.
-    ratio: f64,
-    opposite: bool,
 }
 
 fn load(path: &Path) -> Loaded {
@@ -319,7 +315,7 @@ fn offers(a: &Pick, b: &Pick) -> Vec<(&'static str, MateKind)> {
 
 impl AssemblyDoc {
     pub fn new(folder: PathBuf) -> Self {
-        Self { explode: 0.0, explode_to: None, motion: None, playing: false, going: 1.0, blocked: None, swept: None, pose_changed: false, ratio: 1.0, opposite: true, assembly: Assembly::default(), folder, loaded: vec![], report: Report { solved: true, freedom: 0, unmet: vec![], invalid: vec![] }, picks: vec![], seen: (None, vec![]), choice: 0, value: 10.0, undo: vec![], edge_start: vec![] }
+        Self { explode: 0.0, explode_to: None, motion: None, playing: false, going: 1.0, blocked: None, swept: None, pose_changed: false, assembly: Assembly::default(), folder, loaded: vec![], report: Report { solved: true, freedom: 0, unmet: vec![], invalid: vec![] }, picks: vec![], seen: (None, vec![]), undo: vec![], edge_start: vec![] }
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -637,7 +633,6 @@ impl AssemblyDoc {
             [one] if one.part != part => self.picks.push(pick),
             _ => self.picks = vec![pick],
         }
-        self.choice = 0;
     }
 
     /// Notice what was just clicked in the view. `owner` says which part each flat face belongs to.
@@ -900,17 +895,11 @@ impl AssemblyDoc {
             self.solve();
             changed = true;
         }
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            if ui.button(format!("{}  Add part…", icon::PLUS)).clicked() {
-                for file in rfd::FileDialog::new().add_filter("SprockyCAD part", &["json"]).set_directory(&self.folder).pick_files().unwrap_or_default() {
-                    if !file.to_string_lossy().ends_with(".assembly.json") {
-                        self.add_part(&file);
-                        changed = true;
-                    }
-                }
-            }
-        });
+        if self.assembly.parts.is_empty() {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new("Nothing here yet. Add part, in the bar above, brings part files in.").size(12.0).color(theme::faint())).wrap());
+            });
+        }
 
         heading(ui, "Mates");
         let mut drop = None;
@@ -963,92 +952,7 @@ impl AssemblyDoc {
         }
         if self.assembly.mates.is_empty() {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new("Click a face or edge on one part, then on another, to join them.").size(12.0).color(theme::faint())).wrap());
-            });
-        }
-
-        // The mate being made.
-        if !self.picks.is_empty() {
-            ui.add_space(8.0);
-            egui::Frame::new().fill(theme::raised()).stroke(egui::Stroke::new(1.0, theme::border())).corner_radius(6).inner_margin(8).outer_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| {
-                ui.set_width(ui.available_width() - 30.0);
-                ui.label(RichText::new("New mate").size(12.0).color(theme::muted()));
-                for (n, pick) in self.picks.iter().enumerate() {
-                    ui.label(format!("{}  {}", n + 1, pick.label));
-                }
-                if let [a, b] = self.picks.clone().as_slice() {
-                    let offers = offers(a, b);
-                    self.choice = self.choice.min(offers.len() - 1);
-                    egui::ComboBox::from_id_salt("mate kind").width(ui.available_width() - 16.0).selected_text(offers[self.choice].0).show_ui(ui, |ui| {
-                        for (i, (name, _)) in offers.iter().enumerate() {
-                            ui.selectable_value(&mut self.choice, i, *name);
-                        }
-                    });
-                    let (name, mut kind) = offers[self.choice];
-                    match &mut kind {
-                        MateKind::Distance { value } => {
-                            ui.add(egui::DragValue::new(&mut self.value).speed(0.25).suffix(" mm").min_size(egui::vec2(96.0, theme::HIT)));
-                            *value = self.value;
-                        }
-                        MateKind::Angle { value } => {
-                            ui.add(egui::DragValue::new(&mut self.value).speed(0.5).suffix("°").range(0.0..=180.0).min_size(egui::vec2(96.0, theme::HIT)));
-                            *value = self.value;
-                        }
-                        MateKind::Gear { ratio } => {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.ratio).speed(0.01).max_decimals(4).range(0.0001..=10000.0).min_size(egui::vec2(72.0, theme::HIT)));
-                                ui.label(RichText::new(format!("turns of {} per turn of {}", self.assembly.parts[b.part].id, self.assembly.parts[a.part].id)).size(12.0).color(theme::muted()));
-                            });
-                            ui.checkbox(&mut self.opposite, "They turn opposite ways").on_hover_text("On for two gears in mesh. Off for a belt or chain, a gear inside a ring gear, or parts on one shaft.");
-                            ui.label(RichText::new("For gears: teeth of the first ÷ teeth of the second.").size(11.5).color(theme::faint()));
-                            *ratio = if self.opposite { -self.ratio } else { self.ratio };
-                        }
-                        MateKind::Screw { lead } => {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.value).speed(0.05).suffix(" mm").min_size(egui::vec2(72.0, theme::HIT)));
-                                ui.label(RichText::new(format!("{} slides per turn of {}", self.assembly.parts[b.part].id, self.assembly.parts[a.part].id)).size(12.0).color(theme::muted()));
-                            });
-                            *lead = self.value;
-                        }
-                        _ => {}
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new(format!("{}  Add mate", icon::CHECK)).color(theme::on_accent())).fill(theme::accent())).clicked() {
-                            self.before_change();
-                            let count = self.assembly.mates.iter().filter(|m| m.id.starts_with(name)).count();
-                            self.assembly.mates.push(Mate { id: format!("{name} {}", count + 1), kind, a: Anchor { part: a.part, place: a.place }, b: Anchor { part: b.part, place: b.place } });
-                            self.solve();
-                            self.picks.clear();
-                            changed = true;
-                        } else if ui.button("Cancel").clicked() {
-                            self.picks.clear();
-                        }
-                    });
-                } else {
-                    ui.label(RichText::new("Now click a face or edge on another part.").size(12.0).color(theme::muted()));
-                    if ui.button("Cancel").clicked() {
-                        self.picks.clear();
-                    }
-                }
-            });
-        }
-
-        if self.assembly.parts.len() >= 2 {
-            self.motion_ui(ui, &heading, &mut changed);
-            heading(ui, "Exploded view");
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                let opening = self.explode_to.is_some();
-                if ui.add(egui::Button::new(RichText::new(if self.explode > 0.5 { icon::ARROWS_IN } else { icon::ARROWS_OUT }).size(14.0)).min_size(egui::vec2(theme::HIT, theme::HIT))).on_hover_text(if self.explode > 0.5 { "Put it back together" } else { "Pull the parts apart to see how it goes together" }).clicked() && !opening {
-                    self.play_explode();
-                }
-                let mut percent = self.explode * 100.0;
-                ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(60.0);
-                if ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%").custom_formatter(|v, _| format!("{v:.0}"))).changed() {
-                    self.explode = percent / 100.0;
-                    self.explode_to = None;
-                    self.pose_changed = true;
-                }
+                ui.add(egui::Label::new(RichText::new("Click a face or edge on one part, then on another, and choose how to join them in the bar above.").size(12.0).color(theme::faint())).wrap());
             });
         }
 
@@ -1070,78 +974,151 @@ impl AssemblyDoc {
         changed
     }
 
-    /// The mechanism's drive: which part moves, how far, and the controls to play it.
-    fn motion_ui(&mut self, ui: &mut egui::Ui, heading: &dyn Fn(&mut egui::Ui, &str), changed: &mut bool) {
-        heading(ui, "Motion");
-        let note = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
-            egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).wrap());
-            });
+    /// What is picked for the mate being made, for the bar to say.
+    fn picked(&self) -> String {
+        self.picks.iter().map(|p| p.label.clone()).collect::<Vec<_>>().join("  +  ")
+    }
+
+    /// Join the two things picked with the first way on offer that `fits`. Returns whether a mate was made.
+    fn join(&mut self, fits: &dyn Fn(&MateKind) -> bool) -> bool {
+        let picks = self.picks.clone();
+        let [a, b] = picks.as_slice() else { return false };
+        let Some((name, kind)) = offers(a, b).into_iter().find(|o| fits(&o.1)) else { return false };
+        self.before_change();
+        let count = self.assembly.mates.iter().filter(|m| m.id.starts_with(name)).count();
+        self.assembly.mates.push(Mate { id: format!("{name} {}", count + 1), kind, a: Anchor { part: a.part, place: a.place }, b: Anchor { part: b.part, place: b.place } });
+        self.solve();
+        self.picks.clear();
+        true
+    }
+
+    /// One button per way of joining; each is live when it suits the two things picked.
+    fn mate_buttons(&mut self, ui: &mut egui::Ui, ways: &[(&str, &str, &str, &dyn Fn(&MateKind) -> bool)]) -> bool {
+        let offered: Vec<MateKind> = match self.picks.as_slice() {
+            [a, b] => offers(a, b).into_iter().map(|o| o.1).collect(),
+            _ => vec![],
         };
-        let Some(mut drive) = self.assembly.drive else {
-            // With one edge picked, offer to drive its part about or along it.
-            match self.picks.as_slice() {
-                [Pick { part, place: Place::Axis { .. }, round, .. }] if !self.assembly.parts[*part].fixed => {
-                    let name = self.assembly.parts[*part].id.clone();
-                    let round = *round;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(8.0);
-                        let turn = ui.button(format!("{}  Turn {name}", icon::ARROW_CLOCKWISE)).on_hover_text(if round { "Turn this part about the centre of the round edge you picked" } else { "Turn this part about the edge you picked" }).clicked();
-                        let slide = ui.button(format!("{}  Slide {name}", icon::ARROWS_HORIZONTAL)).on_hover_text("Slide this part along that line").clicked();
-                        if turn || slide {
-                            self.drive_from_pick(slide);
-                            *changed = true;
-                        }
-                    });
+        let mut changed = false;
+        for (glyph, name, tip, fits) in ways {
+            let live = offered.iter().any(|k| fits(k));
+            let tip = if live { tip.to_string() } else { format!("{tip}\nClick a face or edge on one part, then on another, first.") };
+            if bar_button(ui, glyph, Some(name), false, live, None).on_hover_text(tip).clicked() {
+                changed |= self.join(*fits);
+            }
+        }
+        changed
+    }
+
+    /// Two short lines of text in the bar: what is going on, and what to do next.
+    fn bar_note(ui: &mut egui::Ui, first: &str, second: &str, color: egui::Color32) {
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_space(9.0);
+            ui.add(egui::Label::new(RichText::new(first).size(12.0).color(color)).truncate());
+            ui.add(egui::Label::new(RichText::new(second).size(11.5).color(theme::faint())).truncate());
+        });
+    }
+
+    /// The Assembly tab of the bar: bring parts in, join them, pull them apart. Returns whether the assembly changed.
+    pub fn ribbon_assemble(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        if bar_button(ui, icon::PLUS, Some("Add part"), false, true, None).on_hover_text("Bring part files into the assembly").clicked() {
+            for file in rfd::FileDialog::new().add_filter("SprockyCAD part", &["json"]).set_directory(&self.folder).pick_files().unwrap_or_default() {
+                if !file.to_string_lossy().ends_with(".assembly.json") {
+                    self.add_part(&file);
+                    changed = true;
                 }
-                [Pick { part, place: Place::Axis { .. }, .. }] if self.assembly.parts[*part].fixed => note(ui, "That part is fixed. Pick an edge on the part that should move.", theme::faint()),
-                _ => note(ui, "To see it move, click a round edge (or a straight one) on the part that drives the mechanism.", theme::faint()),
             }
-            return;
+        }
+        bar_rule(ui);
+        changed |= self.mate_buttons(ui, &[
+            (icon::LINK, "Mate", "Coincident: bring the two together, face against face or one on the other", &|k| matches!(k, MateKind::Coincident { flip: false })),
+            (icon::ALIGN_LEFT, "Flush", "Flush: the two faces in one plane, looking the same way", &|k| matches!(k, MateKind::Coincident { flip: true })),
+            (icon::TARGET, "Concentric", "Concentric: a shaft in a hole, or two edges in line", &|k| matches!(k, MateKind::Concentric)),
+            (icon::EQUALS, "Parallel", "Parallel", &|k| matches!(k, MateKind::Parallel)),
+            (icon::ARROW_ELBOW_UP_RIGHT, "Square", "Perpendicular: square to each other", &|k| matches!(k, MateKind::Perpendicular)),
+            (icon::RULER, "Distance", "A set distance apart. Change the value in the list of mates.", &|k| matches!(k, MateKind::Distance { .. })),
+            (icon::ANGLE, "Angle", "A set angle between them. Change the value in the list of mates.", &|k| matches!(k, MateKind::Angle { .. })),
+        ]);
+        bar_rule(ui);
+        if self.assembly.parts.len() > 1 {
+            let apart = self.explode > 0.0;
+            if bar_button(ui, if self.explode > 0.5 { icon::ARROWS_IN } else { icon::ARROWS_OUT }, Some("Explode"), apart, true, None).on_hover_text(if self.explode > 0.5 { "Put it back together" } else { "Pull the parts apart to see how it goes together" }).clicked() && self.explode_to.is_none() {
+                self.play_explode();
+            }
+            let mut percent = self.explode * 100.0;
+            ui.spacing_mut().slider_width = 90.0;
+            if ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).show_value(false)).on_hover_text("How far apart the parts are shown").changed() {
+                self.explode = percent / 100.0;
+                self.explode_to = None;
+                self.pose_changed = true;
+            }
+            bar_rule(ui);
+        }
+        match self.picks.len() {
+            0 if self.assembly.parts.len() < 2 => Self::bar_note(ui, "Add the parts that go together.", "The first one is fixed; the others are moved to it.", theme::muted()),
+            0 => Self::bar_note(ui, "To join two parts, click a face or edge on each.", "Round edges stand for the centre of a hole or shaft.", theme::muted()),
+            1 => Self::bar_note(ui, &self.picked(), "Now click a face or edge on another part.", theme::text()),
+            _ => Self::bar_note(ui, &self.picked(), "Choose how to join them. Esc clears.", theme::text()),
+        }
+        changed
+    }
+
+    /// The Motion tab of the bar: what drives the mechanism, playing it, and the mates that carry motion across.
+    pub fn ribbon_motion(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        let drive = self.assembly.drive;
+        // Turn or slide: made from one edge picked on the part that drives the mechanism.
+        let pick = match self.picks.as_slice() {
+            [Pick { part, place: Place::Axis { .. }, .. }] => Some(self.assembly.parts[*part].fixed),
+            _ => None,
         };
-        let Some(name) = self.assembly.parts.get(drive.part).map(|p| p.id.clone()) else { return };
-        let unit = if drive.slide { " mm" } else { "°" };
-        let mut remove = false;
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.label(format!("{}  {} {name}", if drive.slide { icon::ARROWS_HORIZONTAL } else { icon::ARROW_CLOCKWISE }, if drive.slide { "Slide" } else { "Turn" }));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(4.0);
-                remove = ui.add(egui::Button::new(RichText::new(icon::X).size(11.0).color(theme::faint())).frame(false)).on_hover_text("Remove the drive").clicked();
-            });
-        });
-        if remove {
-            self.before_change();
-            self.assembly.drive = None;
-            *changed = true;
-            return;
-        }
-        // Its range.
-        let before = drive;
-        let mut starting = false;
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.label(RichText::new("from").size(12.0).color(theme::muted()));
-            let a = ui.add(egui::DragValue::new(&mut drive.from).speed(1.0).suffix(unit));
-            ui.label(RichText::new("to").size(12.0).color(theme::muted()));
-            let b = ui.add(egui::DragValue::new(&mut drive.to).speed(1.0).suffix(unit));
-            starting = !((a.dragged() && !a.drag_started()) || (b.dragged() && !b.drag_started()));
-        });
-        if drive != before {
-            if starting {
-                self.before_change();
-            } else {
-                self.settle_down();
+        let why = match (drive, pick) {
+            (Some(_), _) => "Remove the drive to choose another.",
+            (None, Some(true)) => "That part is fixed. Click an edge on the part that should move.",
+            (None, Some(false)) => "",
+            (None, None) => "Click one round edge (or a straight one) on the part that drives the mechanism first.",
+        };
+        for (slide, glyph, name, tip) in [(false, icon::ARROW_CLOCKWISE, "Turn", "Turn the part about the edge you picked: the centre of a round edge, or a straight edge"), (true, icon::ARROWS_HORIZONTAL, "Slide", "Slide the part along the edge you picked")] {
+            let live = drive.is_none() && pick == Some(false);
+            let active = drive.is_some_and(|d| d.slide == slide);
+            if bar_button(ui, glyph, Some(name), active, live || active, None).on_hover_text(if why.is_empty() || active { tip.to_string() } else { format!("{tip}\n{why}") }).clicked() && live {
+                self.drive_from_pick(slide);
+                changed = true;
             }
-            self.assembly.drive = Some(drive);
-            *changed = true;
         }
-        // Play it, or take it by hand.
-        let (low, high) = (drive.from.min(drive.to), drive.from.max(drive.to));
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            let size = egui::vec2(theme::HIT, theme::HIT);
-            if ui.add(egui::Button::new(RichText::new(if self.playing { icon::PAUSE } else { icon::PLAY }).size(14.0)).min_size(size)).on_hover_text(if self.playing { "Pause" } else { "Play the motion" }).clicked() {
+        bar_rule(ui);
+        if let Some(mut drive) = drive {
+            let name = self.assembly.parts.get(drive.part).map(|p| p.id.clone()).unwrap_or_default();
+            let unit = if drive.slide { " mm" } else { "°" };
+            // Its range.
+            let before = drive;
+            let mut starting = false;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.add_space(5.0);
+                ui.add(egui::Label::new(RichText::new(format!("{} {name}", if drive.slide { "Slide" } else { "Turn" })).size(11.5).color(theme::muted())).truncate());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let a = ui.add(egui::DragValue::new(&mut drive.from).speed(1.0).suffix(unit)).on_hover_text("Where the motion starts, from where the parts were saved");
+                    ui.label(RichText::new("to").size(12.0).color(theme::muted()));
+                    let b = ui.add(egui::DragValue::new(&mut drive.to).speed(1.0).suffix(unit)).on_hover_text("Where the motion ends. Whole turns go round and round; anything else runs there and back.");
+                    starting = !((a.dragged() && !a.drag_started()) || (b.dragged() && !b.drag_started()));
+                });
+            });
+            if drive != before {
+                if starting {
+                    self.before_change();
+                } else {
+                    self.settle_down();
+                }
+                self.assembly.drive = Some(drive);
+                changed = true;
+            }
+            ui.add_space(4.0);
+            let (low, high) = (drive.from.min(drive.to), drive.from.max(drive.to));
+            if bar_button(ui, if self.playing { icon::PAUSE } else { icon::PLAY }, Some(if self.playing { "Pause" } else { "Play" }), self.playing, high > low, None).on_hover_text("Play the motion").clicked() {
                 self.playing = !self.playing;
                 self.blocked = None;
                 if self.playing && self.driven() >= high - 1e-9 {
@@ -1153,29 +1130,59 @@ impl AssemblyDoc {
                     self.move_to(low);
                 }
             }
-            if ui.add_enabled(self.motion.is_some(), egui::Button::new(RichText::new(icon::ARROW_COUNTER_CLOCKWISE).size(14.0)).min_size(size)).on_hover_text("Back to where it was saved").clicked() {
+            if bar_button(ui, icon::ARROW_COUNTER_CLOCKWISE, Some("Reset"), false, self.motion.is_some(), None).on_hover_text("Back to where it was saved").clicked() {
                 self.settle_down();
                 self.going = 1.0;
             }
             let mut at = self.driven();
-            ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(50.0);
-            if high > low && ui.add(egui::Slider::new(&mut at, low..=high).suffix(unit).custom_formatter(move |v, _| if drive.slide { format!("{v:.1}") } else { format!("{v:.0}") })).changed() {
+            ui.spacing_mut().slider_width = 170.0;
+            if high > low && ui.add(egui::Slider::new(&mut at, low..=high).suffix(unit).custom_formatter(move |v, _| if drive.slide { format!("{v:.1}") } else { format!("{v:.0}") })).on_hover_text("Take the mechanism through its motion by hand").changed() {
                 self.playing = false;
                 self.move_to(at);
             }
-        });
-        if let Some(why) = self.blocked.clone() {
-            note(ui, &format!("{}  {why}.", icon::WARNING), theme::bad());
-        }
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            if ui.button(format!("{}  Check for collisions", icon::INTERSECT)).on_hover_text("Run the whole motion and list the parts that run into each other, and where").clicked() {
+            ui.add_space(4.0);
+            if bar_button(ui, icon::INTERSECT, Some("Collisions"), false, high > low, None).on_hover_text("Run the whole motion and list the parts that run into each other, and where").clicked() {
                 self.sweep(72);
             }
-        });
-        for line in self.swept.clone().unwrap_or_default() {
-            note(ui, &line, if line.starts_with(icon::CHECK_CIRCLE) { theme::good() } else { theme::bad() });
+            if bar_button(ui, icon::TRASH, Some("Remove"), false, true, None).on_hover_text("Remove the drive").clicked() {
+                self.before_change();
+                self.assembly.drive = None;
+                changed = true;
+            }
+            bar_rule(ui);
         }
+        // Parts that move each other by touching.
+        changed |= self.mate_buttons(ui, &[
+            (icon::GEAR, "Gear", "Gear: two parts that turn each other, as meshed gears, a belt or a chain do. Pick the axis each turns about, then set the ratio in the list of mates (negative: opposite ways).", &|k| matches!(k, MateKind::Gear { .. })),
+            (icon::NUT, "Screw", "Screw: one part slides as the other turns, as a nut on a screw or a rack on a pinion. Pick the two axes, then set the travel per turn in the list of mates.", &|k| matches!(k, MateKind::Screw { .. })),
+        ]);
+        if drive.is_none() {
+            bar_rule(ui);
+            match self.picks.len() {
+                0 => Self::bar_note(ui, "To see it move, click a round edge on the part that drives it.", "Then choose Turn or Slide. The other parts follow by their mates.", theme::muted()),
+                1 => Self::bar_note(ui, &self.picked(), if pick == Some(true) { "That part is fixed: pick the one that should move." } else { "Turn or Slide drives it. Or click a second axis for a gear or a screw." }, theme::text()),
+                _ => Self::bar_note(ui, &self.picked(), "Gear or Screw joins two axes. Esc clears.", theme::text()),
+            }
+        }
+        changed
+    }
+
+    /// What the motion has to report: where it binds, and what the last collision check found. Each with whether it is good news.
+    pub fn notices(&self) -> Vec<(String, bool)> {
+        let blocked = self.blocked.iter().map(|why| (format!("{}  {why}.", icon::WARNING), false));
+        blocked.chain(self.swept.iter().flatten().map(|line| (line.clone(), line.starts_with(icon::CHECK_CIRCLE)))).collect()
+    }
+
+    pub fn dismiss_notices(&mut self) {
+        self.blocked = None;
+        self.swept = None;
+    }
+
+    /// Forget what was picked for a mate.
+    pub fn clear_picks(&mut self) -> bool {
+        let had = !self.picks.is_empty();
+        self.picks.clear();
+        had
     }
 }
 
@@ -1306,9 +1313,21 @@ mod tests {
         assert_eq!(doc.picks.iter().map(|p| (p.part, p.round)).collect::<Vec<_>>(), [(0, true), (1, true)]);
         let (a, b) = (doc.picks[0].clone(), doc.picks[1].clone());
         assert_eq!(offers(&a, &b)[0].0, "Concentric");
-        doc.assembly.mates.push(Mate { id: "Concentric 1".into(), kind: MateKind::Concentric, a: Anchor { part: 0, place: a.place }, b: Anchor { part: 1, place: b.place } });
-        doc.solve();
+        // The bar's buttons join them: a way that does not suit two round edges does nothing, one that does makes the mate.
+        assert!(!doc.join(&|k| matches!(k, MateKind::Coincident { flip: true })) && doc.assembly.mates.is_empty() && doc.picks.len() == 2);
+        assert!(doc.join(&|k| matches!(k, MateKind::Concentric)));
+        assert_eq!((doc.assembly.mates[0].id.as_str(), doc.picks.len()), ("Concentric 1", 0));
         assert!(doc.report.solved, "{:?}", doc.report);
+        // One round edge picked on a part that can move is enough to drive it.
+        let (mesh, owner) = doc.merged();
+        let (faces, edges) = (crate::faces::FaceMap::build_with(mesh.as_ref().unwrap(), &owner), crate::faces::EdgeMap::build(mesh.as_ref().unwrap()));
+        doc.follow_selection(&faces, &edges, None, &[]);
+        doc.follow_selection(&faces, &edges, None, &[edges.find([25.0, 15.0, doc.assembly.parts[1].position[2]]).expect("the pin's rim, now in the hole")]);
+        doc.drive_from_pick(false);
+        assert!(doc.assembly.drive.is_some_and(|d| d.part == 1 && !d.slide) && doc.picks.is_empty());
+        assert_eq!(doc.move_to(90.0), 90.0);
+        doc.undo();
+        assert!(doc.assembly.drive.is_none() && doc.assembly.mates.len() == 1 && doc.driven() == 0.0);
         // The pin's axis now runs through the hole.
         let pin_now = &doc.assembly.parts[1];
         let foot = pin_now.point([0.0, 0.0, 0.0]);

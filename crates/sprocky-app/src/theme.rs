@@ -126,7 +126,7 @@ pub const AXIS_X: Color32 = rgb(0xdc4b4b);
 pub const AXIS_Y: Color32 = rgb(0x4aa84a);
 pub const AXIS_Z: Color32 = rgb(0x3b7de8);
 
-pub const TOP_BAR: f32 = 60.0;
+pub const TOP_BAR: f32 = 82.0;
 pub const STATUS_BAR: f32 = 24.0;
 pub const SIDE_PANEL: f32 = 248.0;
 pub const INSPECTOR: f32 = 292.0;
