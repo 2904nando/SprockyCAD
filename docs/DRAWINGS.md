@@ -43,7 +43,7 @@ which. Hold Alt to put it anywhere.
 | Section | A view cut through the middle of the part; what it cuts is hatched. Which way it looks and how deep it cuts are set in the panel on the left |
 | Detail | Click a spot in a view, move out to take in as much as you want, then click where the detail goes. It is drawn at twice the scale and lettered on the view it came from |
 | Break | Leave out a stretch of a long part: click in a view where the stretch begins and where it ends. Dimensions across the break still read the full size. "Make whole again" is in the panel |
-| Auxiliary | Look square at a slanted face: click its edge in a view, then where the new view goes |
+| Auxiliary | Look square at a slanted face: click its edge in a view, then how far out the new view goes. It is turned to line up with the view it came from |
 | Select | Drag a view, a dimension, a note or a balloon to move it; Delete removes it |
 | Dimension | Click two corners, then where the size goes: beside them for a level or upright size, along them for an aligned one. Click a circle for its diameter |
 | Angle | Click the corner, a point on each side, then where the arc goes |
@@ -53,22 +53,33 @@ which. Hold Alt to put it anywhere.
 | PDF, DXF, SVG | Write the sheet out |
 
 The panel on the left holds the sheet size (A4 to A0, letter, upright or not),
-the title block, and each view's direction, scale, hidden lines, section depth
-and, for an assembly, how far it is pulled apart.
+the title block, and each view's direction, scale, hidden lines, section depth,
+how far it is **turned** on the sheet and, for an assembly, how far it is
+pulled apart.
 
 ### Dimensions that follow the part
 
-A dimension placed on a corner or a circle of a view holds on to that edge of
-the part. When the part is saved again, with a new length or a hole somewhere
-else, the views are drawn again and the dimension moves and reads the new
-size. The panel says "Follows the part when it changes" for a selected
-dimension that does.
+A dimension placed on a corner, a circle or the outline of a round face holds
+on to that piece of the part. When the part is saved again, with a new length
+or a hole somewhere else, the views are drawn again and the dimension moves
+and reads the new size. The panel says "Follows the part when it changes" for
+a selected dimension that does.
 
-Two cases do not follow. A point on the outline of a round face (the far side
-of a rounded end, the side of a boss) belongs to that view only; it stays where
-it was. And if a change removes the edge a dimension held (the hole is deleted),
-the sheet says how many dimension points were lost and leaves them where they
-last were, for you to delete or place again.
+Every time a part changes, each dimension is checked against it, so that none
+is left quietly showing the wrong thing:
+
+- If only sizes changed, each dimension stays on its own edge. Nothing to do.
+- If the shape changed (a hole added, a fillet removed) but the edge a
+  dimension was on is still exactly where it was, it stays on it. Nothing to do.
+- If the shape changed **and** the edge moved, the dimension follows the edge
+  that looks like the one it was on and gets an orange **?**. Select it: if it
+  measures what you meant, press **It is right**; if not, delete it and place
+  it again.
+- If what it measured is gone, it gets a red **!** and stands where it last
+  was.
+
+The sheet says how many dimensions are in doubt, `sprocky drawing` prints the
+same when it writes a file out, and the assistant is told which ones.
 
 Select a dimension to give it words before the size (**2×**), a **tolerance**
 above and below (equal ones read ±0.1, unequal +0.2/-0.1) and a **fit** or note
@@ -91,6 +102,15 @@ upright becomes exactly so.
   a number and press Enter: the length of the line, the diameter of the circle,
   or `40x25` for the rectangle. Select anything drawn to change its numbers in
   the panel: ends, length and angle of a line, centre and diameter of a circle.
+- **Relations.** What you draw stays the way you drew it: ends put on ends
+  stay joined, a line drawn level stays level, a rectangle stays a rectangle
+  when you drag its corner. **Relate** adds more: level, upright, parallel,
+  square, equal, tangent, join, on, middle, fix. Choose one, then click the
+  thing or the two things it is about. From then on it holds while you drag
+  and change things, the same solver as the 3D sketcher working on the sheet.
+  Select something to see its relations in the panel, each with a × to let it
+  go, and "keep as it is" to hold its length or size. A relation that cannot
+  be true together with the others is refused, and says so.
 - **Trim** cuts away the piece you click, back to where it meets the other
   lines and circles. A circle cut this way becomes an arc.
 - **Offset** makes a copy of a line, circle or arc a set distance away, on the
@@ -98,7 +118,7 @@ upright becomes exactly so.
 - **Mirror**: click two points of the line to mirror about, then each thing to
   mirror.
 - **Dimension** and **Angle** measure what you drew the same way they measure
-  a view.
+  a view, and follow it when it moves.
 
 A drawing can mix both: views of a part, and lines of your own on top.
 
@@ -161,21 +181,19 @@ Everything on the sheet is in mm from its bottom left corner. The border is
 
 `source` is a path relative to the drawing's folder. `look` is one of `front`,
 `back`, `top`, `bottom`, `right`, `left`, `iso`, or
-`{"custom": {"toward": [x,y,z], "up": [x,y,z]}}` for any other direction. A
-dimension also carries `hold`, the edge each of its points follows, which the
-program fills in.
+`{"custom": {"toward": [x,y,z], "up": [x,y,z]}}` for any other direction, and a view can carry
+`turn` (degrees on the sheet). A dimension also carries `hold`, what each of
+its points follows, and `doubt` when a change of the part left it to be
+checked; the program fills these in. `relations` lists what must stay true of
+`draft`, by each drawn thing's place in that list:
+`{"type": "parallel", "a": 0, "b": 2}`,
+`{"type": "coincident", "a": {"entity": 0, "spot": "b"}, "b": {"entity": 1, "spot": "a"}}`.
 
 ## What it does not do yet
 
-- **No constraint solver on the sheet.** Drafting is exact (typed sizes,
-  snaps, numbers in the panel) but nothing remembers that two lines are
-  parallel or a circle is tangent: move one and the other stays. The sketcher's
-  solver is not on the sheet yet.
-- Dimensions on the outline of a round face do not follow the part (see above).
-  After a change that adds or removes faces, check the dimensions near it: a
-  dimension follows the edge with the number it held.
-- An auxiliary view is drawn with the chosen edge level, not turned to line up
-  with the view it came from.
+- Dimensions on the sheet measure; they do not drive. To set a drawn line to
+  a length, type it while drawing or in the panel, and tick "keep as it is".
+- Trimming a drawn thing lets go of its relations, and its pieces are free.
 - A break is one stretch per view. Sections are one flat cut, straight across;
   no stepped or aligned sections.
 - No surface finish, weld or geometric tolerance symbols.

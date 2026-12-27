@@ -126,7 +126,8 @@ check that they allow this for you.
 Ask for a drawing and the assistant uses the `drawing` tool: it lays out the
 standard views of a saved part or assembly, reads back each view's corners and
 circles as points of the model, and dimensions between them (they hold on to
-those edges and follow the part). It can add angles, tolerances, sections,
+those edges and follow the part; after a change of shape it is told which
+ones to check). It can add angles, tolerances, sections,
 details, broken views, notes, a parts list with a balloon on every part, draw
 lines straight onto the sheet, and write the sheet out as PDF, DXF, SVG or
 PNG. With pictures on, it looks at the sheet after each change to check that

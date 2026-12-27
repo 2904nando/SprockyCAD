@@ -78,8 +78,10 @@ larger, a **break** that leaves out the middle of a long part, or an
 
 **Dimensions follow the part.** Click two corners, a circle for its diameter,
 or three points for an angle. Each dimension holds on to the edges it was put
-on, so when the part changes the sizes on the sheet change with it. Give one a
-tolerance, a fit, or "4×" in front. Write the sheet out as PDF, DXF, SVG or
+on, so when the part changes the sizes on the sheet change with it. After
+every change each one is checked: any that could not be followed with
+certainty is marked for you to look at, so none is left quietly wrong. Give one
+a tolerance, a fit, or "4×" in front. Write the sheet out as PDF, DXF, SVG or
 PNG.
 
 A drawing of an assembly can show it pulled apart, with a numbered balloon on
@@ -89,7 +91,8 @@ every part and a parts list that counts them.
 
 The **Draft** tab turns the same sheet into a drawing board: lines, rectangles,
 circles, arcs and text in four line types, with snaps, sizes typed as you draw,
-and trim, offset and mirror. A gasket or a laser-cut plate never needs a 3D
+trim, offset and mirror, and the sketcher's constraint solver: lines stay
+joined, level, parallel or tangent while you drag them. A gasket or a laser-cut plate never needs a 3D
 part.
 
 The assistant can do all of it: ask for "a drawing of the bracket with the
@@ -230,11 +233,10 @@ The working rules are in [CLAUDE.md](CLAUDE.md).
 | 0.6.1 – 0.6.3 | 26 – 27 Dec | True wireframe outlines; sessions that are never lost |
 | 0.7.0 | 27 Dec | Mechanisms in motion, gear and screw mates, collision check, exploded views, tools in tabs, errors that do not close the program |
 | 0.8.0 – 0.8.1 | 27 Dec | Polish: drag parts, mate by corners, place the exploded view by hand, a colour per part, rename and move files, tables in replies, web research with every provider |
-| 0.9.0 | 27 Dec | Drawings: views placed by dragging and projecting, sections, details, broken and auxiliary views, dimensions that follow the part, angles and tolerances, balloons and parts lists, PDF and DXF; a 2D drafting sheet with trim, offset and mirror; the assistant draws and dimensions |
+| 0.9.0 | 27 Dec | Drawings: views placed by dragging and projecting, sections, details, broken and auxiliary views, dimensions that follow the part, angles and tolerances, balloons and parts lists, PDF and DXF; a 2D drafting sheet with relations, trim, offset and mirror; the assistant draws and dimensions |
 
 ## What's next
 
-- Constraints on the drafting sheet (the sketcher's solver, on paper)
 - Materials and mass properties
 - Loads through a motion, then stress analysis as an optional add-on
 - Signed builds: the build signs itself once a certificate is added ([docs/SIGNING.md](docs/SIGNING.md))
