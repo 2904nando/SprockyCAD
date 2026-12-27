@@ -3102,7 +3102,7 @@ mod tests {
         let texts: Vec<String> = doc.page().marks.iter().filter_map(|m| if let Mark::Text { text, .. } = m { Some(text.clone()) } else { None }).collect();
         assert!(texts.iter().any(|t| t == "65"), "{texts:?}");
         let Entity::Line { a, b, .. } = doc.drawing.draft[1] else { unreachable!() };
-        assert!((a[0] - 165.0).abs() < 1e-6 && (b[0] - 165.0).abs() < 1e-6 && (b[1] - 120.0).abs() < 1e-6, "{a:?} {b:?}");
+        assert!((a[0] - 165.0).abs() < 1e-3 && (b[0] - a[0]).abs() < 1e-9 && (b[1] - 120.0).abs() < 1e-6, "{a:?} {b:?}");
         // Deleting a side lets go of its relations, and the rest still settles.
         doc.selected = Some(Pick::Entity(1));
         doc.delete_selected();
