@@ -61,6 +61,250 @@ pub struct Drawing {
     /// What is drawn straight onto the sheet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub draft: Vec<Entity>,
+    /// What must stay true of what is drawn: this line level, these two parallel, this end on that one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<Relation>,
+}
+
+/// A point of something drawn on the sheet: an end of a line or an arc, or the middle of a circle or an arc.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Spot {
+    A,
+    B,
+    Centre,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct At {
+    /// Which drawn thing, by its place in `draft`.
+    pub entity: usize,
+    pub spot: Spot,
+}
+
+/// Something that stays true of what is drawn on the sheet while it is moved and changed. `line`, `circle`, `a`
+/// and `b` (where they are not points) are places in `draft`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Relation {
+    Horizontal { line: usize },
+    Vertical { line: usize },
+    Parallel { a: usize, b: usize },
+    Perpendicular { a: usize, b: usize },
+    EqualLength { a: usize, b: usize },
+    EqualRadius { a: usize, b: usize },
+    Coincident { a: At, b: At },
+    PointOnLine { point: At, line: usize },
+    PointOnCircle { point: At, circle: usize },
+    Midpoint { point: At, line: usize },
+    Tangent { line: usize, circle: usize },
+    Fixed { point: At },
+    /// The line keeps this length.
+    Length { line: usize, value: f64 },
+    /// The circle or arc keeps this diameter.
+    Diameter { circle: usize, value: f64 },
+}
+
+impl Relation {
+    /// The drawn things it is about.
+    pub fn entities(&self) -> Vec<usize> {
+        use Relation::*;
+        match *self {
+            Horizontal { line } | Vertical { line } | Length { line, .. } => vec![line],
+            Diameter { circle, .. } => vec![circle],
+            Parallel { a, b } | Perpendicular { a, b } | EqualLength { a, b } | EqualRadius { a, b } => vec![a, b],
+            Coincident { a, b } => vec![a.entity, b.entity],
+            PointOnLine { point, line } | Midpoint { point, line } => vec![point.entity, line],
+            PointOnCircle { point, circle } => vec![point.entity, circle],
+            Tangent { line, circle } => vec![line, circle],
+            Fixed { point } => vec![point.entity],
+        }
+    }
+
+    /// The same relation with the drawn things renumbered.
+    fn renumbered(mut self, to: &dyn Fn(usize) -> usize) -> Relation {
+        use Relation::*;
+        match &mut self {
+            Horizontal { line } | Vertical { line } | Length { line, .. } => *line = to(*line),
+            Diameter { circle, .. } => *circle = to(*circle),
+            Parallel { a, b } | Perpendicular { a, b } | EqualLength { a, b } | EqualRadius { a, b } => (*a, *b) = (to(*a), to(*b)),
+            Coincident { a, b } => (a.entity, b.entity) = (to(a.entity), to(b.entity)),
+            PointOnLine { point, line } | Midpoint { point, line } => (point.entity, *line) = (to(point.entity), to(*line)),
+            PointOnCircle { point, circle } => (point.entity, *circle) = (to(point.entity), to(*circle)),
+            Tangent { line, circle } => (*line, *circle) = (to(*line), to(*circle)),
+            Fixed { point } => point.entity = to(point.entity),
+        }
+        self
+    }
+
+    /// A few words for it.
+    pub fn name(&self) -> &'static str {
+        use Relation::*;
+        match self {
+            Horizontal { .. } => "level",
+            Vertical { .. } => "upright",
+            Parallel { .. } => "parallel",
+            Perpendicular { .. } => "square",
+            EqualLength { .. } | EqualRadius { .. } => "equal",
+            Coincident { .. } => "joined",
+            PointOnLine { .. } | PointOnCircle { .. } => "on",
+            Midpoint { .. } => "middle",
+            Tangent { .. } => "tangent",
+            Fixed { .. } => "fixed",
+            Length { .. } => "length kept",
+            Diameter { .. } => "size kept",
+        }
+    }
+}
+
+impl Drawing {
+    /// The drawn thing at `index` was replaced by `count` things (none, when it was deleted): relations and
+    /// dimensions that were about it let go, and those about later things are renumbered.
+    pub fn draft_replaced(&mut self, index: usize, count: usize) {
+        let to = |e: usize| if e > index { e + count - 1 } else { e };
+        self.relations.retain(|r| !r.entities().contains(&index));
+        for r in &mut self.relations {
+            *r = r.renumbered(&to);
+        }
+        for d in &mut self.dimensions {
+            for hold in &mut d.hold {
+                match hold {
+                    Some(Hold::Drawn { entity, .. }) if *entity == index => *hold = None,
+                    Some(Hold::Drawn { entity, .. }) => *entity = to(*entity),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Where a point of a drawn thing is.
+    pub fn spot(&self, at: At) -> Option<P2> {
+        spot_of(self.draft.get(at.entity)?, at.spot)
+    }
+
+    /// Make what is drawn agree with its relations, moving it as little as possible. `drag` asks for one point to
+    /// be somewhere. Nothing is changed when the relations contradict each other.
+    pub fn settle(&mut self, drag: Option<(At, P2)>) -> Result<(), String> {
+        use crate::sketch::{solve, Constraint, ConstraintKind as C, Curve, CurveKind, Point, SketchGeometry, Status};
+        if self.relations.is_empty() {
+            if let Some((at, to)) = drag {
+                if let Some(e) = self.draft.get_mut(at.entity) {
+                    move_spot(e, at.spot, to);
+                }
+            }
+            return Ok(());
+        }
+        // Every drawn thing as points and a curve of the solver's.
+        let point = |entity: usize, spot: Spot| (entity * 3 + 1 + spot as usize) as u32;
+        let curve = |entity: usize| entity as u32 + 1;
+        let mut g = SketchGeometry::default();
+        for (i, e) in self.draft.iter().enumerate() {
+            let mut add = |spot: Spot| {
+                if let Some(at) = spot_of(e, spot) {
+                    g.points.push(Point { id: point(i, spot), at });
+                }
+            };
+            let kind = match e {
+                Entity::Line { .. } => {
+                    add(Spot::A);
+                    add(Spot::B);
+                    CurveKind::Line { a: point(i, Spot::A), b: point(i, Spot::B) }
+                }
+                Entity::Circle { radius, .. } => {
+                    add(Spot::Centre);
+                    CurveKind::Circle { center: point(i, Spot::Centre), radius: *radius }
+                }
+                Entity::Arc { .. } => {
+                    add(Spot::A);
+                    add(Spot::B);
+                    add(Spot::Centre);
+                    CurveKind::Arc { center: point(i, Spot::Centre), start: point(i, Spot::A), end: point(i, Spot::B) }
+                }
+                Entity::Text { .. } => continue,
+            };
+            g.curves.push(Curve { id: curve(i), construction: false, kind });
+        }
+        let is = |entity: usize, line: bool| matches!((self.draft.get(entity), line), (Some(Entity::Line { .. }), true) | (Some(Entity::Circle { .. } | Entity::Arc { .. }), false));
+        let has = |at: At| self.spot(at).is_some();
+        for (n, r) in self.relations.iter().enumerate() {
+            let p = |at: At| point(at.entity, at.spot);
+            let kind = match *r {
+                Relation::Horizontal { line } if is(line, true) => C::Horizontal { line: curve(line) },
+                Relation::Vertical { line } if is(line, true) => C::Vertical { line: curve(line) },
+                Relation::Parallel { a, b } if is(a, true) && is(b, true) => C::Parallel { a: curve(a), b: curve(b) },
+                Relation::Perpendicular { a, b } if is(a, true) && is(b, true) => C::Perpendicular { a: curve(a), b: curve(b) },
+                Relation::EqualLength { a, b } if is(a, true) && is(b, true) => C::EqualLength { a: curve(a), b: curve(b) },
+                Relation::EqualRadius { a, b } if is(a, false) && is(b, false) => C::EqualRadius { a: curve(a), b: curve(b) },
+                Relation::Coincident { a, b } if has(a) && has(b) => C::Coincident { a: p(a), b: p(b) },
+                Relation::PointOnLine { point, line } if has(point) && is(line, true) => C::PointOnLine { point: p(point), line: curve(line) },
+                Relation::PointOnCircle { point, circle } if has(point) && is(circle, false) => C::PointOnCircle { point: p(point), circle: curve(circle) },
+                Relation::Midpoint { point, line } if has(point) && is(line, true) => C::Midpoint { point: p(point), line: curve(line) },
+                Relation::Tangent { line, circle } if is(line, true) && is(circle, false) => C::Tangent { line: curve(line), circle: curve(circle) },
+                Relation::Fixed { point } if has(point) => C::Fixed { point: p(point) },
+                Relation::Length { line, value } if is(line, true) => C::Distance { a: point(line, Spot::A), b: point(line, Spot::B), value },
+                Relation::Diameter { circle, value } if is(circle, false) => C::Diameter { circle: curve(circle), value },
+                // A relation about something that is no longer the right kind of thing is passed over.
+                _ => continue,
+            };
+            g.constraints.push(Constraint { id: n as u32 + 1, kind, label: None });
+        }
+        g.validate()?;
+        let report = solve(&mut g, drag.filter(|(at, _)| has(*at)).map(|(at, to)| (point(at.entity, at.spot), to)));
+        if report.status == Status::OverDefined {
+            return Err("The relations on the sheet contradict each other.".to_string());
+        }
+        // And back.
+        for (i, e) in self.draft.iter_mut().enumerate() {
+            let now = |spot: Spot| g.point(point(i, spot));
+            match e {
+                Entity::Line { a, b, .. } => {
+                    if let (Some(pa), Some(pb)) = (now(Spot::A), now(Spot::B)) {
+                        (*a, *b) = (pa, pb);
+                    }
+                }
+                Entity::Circle { center, radius, .. } => {
+                    if let (Some(c), Some(r)) = (now(Spot::Centre), g.radius(curve(i))) {
+                        (*center, *radius) = (c, r);
+                    }
+                }
+                Entity::Arc { center, radius, from, to, .. } => {
+                    if let (Some(c), Some(pa), Some(pb)) = (now(Spot::Centre), now(Spot::A), now(Spot::B)) {
+                        *center = c;
+                        *radius = gap(c, pa);
+                        *from = (pa[1] - c[1]).atan2(pa[0] - c[0]).to_degrees();
+                        *to = (pb[1] - c[1]).atan2(pb[0] - c[0]).to_degrees();
+                    }
+                }
+                Entity::Text { .. } => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where a point of a drawn thing is.
+pub fn spot_of(e: &Entity, spot: Spot) -> Option<P2> {
+    let on = |center: &P2, radius: f64, degrees: f64| [center[0] + radius * degrees.to_radians().cos(), center[1] + radius * degrees.to_radians().sin()];
+    match (e, spot) {
+        (Entity::Line { a, .. }, Spot::A) => Some(*a),
+        (Entity::Line { b, .. }, Spot::B) => Some(*b),
+        (Entity::Circle { center, .. }, Spot::Centre) | (Entity::Arc { center, .. }, Spot::Centre) => Some(*center),
+        (Entity::Arc { center, radius, from, .. }, Spot::A) => Some(on(center, *radius, *from)),
+        (Entity::Arc { center, radius, to, .. }, Spot::B) => Some(on(center, *radius, *to)),
+        _ => None,
+    }
+}
+
+/// Put a point of a drawn thing somewhere, with nothing else to keep true.
+fn move_spot(e: &mut Entity, spot: Spot, to: P2) {
+    match (e, spot) {
+        (Entity::Line { a, .. }, Spot::A) => *a = to,
+        (Entity::Line { b, .. }, Spot::B) => *b = to,
+        (Entity::Circle { center, .. }, Spot::Centre) | (Entity::Arc { center, .. }, Spot::Centre) => *center = to,
+        (Entity::Arc { center, radius, from, .. }, Spot::A) => (*radius, *from) = (gap(*center, to), (to[1] - center[1]).atan2(to[0] - center[0]).to_degrees()),
+        (Entity::Arc { center, radius, to: end, .. }, Spot::B) => (*radius, *end) = (gap(*center, to), (to[1] - center[1]).atan2(to[0] - center[0]).to_degrees()),
+        _ => {}
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -235,6 +479,9 @@ pub struct View {
     /// A stretch of a long part left out, so the rest can be drawn larger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<Break>,
+    /// The view turned on the sheet about its middle, in degrees anticlockwise.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turn: f64,
 }
 
 /// The stretch a broken view leaves out, measured in the model along the paper's across or up direction.
@@ -287,14 +534,23 @@ impl View {
 
     /// Where a point of the projection falls on the sheet.
     pub fn place(&self, projection: &Projection, q: P2) -> P2 {
-        let (q, middle) = (self.squeeze(q), self.middle(projection));
-        [self.at[0] + (q[0] - middle[0]) * self.scale, self.at[1] + (q[1] - middle[1]) * self.scale]
+        self.place_closed(projection, self.squeeze(q))
+    }
+
+    /// The same for a point given with the broken stretch already closed up.
+    fn place_closed(&self, projection: &Projection, q: P2) -> P2 {
+        let middle = self.middle(projection);
+        let (x, y) = ((q[0] - middle[0]) * self.scale, (q[1] - middle[1]) * self.scale);
+        let (sin, cos) = self.turn.to_radians().sin_cos();
+        [self.at[0] + x * cos - y * sin, self.at[1] + x * sin + y * cos]
     }
 
     /// The point of the projection under a place on the sheet.
     pub fn unplace(&self, projection: &Projection, sheet: P2) -> P2 {
         let middle = self.middle(projection);
-        let mut q = [middle[0] + (sheet[0] - self.at[0]) / self.scale, middle[1] + (sheet[1] - self.at[1]) / self.scale];
+        let (x, y) = (sheet[0] - self.at[0], sheet[1] - self.at[1]);
+        let (sin, cos) = self.turn.to_radians().sin_cos();
+        let mut q = [middle[0] + (x * cos + y * sin) / self.scale, middle[1] + (-x * sin + y * cos) / self.scale];
         if let Some((k, from, to, gap)) = self.gap() {
             q[k] = if q[k] <= from { q[k] } else if q[k] >= from + gap { q[k] + (to - from) - gap } else { from + (to - from) * (q[k] - from) / gap };
         }
@@ -360,17 +616,50 @@ pub enum DimKind {
     Angle,
 }
 
-/// What a dimension's point holds on to in the model, so that it follows when the part changes: the edges of a
-/// part keep their numbers as long as its shape keeps the same faces and edges.
+/// What a dimension's point holds on to, so that it follows when the part changes.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "snake_case", tag = "on")]
 pub enum Hold {
-    /// An end of an edge.
-    End { edge: u32, last: bool },
-    /// The middle of a round edge.
-    Centre { edge: u32 },
+    /// An end of an edge of the part. `along` is the way the edge leaves that end, to know the edge again by.
+    End {
+        edge: u32,
+        last: bool,
+        #[serde(default)]
+        along: V3,
+    },
+    /// The middle of a round edge. `axis` is the way the circle faces.
+    Centre {
+        edge: u32,
+        #[serde(default)]
+        axis: V3,
+    },
     /// A point on a round edge.
-    Rim { edge: u32 },
+    Rim {
+        edge: u32,
+        #[serde(default)]
+        axis: V3,
+    },
+    /// An end of the outline of a curved face, as one view sees it: the `nth` of the `of` ends that face shows,
+    /// counted across the view and then up it.
+    Outline { face: u32, nth: u32, of: u32 },
+    /// A point of something drawn on the sheet.
+    Drawn { entity: usize, spot: Spot },
+}
+
+/// How far a dimension can be trusted after the part changed.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Doubt {
+    #[default]
+    None,
+    /// The part changed shape and this dimension followed an edge that looked the same. Worth a look.
+    Check,
+    /// What it measured is gone. It stays where it last was.
+    Lost,
+}
+
+fn no_doubt(d: &Doubt) -> bool {
+    *d == Doubt::None
 }
 
 fn edge_pieces(mesh: &RenderMesh) -> std::collections::BTreeMap<u32, Vec<(V3, V3)>> {
@@ -381,7 +670,7 @@ fn edge_pieces(mesh: &RenderMesh) -> std::collections::BTreeMap<u32, Vec<(V3, V3
     by_edge
 }
 
-/// The middle and radius of an edge if it is a whole circle.
+/// The middle and radius of an edge if it is a whole circle, and the way it faces.
 fn round_edge(pieces: &[(V3, V3)]) -> Option<(V3, f64, V3)> {
     let (first, last) = (pieces[0].0, pieces[pieces.len() - 1].1);
     if pieces.len() < 8 || dot(sub(first, last), sub(first, last)).sqrt() >= 1e-6 {
@@ -397,40 +686,147 @@ fn round_edge(pieces: &[(V3, V3)]) -> Option<(V3, f64, V3)> {
     pieces.iter().all(|p| (dot(sub(p.0, centre), sub(p.0, centre)).sqrt() - radius).abs() < radius * 3e-3 + 1e-4).then_some((centre, radius, unit(n)))
 }
 
-/// What in the model is at a point, for a dimension to hold on to.
-pub fn hold_at(mesh: &RenderMesh, point: V3) -> Option<Hold> {
-    let near = |p: V3| dot(sub(p, point), sub(p, point)) < 1e-6;
-    for (edge, pieces) in edge_pieces(mesh) {
-        match round_edge(&pieces) {
-            Some((centre, ..)) if near(centre) => return Some(Hold::Centre { edge }),
-            Some(_) if near(pieces[0].0) => return Some(Hold::Rim { edge }),
-            Some(_) => {}
-            None if near(pieces[0].0) => return Some(Hold::End { edge, last: false }),
-            None if near(pieces[pieces.len() - 1].1) => return Some(Hold::End { edge, last: true }),
-            None => {}
-        }
-    }
-    None
-}
-
 /// The middle and radius of a round edge, by its number.
 pub fn round(mesh: &RenderMesh, edge: u32) -> Option<(V3, f64)> {
     round_edge(edge_pieces(mesh).get(&edge)?).map(|(centre, radius, _)| (centre, radius))
 }
 
-/// Where what a dimension holds on to is now. `None` when the part no longer has it.
-pub fn held(mesh: &RenderMesh, hold: Hold) -> Option<V3> {
+/// How many edges a part has: a different number says its shape changed, not only its sizes.
+pub fn edge_count(mesh: &RenderMesh) -> usize {
+    mesh.edge_ids.iter().collect::<std::collections::BTreeSet<_>>().len()
+}
+
+/// The ends of the outlines of each curved face as a view sees them, in the order they are counted in.
+fn outline_ends(mesh: &RenderMesh, look: Look) -> std::collections::BTreeMap<u32, Vec<V3>> {
+    let toward = look.basis().2;
+    let front = |normal: V3| dot(normal, toward) > 1e-6;
+    let key = |p: V3| [(p[0] * 2000.0).round() as i64, (p[1] * 2000.0).round() as i64, (p[2] * 2000.0).round() as i64];
+    let mut met: std::collections::BTreeMap<u32, HashMap<[i64; 3], (V3, usize)>> = Default::default();
+    for (a, b, one, other, face) in outline_candidates(mesh) {
+        if front(one) != front(other) {
+            for p in [a, b] {
+                met.entry(face).or_default().entry(key(p)).or_insert((p, 0)).1 += 1;
+            }
+        }
+    }
+    met.into_iter().map(|(face, points)| {
+        let mut ends: Vec<V3> = points.into_values().filter(|(_, times)| *times == 1).map(|(p, _)| p).collect();
+        // Across the view, then up it, then by depth: an order that a change of size leaves alone.
+        let place = |p: &V3| {
+            let (q, depth) = look.flat(*p);
+            [(q[0] * 1e4).round(), (q[1] * 1e4).round(), (depth * 1e4).round()]
+        };
+        ends.sort_by(|a, b| place(a).partial_cmp(&place(b)).unwrap_or(std::cmp::Ordering::Equal));
+        (face, ends)
+    }).collect()
+}
+
+/// What in the model is at a point, for a dimension in a view looking `look` to hold on to.
+pub fn hold_at(mesh: &RenderMesh, look: Look, point: V3) -> Option<Hold> {
+    let near = |p: V3| dot(sub(p, point), sub(p, point)) < 1e-6;
+    for (edge, pieces) in edge_pieces(mesh) {
+        match round_edge(&pieces) {
+            Some((centre, _, axis)) if near(centre) => return Some(Hold::Centre { edge, axis }),
+            Some((.., axis)) if near(pieces[0].0) => return Some(Hold::Rim { edge, axis }),
+            Some(_) => {}
+            None if near(pieces[0].0) => return Some(Hold::End { edge, last: false, along: unit(sub(pieces[0].1, pieces[0].0)) }),
+            None if near(pieces[pieces.len() - 1].1) => {
+                let piece = pieces[pieces.len() - 1];
+                return Some(Hold::End { edge, last: true, along: unit(sub(piece.0, piece.1)) });
+            }
+            None => {}
+        }
+    }
+    for (face, ends) in outline_ends(mesh, look) {
+        if let Some(nth) = ends.iter().position(|p| near(*p)) {
+            return Some(Hold::Outline { face, nth: nth as u32, of: ends.len() as u32 });
+        }
+    }
+    None
+}
+
+/// Where a held point is after the part changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Followed {
+    /// It is there, and it is the same thing.
+    Sure(V3, Hold),
+    /// The part changed shape; this is the edge that looks like the one it held.
+    Check(V3, Hold),
+    Lost,
+}
+
+/// Find what a dimension's point held, in the part as it is now. `was` is where the point last was. With
+/// `same_shape` (the part has the edges it had) the edge of the same number is the same edge, wherever it has
+/// moved to. When the shape changed, numbers may have shifted: an edge that is still exactly where the point was,
+/// running the same way, is taken without question; failing that, the edge of the old number is taken if it
+/// still runs the same way, and marked to be checked; otherwise the point is lost.
+pub fn follow(mesh: &RenderMesh, look: Look, hold: Hold, was: V3, same_shape: bool) -> Followed {
     let pieces = edge_pieces(mesh);
+    let near = |p: V3| dot(sub(p, was), sub(p, was)) < 1e-6;
+    let same_way = |a: V3, b: V3| dot(a, a) < 0.5 || dot(a, b) > 0.999;
+    let same_axis = |a: V3, b: V3| dot(a, a) < 0.5 || dot(a, b).abs() > 0.999;
+    let end_of = |edge: u32, last: bool| {
+        let p = pieces.get(&edge).filter(|p| round_edge(p).is_none())?;
+        let piece = if last { p[p.len() - 1] } else { p[0] };
+        Some(if last { (piece.1, unit(sub(piece.0, piece.1))) } else { (piece.0, unit(sub(piece.1, piece.0))) })
+    };
     match hold {
-        Hold::End { edge, last } => {
-            let pieces = pieces.get(&edge).filter(|p| round_edge(p).is_none())?;
-            Some(if last { pieces[pieces.len() - 1].1 } else { pieces[0].0 })
+        Hold::End { edge, last, along } => {
+            let by_number = end_of(edge, last);
+            if same_shape {
+                return by_number.map_or(Followed::Lost, |(p, way)| Followed::Sure(p, Hold::End { edge, last, along: way }));
+            }
+            for (&other, _) in &pieces {
+                for at_last in [false, true] {
+                    if let Some((p, way)) = end_of(other, at_last).filter(|(p, way)| near(*p) && same_way(along, *way)) {
+                        return Followed::Sure(p, Hold::End { edge: other, last: at_last, along: way });
+                    }
+                }
+            }
+            match by_number {
+                Some((p, way)) if same_way(along, way) => Followed::Check(p, Hold::End { edge, last, along: way }),
+                _ => Followed::Lost,
+            }
         }
-        Hold::Centre { edge } => round_edge(pieces.get(&edge)?).map(|c| c.0),
-        Hold::Rim { edge } => {
-            let pieces = pieces.get(&edge)?;
-            round_edge(pieces).map(|_| pieces[0].0)
+        Hold::Centre { edge, axis } | Hold::Rim { edge, axis } => {
+            let rim = matches!(hold, Hold::Rim { .. });
+            let again = |edge: u32, axis: V3| if rim { Hold::Rim { edge, axis } } else { Hold::Centre { edge, axis } };
+            let point_of = |edge: u32| {
+                let p = pieces.get(&edge)?;
+                let (centre, _, axis) = round_edge(p)?;
+                Some((if rim { p[0].0 } else { centre }, axis))
+            };
+            let by_number = point_of(edge);
+            if same_shape {
+                return by_number.map_or(Followed::Lost, |(p, now)| Followed::Sure(p, again(edge, now)));
+            }
+            for (&other, _) in &pieces {
+                if let Some((p, now)) = point_of(other).filter(|(p, now)| near(*p) && same_axis(axis, *now)) {
+                    return Followed::Sure(p, again(other, now));
+                }
+            }
+            match by_number {
+                Some((p, now)) if same_axis(axis, now) => Followed::Check(p, again(edge, now)),
+                _ => Followed::Lost,
+            }
         }
+        Hold::Outline { face, nth, of } => {
+            let ends = outline_ends(mesh, look);
+            if !same_shape {
+                // The same outline end still exactly where it was, whatever its face is called now.
+                for (other, points) in &ends {
+                    if let Some(found) = points.iter().position(|p| near(*p)) {
+                        return Followed::Sure(points[found], Hold::Outline { face: *other, nth: found as u32, of: points.len() as u32 });
+                    }
+                }
+            }
+            match ends.get(&face).filter(|points| points.len() == of as usize).and_then(|points| points.get(nth as usize)) {
+                Some(p) if same_shape => Followed::Sure(*p, hold),
+                Some(p) => Followed::Check(*p, hold),
+                None => Followed::Lost,
+            }
+        }
+        Hold::Drawn { .. } => Followed::Lost,
     }
 }
 
@@ -466,6 +862,16 @@ pub struct Dimension {
     /// Words before the size, such as 2×.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prefix: String,
+    /// How many edges the part had when the points were last found, to tell a change of shape from a change of size.
+    #[serde(default, skip_serializing_if = "edges_unknown")]
+    pub edges: usize,
+    /// Whether the dimension needs looking at after the part changed.
+    #[serde(default, skip_serializing_if = "no_doubt")]
+    pub doubt: Doubt,
+}
+
+fn edges_unknown(n: &usize) -> bool {
+    *n == 0
 }
 
 fn no_holds(h: &[Option<Hold>; 3]) -> bool {
@@ -474,7 +880,7 @@ fn no_holds(h: &[Option<Hold>; 3]) -> bool {
 
 impl Default for Dimension {
     fn default() -> Self {
-        Dimension { view: None, a: [0.0; 3], b: [0.0; 3], kind: DimKind::default(), offset: standoff(), c: None, hold: [None; 3], plus: 0.0, minus: 0.0, fit: String::new(), prefix: String::new() }
+        Dimension { view: None, a: [0.0; 3], b: [0.0; 3], kind: DimKind::default(), offset: standoff(), c: None, hold: [None; 3], plus: 0.0, minus: 0.0, fit: String::new(), prefix: String::new(), edges: 0, doubt: Doubt::None }
     }
 }
 
@@ -605,9 +1011,9 @@ fn v3(p: [f32; 3]) -> V3 {
 }
 
 /// The lines along which a curved face may show an outline: shared by two triangles of one face that do not lie flat together.
-fn outline_candidates(mesh: &RenderMesh) -> Vec<(V3, V3, V3, V3)> {
+fn outline_candidates(mesh: &RenderMesh) -> Vec<(V3, V3, V3, V3, u32)> {
     let key = |p: V3| [(p[0] * 2000.0).round() as i64, (p[1] * 2000.0).round() as i64, (p[2] * 2000.0).round() as i64];
-    let mut lines: HashMap<([i64; 3], [i64; 3], u32), (V3, V3, Vec<V3>)> = HashMap::new();
+    let mut lines: HashMap<([i64; 3], [i64; 3], u32), (V3, V3, Vec<V3>, u32)> = HashMap::new();
     for (i, t) in mesh.indices.chunks_exact(3).enumerate() {
         let c = [0, 1, 2].map(|k| v3(mesh.positions[t[k] as usize]));
         let normal = unit(cross(sub(c[1], c[0]), sub(c[2], c[0])));
@@ -619,11 +1025,11 @@ fn outline_candidates(mesh: &RenderMesh) -> Vec<(V3, V3, V3, V3)> {
             let (a, b) = (c[k], c[(k + 1) % 3]);
             let (ka, kb) = (key(a), key(b));
             let ends = if ka <= kb { (ka, kb, face) } else { (kb, ka, face) };
-            lines.entry(ends).or_insert((a, b, vec![])).2.push(normal);
+            lines.entry(ends).or_insert((a, b, vec![], face)).2.push(normal);
         }
     }
-    lines.into_values().filter_map(|(a, b, sides)| match sides.as_slice() {
-        [one, other] if dot(*one, *other) < 0.99995 => Some((a, b, *one, *other)),
+    lines.into_values().filter_map(|(a, b, sides, face)| match sides.as_slice() {
+        [one, other] if dot(*one, *other) < 0.99995 => Some((a, b, *one, *other, face)),
         _ => None,
     }).collect()
 }
@@ -634,7 +1040,7 @@ fn outline_candidates(mesh: &RenderMesh) -> Vec<(V3, V3, V3, V3)> {
 /// that outline, or draws it twice.
 fn outlines(mesh: &RenderMesh, toward: V3) -> Vec<(V3, V3)> {
     let front = |normal: V3| dot(normal, toward) > 1e-6;
-    outline_candidates(mesh).into_iter().filter(|(_, _, one, other)| front(*one) != front(*other)).map(|(a, b, ..)| (a, b)).collect()
+    outline_candidates(mesh).into_iter().filter(|(_, _, one, other, _)| front(*one) != front(*other)).map(|(a, b, ..)| (a, b)).collect()
 }
 
 /// Triangles laid flat, in a grid, to ask quickly what covers a point of the paper.
@@ -1210,7 +1616,7 @@ pub fn layout(drawing: &Drawing, shown: &HashMap<String, Shown>) -> Page {
             let sheet = |along: f64, across: f64| {
                 let mut q = [0.0; 2];
                 (q[k], q[other]) = (along, across);
-                [view.at[0] + (q[0] - middle[0]) * view.scale, view.at[1] + (q[1] - middle[1]) * view.scale]
+                view.place_closed(p, q)
             };
             let (mid, kink) = ((low + high) / 2.0, 1.2 / view.scale);
             for edge in [from, from + gap] {
@@ -1232,7 +1638,11 @@ pub fn layout(drawing: &Drawing, shown: &HashMap<String, Shown>) -> Page {
         }
         let (low, high) = match ring {
             Some(radius) => ([view.at[0] - radius * view.scale, view.at[1] - radius * view.scale], [view.at[0] + radius * view.scale, view.at[1] + radius * view.scale]),
-            None => (place(p.low), place(p.high)),
+            None => {
+                // The box round the view, which a turned view fills cornerwise.
+                let corners = [p.low, [p.high[0], p.low[1]], p.high, [p.low[0], p.high[1]]].map(place);
+                (corners.iter().fold([f64::MAX; 2], |m, c| [m[0].min(c[0]), m[1].min(c[1])]), corners.iter().fold([f64::MIN; 2], |m, c| [m[0].max(c[0]), m[1].max(c[1])]))
+            }
         };
         // What the view is, under it.
         let letter = |id: &str| (b'A' + (drawing.views.iter().filter(|v| v.detail.is_some()).position(|v| v.id == id).unwrap_or(0) % 26) as u8) as char;
@@ -1292,6 +1702,16 @@ pub fn layout(drawing: &Drawing, shown: &HashMap<String, Shown>) -> Page {
             (kind, [a, b, ..], [ra, rb, ..]) => dimension_marks(marks, *a, *b, kind, dimension.offset, dimension.label(measured(kind, *ra, *rb, 1.0))),
             _ => {}
         }
+    }
+
+    // Dimensions that the last change of a part left in doubt are said so, on the sheet and in what is written out.
+    let (check, lost) = (drawing.dimensions.iter().filter(|d| d.doubt == Doubt::Check).count(), drawing.dimensions.iter().filter(|d| d.doubt == Doubt::Lost).count());
+    let some = |n: usize| if n == 1 { "1 dimension".to_string() } else { format!("{n} dimensions") };
+    if lost > 0 {
+        page.problems.push(format!("{} lost what {} measured when the part changed, and {} where {} last. Place {} again or delete {}.", some(lost), if lost == 1 { "it" } else { "they" }, if lost == 1 { "stands" } else { "stand" }, if lost == 1 { "it was" } else { "they were" }, if lost == 1 { "it" } else { "them" }, if lost == 1 { "it" } else { "them" }));
+    }
+    if check > 0 {
+        page.problems.push(format!("{} followed a part that changed shape. Check that {} still what you meant.", some(check), if check == 1 { "it measures" } else { "they measure" }));
     }
 
     // The parts list of the first assembly view, and the balloons that point at its parts.
@@ -1784,8 +2204,8 @@ mod tests {
     fn a_drawing_is_laid_out_and_written_out() {
         let mesh = block([60.0, 40.0, 10.0]);
         let mut drawing = Drawing { title: Title { title: "Base plate".into(), drawn_by: "N".into(), date: "2026-12-27".into(), ..Default::default() }, ..Default::default() };
-        drawing.views.push(View { id: "front".into(), source: "plate.sprocky.json".into(), look: Look::Front, at: [120.0, 180.0], scale: 2.0, hidden: true, cut: None, exploded: 0.0, detail: None, broken: None });
-        drawing.views.push(View { id: "gone".into(), source: "missing.sprocky.json".into(), look: Look::Top, at: [300.0, 180.0], scale: 2.0, hidden: true, cut: None, exploded: 0.0, detail: None, broken: None });
+        drawing.views.push(View { id: "front".into(), source: "plate.sprocky.json".into(), look: Look::Front, at: [120.0, 180.0], scale: 2.0, hidden: true, cut: None, exploded: 0.0, detail: None, broken: None, turn: 0.0 });
+        drawing.views.push(View { id: "gone".into(), source: "missing.sprocky.json".into(), look: Look::Top, at: [300.0, 180.0], scale: 2.0, hidden: true, cut: None, exploded: 0.0, detail: None, broken: None, turn: 0.0 });
         // The plate's width along the bottom, measured in the model: 60, though it is drawn 120 mm wide.
         drawing.dimensions.push(Dimension { view: Some("front".into()), a: [0.0, 0.0, 10.0], b: [60.0, 0.0, 10.0], kind: DimKind::Horizontal, offset: -12.0, ..Default::default() });
         drawing.notes.push(Note { at: [20.0, 280.0], text: "Break all edges".into(), size: 3.5 });
@@ -1828,8 +2248,8 @@ mod tests {
     #[test]
     fn a_detail_shows_one_corner_larger_and_is_marked_where_it_came_from() {
         let mut drawing = Drawing::default();
-        drawing.views.push(View { id: "front".into(), source: "block".into(), look: Look::Front, at: [120.0, 180.0], scale: 1.0, hidden: true, cut: None, exploded: 0.0, detail: None, broken: None });
-        drawing.views.push(View { id: "corner".into(), source: "block".into(), look: Look::Front, at: [300.0, 180.0], scale: 4.0, hidden: true, cut: None, exploded: 0.0, detail: Some(Detail { at: [60.0, 40.0, 0.0], radius: 5.0 }), broken: None });
+        drawing.views.push(View { id: "front".into(), source: "block".into(), look: Look::Front, at: [120.0, 180.0], scale: 1.0, hidden: true, cut: None, exploded: 0.0, detail: None, broken: None, turn: 0.0 });
+        drawing.views.push(View { id: "corner".into(), source: "block".into(), look: Look::Front, at: [300.0, 180.0], scale: 4.0, hidden: true, cut: None, exploded: 0.0, detail: Some(Detail { at: [60.0, 40.0, 0.0], radius: 5.0 }), broken: None, turn: 0.0 });
         let projection = project(&block([60.0, 40.0, 10.0]), Look::Front, true, None);
         let shown: HashMap<String, Shown> = ["front", "corner"].iter().map(|id| (id.to_string(), Shown { projection: projection.clone(), parts: vec![] })).collect();
         let page = layout(&drawing, &shown);
@@ -1870,7 +2290,7 @@ mod tests {
     #[test]
     fn a_broken_view_closes_up_on_the_paper_and_still_reads_the_full_size() {
         let mut drawing = Drawing::default();
-        let whole = View { id: "front".into(), source: "bar".into(), look: Look::Front, at: [200.0, 150.0], scale: 1.0, hidden: false, cut: None, exploded: 0.0, detail: None, broken: None };
+        let whole = View { id: "front".into(), source: "bar".into(), look: Look::Front, at: [200.0, 150.0], scale: 1.0, hidden: false, cut: None, exploded: 0.0, detail: None, broken: None, turn: 0.0 };
         drawing.views.push(View { broken: Some(Break { across: true, from: 20.0, to: 180.0 }), ..whole.clone() });
         drawing.dimensions.push(Dimension { view: Some("front".into()), a: [0.0, 0.0, 0.0], b: [200.0, 0.0, 0.0], kind: DimKind::Horizontal, offset: -10.0, ..Default::default() });
         let projection = project(&block([200.0, 20.0, 10.0]), Look::Front, false, None);
@@ -1909,9 +2329,68 @@ mod tests {
     }
 
     #[test]
+    fn what_is_drawn_keeps_its_relations_when_it_is_dragged() {
+        let line = |a: P2, b: P2| Entity::Line { a, b, pen: Pen::Thick };
+        let at = |entity: usize, spot: Spot| At { entity, spot };
+        // A rectangle: four lines joined at the corners, two level and two upright.
+        let mut drawing = Drawing { draft: vec![line([0.0, 0.0], [40.0, 0.0]), line([40.0, 0.0], [40.0, 20.0]), line([40.0, 20.0], [0.0, 20.0]), line([0.0, 20.0], [0.0, 0.0])], ..Default::default() };
+        for k in 0..4 {
+            drawing.relations.push(Relation::Coincident { a: at(k, Spot::B), b: at((k + 1) % 4, Spot::A) });
+            drawing.relations.push(if k % 2 == 0 { Relation::Horizontal { line: k } } else { Relation::Vertical { line: k } });
+        }
+        // Its top right corner is pulled out: it is still a rectangle, now 55 by 30, and the far corner has not moved.
+        drawing.settle(Some((at(1, Spot::B), [55.0, 30.0]))).unwrap();
+        let ends: Vec<(P2, P2)> = drawing.draft.iter().map(|e| if let Entity::Line { a, b, .. } = e { (*a, *b) } else { unreachable!() }).collect();
+        let close = |p: P2, q: P2| gap(p, q) < 1e-6;
+        assert!(close(ends[1].1, [55.0, 30.0]) && close(ends[0].0, [0.0, 0.0]), "{ends:?}");
+        assert!(close(ends[0].1, [55.0, 0.0]) && close(ends[2].1, [0.0, 30.0]), "{ends:?}");
+        for k in 0..4 {
+            assert!(close(ends[k].1, ends[(k + 1) % 4].0), "corner {k} came apart: {ends:?}");
+        }
+        // A circle kept tangent to the bottom line and at a set size follows when its middle is dragged sideways.
+        drawing.draft.push(Entity::Circle { center: [20.0, 8.0], radius: 8.0, pen: Pen::Thick });
+        drawing.relations.push(Relation::Tangent { line: 0, circle: 4 });
+        drawing.relations.push(Relation::Diameter { circle: 4, value: 16.0 });
+        drawing.relations.push(Relation::Fixed { point: at(0, Spot::A) });
+        drawing.settle(Some((at(4, Spot::Centre), [35.0, 11.0]))).unwrap();
+        let Entity::Circle { center, radius, .. } = drawing.draft[4] else { unreachable!() };
+        assert!((radius - 8.0).abs() < 1e-6 && (center[1] - 8.0).abs() < 1e-4 && (center[0] - 35.0).abs() < 0.5, "{center:?} {radius}");
+        // Asking for a level line to be upright as well, at a kept length, cannot be: nothing is changed.
+        let before = drawing.clone();
+        drawing.relations.push(Relation::Length { line: 0, value: 55.0 });
+        drawing.relations.push(Relation::Vertical { line: 0 });
+        assert!(drawing.settle(None).is_err());
+        assert_eq!(drawing.draft, before.draft);
+        // Taking a thing away lets go of what was about it and renumbers the rest.
+        let mut drawing = before;
+        drawing.draft.remove(1);
+        drawing.draft_replaced(1, 0);
+        assert!(drawing.relations.iter().all(|r| r.entities().iter().all(|e| *e < drawing.draft.len())));
+        assert!(drawing.relations.contains(&Relation::Tangent { line: 0, circle: 3 }) && drawing.relations.contains(&Relation::Vertical { line: 2 }), "{:?}", drawing.relations);
+        drawing.settle(None).unwrap();
+    }
+
+    #[test]
+    fn a_turned_view_is_laid_out_turned_and_maps_back() {
+        let projection = project(&block([60.0, 40.0, 10.0]), Look::Front, false, None);
+        let view = View { id: "front".into(), source: "block".into(), look: Look::Front, at: [200.0, 150.0], scale: 2.0, hidden: false, cut: None, exploded: 0.0, detail: None, broken: None, turn: 90.0 };
+        // A quarter turn anticlockwise: the block's right end points up the sheet.
+        let corner = on_sheet(&view, &projection, [60.0, 0.0, 10.0]);
+        assert!(gap(corner, [240.0, 210.0]) < 1e-9, "{corner:?}");
+        for q in [[3.0, 4.0], [60.0, 40.0]] {
+            assert!(gap(view.unplace(&projection, view.place(&projection, q)), q) < 1e-9);
+        }
+        let drawing = Drawing { views: vec![view], ..Default::default() };
+        let page = layout(&drawing, &[("front".to_string(), Shown { projection, parts: vec![] })].into());
+        // It covers 80 across and 120 up, where unturned it would cover 120 by 80.
+        let covers = &page.views[0];
+        assert!(gap(covers.1, [160.0, 90.0]) < 1e-9 && gap(covers.2, [240.0, 210.0]) < 1e-9, "{covers:?}");
+    }
+
+    #[test]
     fn an_assembly_gets_a_parts_list_and_numbered_balloons() {
         let mut drawing = Drawing::default();
-        drawing.views.push(View { id: "iso".into(), source: "gearbox.assembly.json".into(), look: Look::Iso, at: [150.0, 170.0], scale: 1.0, hidden: false, cut: None, exploded: 1.0, detail: None, broken: None });
+        drawing.views.push(View { id: "iso".into(), source: "gearbox.assembly.json".into(), look: Look::Iso, at: [150.0, 170.0], scale: 1.0, hidden: false, cut: None, exploded: 1.0, detail: None, broken: None, turn: 0.0 });
         drawing.parts_list = Some([410.0, 287.0]);
         drawing.balloons.push(Balloon { view: "iso".into(), part: 2, at: [60.0, 240.0] });
         let mut shown = HashMap::new();
