@@ -165,7 +165,7 @@ impl<K: Kernel> Engine<K> {
                 let file = std::fs::File::create(&path).map_err(|e| io_error(&path, e))?;
                 let mut out = std::io::BufWriter::new(file);
                 self.kernel
-                    .write_png(body, view.unwrap_or([1.0, -1.0, 0.8]), size.unwrap_or([800, 600]), &mut out)
+                    .write_png(body, view.unwrap_or([1.0, 0.8, 1.0]), size.unwrap_or([800, 600]), &mut out)
                     .map_err(|m| SprockyError::new("snapshot_failed", m))
             }
         }

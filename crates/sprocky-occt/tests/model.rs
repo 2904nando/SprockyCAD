@@ -452,3 +452,18 @@ fn fillets_and_shells_follow_their_edges_and_faces_when_the_part_changes() {
     assert_eq!(unclear.error.as_ref().map(|e| e.code.as_str()), Some("edge_not_found"), "{unclear:?}");
     assert_eq!(engine.features().len(), 3, "and the part is left as it was");
 }
+
+#[test]
+fn a_picture_can_be_taken_from_any_direction() {
+    let mut engine = Engine::new(OcctKernel);
+    plate(&mut engine);
+    let file = std::env::temp_dir().join(format!("sprocky-picture-test-{}.png", std::process::id()));
+    let path = file.to_string_lossy().replace('\\', "/");
+    // Straight along each axis (the front view is along z, the top view along y), from nowhere at all, and the usual view.
+    for view in ["[0,0,1]", "[0,0,-1]", "[0,1,0]", "[0,-1,0]", "[1,0,0]", "[0,0,0]", "[1,1,1]", "null"] {
+        let r = send(&mut engine, &format!(r#"{{"cmd":"snapshot","path":"{path}","view":{view},"size":[200,150]}}"#));
+        assert!(r.ok, "from {view}: {:?}", r.error);
+        assert!(std::fs::metadata(&file).unwrap().len() > 200, "from {view}");
+    }
+    let _ = std::fs::remove_file(file);
+}
