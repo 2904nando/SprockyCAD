@@ -2,6 +2,7 @@
 
 mod app;
 mod assembly_ui;
+mod drawing_ui;
 mod chat;
 mod ghost;
 mod markdown;

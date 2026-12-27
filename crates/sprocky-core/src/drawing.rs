@@ -1,0 +1,1433 @@
+//! Drawings: a sheet of paper with views of parts and assemblies, dimensions,
+//! notes and a title block, and whatever is drawn on it by hand.
+//!
+//! A drawing is a file of its own (`*.drawing.json`) that names the parts it
+//! shows. Nothing here knows how a part is built: a view is made from the
+//! part's mesh and edges ([`project`]), which works out what is seen, what is
+//! hidden, and what a section cuts through. [`layout`] turns the whole
+//! drawing into plain lines, arcs and text on the sheet, and that one list is
+//! what the window draws and what is written out as PDF, DXF, SVG or PNG.
+
+use crate::kernel::RenderMesh;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub type P2 = [f64; 2];
+pub type V3 = [f64; 3];
+
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn unit(a: V3) -> V3 {
+    let l = dot(a, a).sqrt();
+    if l < 1e-12 {
+        a
+    } else {
+        [a[0] / l, a[1] / l, a[2] / l]
+    }
+}
+fn mix(a: V3, b: V3, t: f64) -> V3 {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+fn gap(a: P2, b: P2) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+// --- the file ------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Drawing {
+    #[serde(default)]
+    pub sheet: Sheet,
+    #[serde(default)]
+    pub title: Title,
+    #[serde(default)]
+    pub views: Vec<View>,
+    #[serde(default)]
+    pub dimensions: Vec<Dimension>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub balloons: Vec<Balloon>,
+    /// Where the parts list stands on the sheet (its top right corner), when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts_list: Option<P2>,
+    /// What is drawn straight onto the sheet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft: Vec<Entity>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Sheet {
+    /// `A4`, `A3`, `A2`, `A1`, `A0` or `Letter`.
+    pub size: String,
+    #[serde(default)]
+    pub portrait: bool,
+}
+
+impl Default for Sheet {
+    fn default() -> Self {
+        Self { size: "A3".into(), portrait: false }
+    }
+}
+
+impl Sheet {
+    /// Width and height in millimetres.
+    pub fn size_mm(&self) -> P2 {
+        let (long, short) = match self.size.to_uppercase().as_str() {
+            "A0" => (1189.0, 841.0),
+            "A1" => (841.0, 594.0),
+            "A2" => (594.0, 420.0),
+            "A4" => (297.0, 210.0),
+            "LETTER" => (279.4, 215.9),
+            _ => (420.0, 297.0),
+        };
+        if self.portrait {
+            [short, long]
+        } else {
+            [long, short]
+        }
+    }
+}
+
+/// What the title block says.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Title {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub number: String,
+    #[serde(default)]
+    pub drawn_by: String,
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub material: String,
+}
+
+/// Which way a view looks at the model. Y is up.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Look {
+    #[default]
+    Front,
+    Back,
+    Top,
+    Bottom,
+    Right,
+    Left,
+    Iso,
+}
+
+impl Look {
+    pub const ALL: [Look; 7] = [Look::Front, Look::Top, Look::Right, Look::Iso, Look::Left, Look::Bottom, Look::Back];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Look::Front => "Front",
+            Look::Back => "Back",
+            Look::Top => "Top",
+            Look::Bottom => "Bottom",
+            Look::Right => "Right",
+            Look::Left => "Left",
+            Look::Iso => "Isometric",
+        }
+    }
+
+    /// Right and up on the paper, and the direction towards the viewer, in the model.
+    pub fn basis(self) -> (V3, V3, V3) {
+        match self {
+            Look::Front => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            Look::Back => ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]),
+            Look::Right => ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            Look::Left => ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]),
+            Look::Top => ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+            Look::Bottom => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]),
+            Look::Iso => {
+                let toward = unit([1.0, 1.0, 1.0]);
+                let right = unit(cross([0.0, 1.0, 0.0], toward));
+                (right, cross(toward, right), toward)
+            }
+        }
+    }
+
+    /// Where a point of the model falls on the paper (before scale), and how near the viewer it is.
+    pub fn flat(self, p: V3) -> (P2, f64) {
+        let (right, up, toward) = self.basis();
+        ([dot(p, right), dot(p, up)], dot(p, toward))
+    }
+}
+
+fn one() -> f64 {
+    1.0
+}
+fn yes() -> bool {
+    true
+}
+
+/// One view of a part or an assembly.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct View {
+    pub id: String,
+    /// The part or assembly file, relative to the drawing's folder.
+    pub source: String,
+    #[serde(default)]
+    pub look: Look,
+    /// Where on the sheet the middle of the view is, in mm from the bottom left.
+    pub at: P2,
+    /// Paper size over real size: 0.5 is 1:2.
+    #[serde(default = "one")]
+    pub scale: f64,
+    /// Hidden edges drawn dashed.
+    #[serde(default = "yes")]
+    pub hidden: bool,
+    /// A section: everything nearer the viewer than this depth (along the way the view looks) is cut away,
+    /// and what the cut passes through is hatched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<f64>,
+    /// For an assembly: how far apart its parts are shown, 0 to 1.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub exploded: f64,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DimKind {
+    /// The distance across the paper.
+    Horizontal,
+    /// The distance up the paper.
+    Vertical,
+    /// The straight distance between the two points.
+    #[default]
+    Aligned,
+    /// A circle's diameter: `a` is its centre, `b` a point on it.
+    Diameter,
+    /// An arc's radius: `a` is its centre, `b` a point on it.
+    Radius,
+}
+
+/// A measurement shown on the sheet.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Dimension {
+    /// The view it measures in. Without one it measures what is drawn on the sheet itself, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    /// The two points measured between: in the model for a view, on the sheet (z = 0) otherwise.
+    pub a: V3,
+    pub b: V3,
+    #[serde(default)]
+    pub kind: DimKind,
+    /// How far the dimension line stands off the points, in mm on the paper: above for a horizontal dimension,
+    /// to the right for a vertical one. Negative is the other side.
+    #[serde(default = "standoff")]
+    pub offset: f64,
+}
+
+fn standoff() -> f64 {
+    10.0
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Note {
+    pub at: P2,
+    pub text: String,
+    #[serde(default = "note_size")]
+    pub size: f64,
+}
+
+fn note_size() -> f64 {
+    3.5
+}
+
+/// A numbered circle with a leader to a part of an assembly, matching its row in the parts list.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Balloon {
+    pub view: String,
+    /// Which part of the assembly, counting from 0.
+    pub part: usize,
+    /// Where on the sheet the circle is.
+    pub at: P2,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Pen {
+    /// Outlines.
+    #[default]
+    Thick,
+    Thin,
+    /// Dashed.
+    Hidden,
+    /// Long and short dashes: centre lines.
+    Centre,
+}
+
+/// Something drawn straight onto the sheet, in mm from its bottom left.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Entity {
+    Line {
+        a: P2,
+        b: P2,
+        #[serde(default)]
+        pen: Pen,
+    },
+    Circle {
+        center: P2,
+        radius: f64,
+        #[serde(default)]
+        pen: Pen,
+    },
+    /// Anticlockwise from `from` to `to`, in degrees.
+    Arc {
+        center: P2,
+        radius: f64,
+        from: f64,
+        to: f64,
+        #[serde(default)]
+        pen: Pen,
+    },
+    Text {
+        at: P2,
+        text: String,
+        #[serde(default = "note_size")]
+        size: f64,
+    },
+}
+
+// --- what a view shows -----------------------------------------------------------
+
+/// A model seen from one side: its edges as they fall on the paper, in model units.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Projection {
+    pub visible: Vec<[P2; 2]>,
+    pub hidden: Vec<[P2; 2]>,
+    /// Where a section cuts through material: the outline of the cut and its hatching.
+    pub cut: Vec<[P2; 2]>,
+    pub hatch: Vec<[P2; 2]>,
+    pub low: P2,
+    pub high: P2,
+    /// Corners of the model, to measure between: where each falls, and where it is in the model.
+    pub corners: Vec<(P2, V3)>,
+    /// Round edges seen face on: centre and radius on the paper, the centre in the model and a point on the circle.
+    pub circles: Vec<(P2, f64, V3, V3)>,
+}
+
+fn v3(p: [f32; 3]) -> V3 {
+    [p[0] as f64, p[1] as f64, p[2] as f64]
+}
+
+/// The lines along which a curved face may show an outline: shared by two triangles of one face that do not lie flat together.
+fn outline_candidates(mesh: &RenderMesh) -> Vec<(V3, V3, V3, V3)> {
+    let key = |p: V3| [(p[0] * 2000.0).round() as i64, (p[1] * 2000.0).round() as i64, (p[2] * 2000.0).round() as i64];
+    let mut lines: HashMap<([i64; 3], [i64; 3], u32), (V3, V3, Vec<V3>)> = HashMap::new();
+    for (i, t) in mesh.indices.chunks_exact(3).enumerate() {
+        let c = [0, 1, 2].map(|k| v3(mesh.positions[t[k] as usize]));
+        let normal = unit(cross(sub(c[1], c[0]), sub(c[2], c[0])));
+        if dot(normal, normal) < 0.5 {
+            continue;
+        }
+        let face = mesh.triangle_faces.get(i).copied().unwrap_or(0);
+        for k in 0..3 {
+            let (a, b) = (c[k], c[(k + 1) % 3]);
+            let (ka, kb) = (key(a), key(b));
+            let ends = if ka <= kb { (ka, kb, face) } else { (kb, ka, face) };
+            lines.entry(ends).or_insert((a, b, vec![])).2.push(normal);
+        }
+    }
+    lines.into_values().filter_map(|(a, b, sides)| match sides.as_slice() {
+        [one, other] if dot(*one, *other) < 0.99995 => Some((a, b, *one, *other)),
+        _ => None,
+    }).collect()
+}
+
+/// Triangles laid flat, in a grid, to ask quickly what covers a point of the paper.
+struct Cover {
+    triangles: Vec<([P2; 3], [f64; 3])>,
+    cells: Vec<Vec<u32>>,
+    low: P2,
+    size: f64,
+    across: usize,
+    down: usize,
+}
+
+impl Cover {
+    fn new(triangles: Vec<([P2; 3], [f64; 3])>) -> Self {
+        let (mut low, mut high) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for (corners, _) in &triangles {
+            for c in corners {
+                for k in 0..2 {
+                    low[k] = low[k].min(c[k]);
+                    high[k] = high[k].max(c[k]);
+                }
+            }
+        }
+        if triangles.is_empty() {
+            (low, high) = ([0.0; 2], [1.0; 2]);
+        }
+        let size = ((high[0] - low[0]).max(high[1] - low[1]) / 96.0).max(1e-6);
+        let (across, down) = (((high[0] - low[0]) / size) as usize + 1, ((high[1] - low[1]) / size) as usize + 1);
+        let mut cells = vec![vec![]; across * down];
+        for (i, (c, _)) in triangles.iter().enumerate() {
+            let cell = |v: f64, k: usize, most: usize| (((v - low[k]) / size) as usize).min(most - 1);
+            let (x0, x1) = (cell(c[0][0].min(c[1][0]).min(c[2][0]), 0, across), cell(c[0][0].max(c[1][0]).max(c[2][0]), 0, across));
+            let (y0, y1) = (cell(c[0][1].min(c[1][1]).min(c[2][1]), 1, down), cell(c[0][1].max(c[1][1]).max(c[2][1]), 1, down));
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    cells[y * across + x].push(i as u32);
+                }
+            }
+        }
+        Self { triangles, cells, low, size, across, down }
+    }
+
+    /// Whether something stands between the viewer and a point at this place and depth.
+    fn hides(&self, at: P2, depth: f64, slack: f64) -> bool {
+        let (x, y) = ((at[0] - self.low[0]) / self.size, (at[1] - self.low[1]) / self.size);
+        if x < 0.0 || y < 0.0 || x as usize >= self.across || y as usize >= self.down {
+            return false;
+        }
+        self.cells[y as usize * self.across + x as usize].iter().any(|i| {
+            let (c, depths) = &self.triangles[*i as usize];
+            let area = (c[1][0] - c[0][0]) * (c[2][1] - c[0][1]) - (c[2][0] - c[0][0]) * (c[1][1] - c[0][1]);
+            if area.abs() < 1e-12 {
+                return false;
+            }
+            let u = ((at[0] - c[0][0]) * (c[2][1] - c[0][1]) - (c[2][0] - c[0][0]) * (at[1] - c[0][1])) / area;
+            let v = ((c[1][0] - c[0][0]) * (at[1] - c[0][1]) - (at[0] - c[0][0]) * (c[1][1] - c[0][1])) / area;
+            u >= -1e-9 && v >= -1e-9 && u + v <= 1.0 + 1e-9 && depths[0] + u * (depths[1] - depths[0]) + v * (depths[2] - depths[0]) > depth + slack
+        })
+    }
+}
+
+/// The part of a line no nearer the viewer than `depth`, if any.
+fn behind(a: V3, b: V3, toward: V3, depth: f64) -> Option<(V3, V3)> {
+    let (da, db) = (dot(a, toward) - depth, dot(b, toward) - depth);
+    match (da <= 1e-9, db <= 1e-9) {
+        (true, true) => Some((a, b)),
+        (false, false) => None,
+        (true, false) => Some((a, mix(a, b, da / (da - db)))),
+        (false, true) => Some((mix(a, b, da / (da - db)), b)),
+    }
+}
+
+/// See a model from one side. `hidden` asks for the edges behind others too; `cut` makes it a section at that depth.
+pub fn project(mesh: &RenderMesh, look: Look, hidden: bool, cut: Option<f64>) -> Projection {
+    let (_, _, toward) = look.basis();
+    let flat = |p: V3| look.flat(p);
+    let mut out = Projection::default();
+
+    // The surface that can hide things, cut back to the section plane if there is one.
+    let mut cover = vec![];
+    let mut cut_lines: Vec<(V3, V3)> = vec![];
+    for t in mesh.indices.chunks_exact(3) {
+        let c = [0, 1, 2].map(|k| v3(mesh.positions[t[k] as usize]));
+        let mut kept: Vec<V3> = c.to_vec();
+        if let Some(depth) = cut {
+            // Keep what is at or behind the plane; note where the plane crosses.
+            let side: Vec<f64> = c.iter().map(|p| dot(*p, toward) - depth).collect();
+            if side.iter().all(|s| *s > 1e-9) {
+                continue;
+            }
+            if side.iter().any(|s| *s > 1e-9) {
+                kept.clear();
+                let mut crossing = vec![];
+                for k in 0..3 {
+                    let (p, q, sp, sq) = (c[k], c[(k + 1) % 3], side[k], side[(k + 1) % 3]);
+                    if sp <= 1e-9 {
+                        kept.push(p);
+                    }
+                    if (sp <= 1e-9) != (sq <= 1e-9) {
+                        let at = mix(p, q, sp / (sp - sq));
+                        kept.push(at);
+                        crossing.push(at);
+                    }
+                }
+                if let [p, q] = crossing.as_slice() {
+                    cut_lines.push((*p, *q));
+                }
+            }
+        }
+        for k in 1..kept.len().saturating_sub(1) {
+            let corners = [kept[0], kept[k], kept[k + 1]];
+            cover.push((corners.map(|p| flat(p).0), corners.map(|p| flat(p).1)));
+        }
+    }
+    let cover = Cover::new(cover);
+
+    // Every line that could be drawn: the model's edges, and the outlines of its curved faces from here.
+    let mut lines: Vec<(V3, V3)> = mesh.edges.chunks_exact(2).map(|p| (v3(p[0]), v3(p[1]))).collect();
+    lines.extend(outline_candidates(mesh).into_iter().filter(|(_, _, one, other)| dot(*one, toward) * dot(*other, toward) < 0.0).map(|(a, b, ..)| (a, b)));
+    if let Some(depth) = cut {
+        lines = lines.into_iter().filter_map(|(a, b)| behind(a, b, toward, depth)).collect();
+    }
+
+    let (mut low, mut high) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for (a, b) in lines.iter().chain(&cut_lines) {
+        for p in [flat(*a).0, flat(*b).0] {
+            for k in 0..2 {
+                low[k] = low[k].min(p[k]);
+                high[k] = high[k].max(p[k]);
+            }
+        }
+    }
+    if lines.is_empty() && cut_lines.is_empty() {
+        return out;
+    }
+    let span = gap(low, high).max(1e-6);
+    // Points this close are one point; a surface this little in front of a line is the line's own.
+    let (near, slack) = (span * 2e-4, span * 1.5e-3 + 0.02);
+    let piece = span / 300.0;
+
+    // Each line in short pieces: seen, or behind something.
+    let (mut seen, mut unseen): (Vec<[P2; 2]>, Vec<[P2; 2]>) = (vec![], vec![]);
+    for (a, b) in &lines {
+        let ((fa, da), (fb, db)) = (flat(*a), flat(*b));
+        let length = gap(fa, fb);
+        if length < near {
+            continue; // seen end on
+        }
+        let steps = ((length / piece).ceil() as usize).clamp(1, 400);
+        let mut run: Option<(bool, f64)> = None;
+        let at = |t: f64| [fa[0] + (fb[0] - fa[0]) * t, fa[1] + (fb[1] - fa[1]) * t];
+        for k in 0..=steps {
+            let state = if k < steps {
+                let t = (k as f64 + 0.5) / steps as f64;
+                Some(cover.hides(at(t), da + (db - da) * t, slack))
+            } else {
+                None
+            };
+            match (run, state) {
+                (Some((was, _)), Some(now)) if was == now => {}
+                (previous, now) => {
+                    if let Some((was, from)) = previous {
+                        let line = [at(from), at(k as f64 / steps as f64)];
+                        if was {
+                            unseen.push(line)
+                        } else {
+                            seen.push(line)
+                        }
+                    }
+                    run = now.map(|n| (n, k as f64 / steps as f64));
+                }
+            }
+        }
+    }
+
+    // What the cut passes through: always in front, so always seen.
+    out.cut = cut_lines.iter().map(|(a, b)| [flat(*a).0, flat(*b).0]).filter(|l| gap(l[0], l[1]) > near * 0.1).collect();
+
+    // The same line seen twice (a front and a back edge in line) is drawn once, and a hidden line under a seen one not at all.
+    let tidy = |p: P2| ((p[0] / near).round() as i64, (p[1] / near).round() as i64);
+    let mut have = std::collections::HashSet::new();
+    let mut once = |lines: Vec<[P2; 2]>| -> Vec<[P2; 2]> {
+        lines.into_iter().filter(|l| {
+            let (a, b) = (tidy(l[0]), tidy(l[1]));
+            have.insert(if a <= b { (a, b) } else { (b, a) })
+        }).collect()
+    };
+    out.cut = once(std::mem::take(&mut out.cut));
+    out.visible = once(seen);
+    if hidden {
+        let on_a_seen_line = |p: P2| {
+            out.visible.iter().chain(&out.cut).any(|l| {
+                let (ab, ap) = ([l[1][0] - l[0][0], l[1][1] - l[0][1]], [p[0] - l[0][0], p[1] - l[0][1]]);
+                let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+                let t = if len2 < 1e-18 { 0.0 } else { ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0) };
+                gap(p, [l[0][0] + ab[0] * t, l[0][1] + ab[1] * t]) < near * 2.0
+            })
+        };
+        out.hidden = once(unseen).into_iter().filter(|l| !on_a_seen_line([(l[0][0] + l[1][0]) / 2.0, (l[0][1] + l[1][1]) / 2.0])).collect();
+    }
+
+    // Hatching: lines at 45°, wherever they lie inside the outline of the cut.
+    if !out.cut.is_empty() {
+        let turn = |p: P2| [(p[0] + p[1]) * std::f64::consts::FRAC_1_SQRT_2, (p[1] - p[0]) * std::f64::consts::FRAC_1_SQRT_2];
+        let back = |p: P2| [(p[0] - p[1]) * std::f64::consts::FRAC_1_SQRT_2, (p[0] + p[1]) * std::f64::consts::FRAC_1_SQRT_2];
+        let turned: Vec<[P2; 2]> = out.cut.iter().map(|l| [turn(l[0]), turn(l[1])]).collect();
+        let (bottom, top) = turned.iter().flatten().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])));
+        let spacing = (span / 60.0).max(1e-3);
+        let mut v = (bottom / spacing).floor() * spacing + spacing * 0.5;
+        while v < top {
+            let mut crossings: Vec<f64> = turned.iter().filter(|l| (l[0][1] <= v) != (l[1][1] <= v)).map(|l| l[0][0] + (l[1][0] - l[0][0]) * (v - l[0][1]) / (l[1][1] - l[0][1])).collect();
+            crossings.sort_by(f64::total_cmp);
+            for pair in crossings.chunks_exact(2) {
+                if pair[1] - pair[0] > near {
+                    out.hatch.push([back([pair[0], v]), back([pair[1], v])]);
+                }
+            }
+            v += spacing;
+        }
+    }
+
+    // Places to measure from: the ends of edges, and circles seen face on.
+    let mut by_edge: std::collections::BTreeMap<u32, Vec<(V3, V3)>> = Default::default();
+    for (pair, id) in mesh.edges.chunks_exact(2).zip(&mesh.edge_ids) {
+        by_edge.entry(*id).or_default().push((v3(pair[0]), v3(pair[1])));
+    }
+    for pieces in by_edge.values() {
+        let (first, last) = (pieces[0].0, pieces[pieces.len() - 1].1);
+        let closed = dot(sub(first, last), sub(first, last)).sqrt() < 1e-6;
+        if closed && pieces.len() >= 8 {
+            // A circle, if every point is one radius from the middle, and it faces the viewer.
+            let (a, b, c) = (pieces[0].0, pieces[pieces.len() / 3].0, pieces[2 * pieces.len() / 3].0);
+            let (ab, ac) = (sub(b, a), sub(c, a));
+            let n = cross(ab, ac);
+            let n2 = dot(n, n).max(1e-18);
+            let (x, y) = (cross(n, ab), cross(ac, n));
+            let centre = [a[0] + (x[0] * dot(ac, ac) + y[0] * dot(ab, ab)) / (2.0 * n2), a[1] + (x[1] * dot(ac, ac) + y[1] * dot(ab, ab)) / (2.0 * n2), a[2] + (x[2] * dot(ac, ac) + y[2] * dot(ab, ab)) / (2.0 * n2)];
+            let radius = dot(sub(a, centre), sub(a, centre)).sqrt();
+            let round = pieces.iter().all(|p| (dot(sub(p.0, centre), sub(p.0, centre)).sqrt() - radius).abs() < radius * 3e-3 + 1e-4);
+            if round && dot(unit(n), toward).abs() > 0.999 && cut.is_none_or(|depth| dot(centre, toward) <= depth + 1e-6) {
+                // Two rims of one hole fall on each other: keep the one nearer the viewer.
+                let at = flat(centre).0;
+                match out.circles.iter_mut().find(|c| gap(c.0, at) < near && (c.1 - radius).abs() < near) {
+                    Some(same) if dot(centre, toward) > dot(same.2, toward) => *same = (at, radius, centre, a),
+                    Some(_) => {}
+                    None => out.circles.push((at, radius, centre, a)),
+                }
+            }
+        } else if !closed {
+            for end in [first, last] {
+                if cut.is_some_and(|depth| dot(end, toward) > depth + 1e-6) {
+                    continue;
+                }
+                let at = flat(end).0;
+                if !out.corners.iter().any(|(have, _)| gap(*have, at) < near) {
+                    out.corners.push((at, end));
+                }
+            }
+        }
+    }
+    (out.low, out.high) = (low, high);
+    out
+}
+
+// --- the sheet as plain marks ------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stroke {
+    /// Outlines of what is seen.
+    Visible,
+    /// Edges behind others: dashed.
+    Hidden,
+    /// Dimension lines, leaders, hatching, the parts list.
+    Thin,
+    /// Centre lines: long and short dashes.
+    Centre,
+    /// The border of the sheet and the title block.
+    Frame,
+}
+
+impl Stroke {
+    /// Width on the paper in mm.
+    pub fn width(self) -> f64 {
+        match self {
+            Stroke::Visible => 0.5,
+            Stroke::Frame => 0.7,
+            Stroke::Hidden => 0.25,
+            Stroke::Thin | Stroke::Centre => 0.18,
+        }
+    }
+
+    /// Dashes and gaps in mm, if it is not a solid line.
+    pub fn dashes(self) -> &'static [f64] {
+        match self {
+            Stroke::Hidden => &[2.5, 1.2],
+            Stroke::Centre => &[8.0, 1.5, 1.5, 1.5],
+            _ => &[],
+        }
+    }
+
+    fn layer(self) -> &'static str {
+        match self {
+            Stroke::Visible => "VISIBLE",
+            Stroke::Hidden => "HIDDEN",
+            Stroke::Thin => "DIMENSIONS",
+            Stroke::Centre => "CENTRE",
+            Stroke::Frame => "FRAME",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Anchor {
+    Left,
+    Middle,
+    Right,
+}
+
+/// One mark on the sheet, in mm from its bottom left.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mark {
+    Line { a: P2, b: P2, stroke: Stroke },
+    Circle { center: P2, radius: f64, stroke: Stroke },
+    /// Anticlockwise from `from` to `to`, in degrees.
+    Arc { center: P2, radius: f64, from: f64, to: f64, stroke: Stroke },
+    /// Text standing on `at`, `size` mm tall.
+    Text { at: P2, text: String, size: f64, anchor: Anchor },
+    /// A filled arrowhead with its tip at `tip`, pointing along `along` (a unit direction).
+    Arrow { tip: P2, along: P2 },
+}
+
+/// A whole drawing as marks, ready to draw or write out.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Page {
+    pub width: f64,
+    pub height: f64,
+    pub marks: Vec<Mark>,
+    /// For each view: its id, and the rectangle it covers on the sheet.
+    pub views: Vec<(String, P2, P2)>,
+    /// Things that could not be shown, and why: a view whose part is missing, a dimension whose view is gone.
+    pub problems: Vec<String>,
+}
+
+/// What a drawing needs to know about each thing it shows.
+#[derive(Clone, Debug, Default)]
+pub struct Shown {
+    pub projection: Projection,
+    /// For an assembly: each part's name and where its middle falls in this view, to number them.
+    pub parts: Vec<(String, P2)>,
+}
+
+/// How wide a run of text is, near enough to place it.
+pub fn text_width(text: &str, size: f64) -> f64 {
+    text.chars().map(|c| if c.is_ascii_uppercase() || c.is_ascii_digit() { 0.62 } else if matches!(c, 'i' | 'l' | '.' | ',' | ':' | ' ' | '\'' | '1') { 0.3 } else { 0.52 }).sum::<f64>() * size
+}
+
+fn number(v: f64) -> String {
+    let rounded = (v * 100.0).round() / 100.0;
+    let text = format!("{rounded:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The scale as it is written: 1:2, 5:1.
+pub fn scale_text(scale: f64) -> String {
+    if scale >= 1.0 {
+        format!("{}:1", number(scale))
+    } else {
+        format!("1:{}", number(1.0 / scale))
+    }
+}
+
+/// Where a view puts a point of its model on the sheet.
+pub fn on_sheet(view: &View, projection: &Projection, model: V3) -> P2 {
+    let flat = view.look.flat(model).0;
+    let middle = [(projection.low[0] + projection.high[0]) / 2.0, (projection.low[1] + projection.high[1]) / 2.0];
+    [view.at[0] + (flat[0] - middle[0]) * view.scale, view.at[1] + (flat[1] - middle[1]) * view.scale]
+}
+
+/// A dimension as marks: two points on the sheet, what to say, and how far off to stand.
+fn dimension_marks(marks: &mut Vec<Mark>, a: P2, b: P2, kind: DimKind, offset: f64, value: f64) {
+    const TEXT: f64 = 3.0;
+    match kind {
+        DimKind::Diameter | DimKind::Radius => {
+            // `a` is the centre, `b` on the circle. The leader runs out from the circle through `b`.
+            let radius = gap(a, b);
+            let out = if radius < 1e-9 { [1.0, 0.0] } else { [(b[0] - a[0]) / radius, (b[1] - a[1]) / radius] };
+            let reach = offset.abs().max(4.0);
+            let end = [b[0] + out[0] * reach, b[1] + out[1] * reach];
+            let from = if kind == DimKind::Diameter { [a[0] - out[0] * radius, a[1] - out[1] * radius] } else { a };
+            marks.push(Mark::Line { a: from, b: end, stroke: Stroke::Thin });
+            marks.push(Mark::Arrow { tip: b, along: [-out[0], -out[1]] });
+            if kind == DimKind::Diameter {
+                marks.push(Mark::Arrow { tip: from, along: out });
+            }
+            let label = format!("{}{}", if kind == DimKind::Diameter { "Ø" } else { "R" }, number(value));
+            let shelf = if out[0] >= 0.0 { 1.0 } else { -1.0 };
+            let width = text_width(&label, TEXT);
+            marks.push(Mark::Line { a: end, b: [end[0] + shelf * (width + 1.5), end[1]], stroke: Stroke::Thin });
+            marks.push(Mark::Text { at: [end[0] + shelf * (width / 2.0 + 0.75), end[1] + 0.8], text: label, size: TEXT, anchor: Anchor::Middle });
+        }
+        _ => {
+            // The direction measured along, and the direction the dimension line is pushed out.
+            let along: P2 = match kind {
+                DimKind::Horizontal => [1.0, 0.0],
+                DimKind::Vertical => [0.0, 1.0],
+                _ => {
+                    let l = gap(a, b).max(1e-9);
+                    [(b[0] - a[0]) / l, (b[1] - a[1]) / l]
+                }
+            };
+            // A positive offset is above a level dimension and to the right of an upright one.
+            let out: P2 = if kind == DimKind::Vertical { [1.0, 0.0] } else { [-along[1], along[0]] };
+            // The line stands `offset` beyond whichever point is further out.
+            let reach = |p: P2| p[0] * out[0] + p[1] * out[1];
+            let level = if offset >= 0.0 { reach(a).max(reach(b)) + offset } else { reach(a).min(reach(b)) + offset };
+            let foot = |p: P2| [p[0] + out[0] * (level - reach(p)), p[1] + out[1] * (level - reach(p))];
+            let (fa, fb) = (foot(a), foot(b));
+            let side = if offset >= 0.0 { 1.0 } else { -1.0 };
+            for (p, f) in [(a, fa), (b, fb)] {
+                // Extension lines start a little off the point and run a little past the dimension line.
+                marks.push(Mark::Line { a: [p[0] + out[0] * side, p[1] + out[1] * side], b: [f[0] + out[0] * side * 1.5, f[1] + out[1] * side * 1.5], stroke: Stroke::Thin });
+            }
+            marks.push(Mark::Line { a: fa, b: fb, stroke: Stroke::Thin });
+            let run = gap(fa, fb).max(1e-9);
+            let dir = [(fb[0] - fa[0]) / run, (fb[1] - fa[1]) / run];
+            marks.push(Mark::Arrow { tip: fa, along: [-dir[0], -dir[1]] });
+            marks.push(Mark::Arrow { tip: fb, along: dir });
+            let label = number(value);
+            let middle = [(fa[0] + fb[0]) / 2.0, (fa[1] + fb[1]) / 2.0];
+            // Above a level line; beside an upright one.
+            let at = if along[1].abs() > 0.7 { [middle[0] - 1.0 - text_width(&label, TEXT) / 2.0, middle[1] - TEXT * 0.35] } else { [middle[0], middle[1] + 0.9] };
+            marks.push(Mark::Text { at, text: label, size: TEXT, anchor: Anchor::Middle });
+        }
+    }
+}
+
+/// What a dimension reads: the real size, whatever the view's scale.
+pub fn measured(kind: DimKind, a: P2, b: P2, scale: f64) -> f64 {
+    let real = |v: f64| v / scale;
+    match kind {
+        DimKind::Horizontal => real((b[0] - a[0]).abs()),
+        DimKind::Vertical => real((b[1] - a[1]).abs()),
+        DimKind::Aligned | DimKind::Radius => real(gap(a, b)),
+        DimKind::Diameter => real(gap(a, b)) * 2.0,
+    }
+}
+
+/// Lay the drawing out on its sheet. `shown` gives, for each view by id, what its part looks like from there.
+pub fn layout(drawing: &Drawing, shown: &HashMap<String, Shown>) -> Page {
+    let [width, height] = drawing.sheet.size_mm();
+    let mut page = Page { width, height, ..Default::default() };
+    let marks = &mut page.marks;
+    let line = |a: P2, b: P2, stroke: Stroke| Mark::Line { a, b, stroke };
+
+    // The border, 10 mm in.
+    let (l, b, r, t) = (10.0, 10.0, width - 10.0, height - 10.0);
+    for (p, q) in [([l, b], [r, b]), ([r, b], [r, t]), ([r, t], [l, t]), ([l, t], [l, b])] {
+        marks.push(line(p, q, Stroke::Frame));
+    }
+
+    // The title block, bottom right: title across the top, then two rows of boxes.
+    let (bw, bh) = (170.0_f64.min(r - l), 30.0);
+    let (bx, by) = (r - bw, b);
+    marks.push(line([bx, by + bh], [r, by + bh], Stroke::Frame));
+    marks.push(line([bx, by], [bx, by + bh], Stroke::Frame));
+    for y in [by + 10.0, by + 20.0] {
+        marks.push(line([bx, y], [r, y], Stroke::Thin));
+    }
+    let scales: Vec<f64> = drawing.views.iter().map(|v| v.scale).collect();
+    let scale = match scales.first() {
+        Some(first) if scales.iter().all(|s| (s - first).abs() < 1e-9) => scale_text(*first),
+        Some(_) => "as shown".to_string(),
+        None => "1:1".to_string(),
+    };
+    let cell = |marks: &mut Vec<Mark>, x: f64, y: f64, label: &str, value: &str| {
+        marks.push(Mark::Text { at: [x + 1.5, y + 7.0], text: label.to_string(), size: 1.8, anchor: Anchor::Left });
+        marks.push(Mark::Text { at: [x + 1.5, y + 2.0], text: value.to_string(), size: 3.2, anchor: Anchor::Left });
+    };
+    marks.push(Mark::Text { at: [bx + 1.5, by + 27.0], text: "TITLE".into(), size: 1.8, anchor: Anchor::Left });
+    marks.push(Mark::Text { at: [bx + 1.5, by + 21.5], text: if drawing.title.title.is_empty() { "Untitled".into() } else { drawing.title.title.clone() }, size: 4.5, anchor: Anchor::Left });
+    let thirds = [bx, bx + bw * 0.4, bx + bw * 0.7];
+    for x in &thirds[1..] {
+        marks.push(line([*x, by], [*x, by + 20.0], Stroke::Thin));
+    }
+    cell(marks, thirds[0], by + 10.0, "DRAWN BY", &drawing.title.drawn_by);
+    cell(marks, thirds[1], by + 10.0, "DATE", &drawing.title.date);
+    cell(marks, thirds[2], by + 10.0, "SCALE", &scale);
+    cell(marks, thirds[0], by, "MATERIAL", &drawing.title.material);
+    cell(marks, thirds[1], by, "DRAWING NO.", &drawing.title.number);
+    cell(marks, thirds[2], by, "SHEET", &format!("{}  mm", drawing.sheet.size.to_uppercase()));
+
+    // The views.
+    for view in &drawing.views {
+        let Some(shown) = shown.get(&view.id) else {
+            page.problems.push(format!("The view “{}” has nothing to show: “{}” could not be read.", view.id, view.source));
+            let (w, h) = (40.0, 24.0);
+            for (p, q) in [([-w, -h], [w, -h]), ([w, -h], [w, h]), ([w, h], [-w, h]), ([-w, h], [-w, -h])] {
+                marks.push(line([view.at[0] + p[0], view.at[1] + p[1]], [view.at[0] + q[0], view.at[1] + q[1]], Stroke::Hidden));
+            }
+            marks.push(Mark::Text { at: view.at, text: format!("{} not found", view.source), size: 3.0, anchor: Anchor::Middle });
+            page.views.push((view.id.clone(), [view.at[0] - w, view.at[1] - h], [view.at[0] + w, view.at[1] + h]));
+            continue;
+        };
+        let p = &shown.projection;
+        let middle = [(p.low[0] + p.high[0]) / 2.0, (p.low[1] + p.high[1]) / 2.0];
+        let place = |q: P2| [view.at[0] + (q[0] - middle[0]) * view.scale, view.at[1] + (q[1] - middle[1]) * view.scale];
+        for (lines, stroke) in [(&p.hatch, Stroke::Thin), (&p.hidden, Stroke::Hidden), (&p.visible, Stroke::Visible), (&p.cut, Stroke::Visible)] {
+            for l in lines {
+                marks.push(line(place(l[0]), place(l[1]), stroke));
+            }
+        }
+        // Centre marks on circles seen face on.
+        for (centre, radius, ..) in &p.circles {
+            let (c, reach) = (place(*centre), radius * view.scale + 2.0);
+            marks.push(line([c[0] - reach, c[1]], [c[0] + reach, c[1]], Stroke::Centre));
+            marks.push(line([c[0], c[1] - reach], [c[0], c[1] + reach], Stroke::Centre));
+        }
+        let (low, high) = (place(p.low), place(p.high));
+        // What the view is, under it.
+        let mut caption = if view.cut.is_some() { format!("Section, {}", view.look.name().to_lowercase()) } else { view.look.name().to_string() };
+        if scales.iter().any(|s| (s - scales[0]).abs() > 1e-9) {
+            caption.push_str(&format!("  ({})", scale_text(view.scale)));
+        }
+        marks.push(Mark::Text { at: [view.at[0], low[1] - 7.0], text: caption, size: 2.5, anchor: Anchor::Middle });
+        page.views.push((view.id.clone(), low, high));
+    }
+
+    // Dimensions.
+    for dimension in &drawing.dimensions {
+        match &dimension.view {
+            None => {
+                let (a, b) = ([dimension.a[0], dimension.a[1]], [dimension.b[0], dimension.b[1]]);
+                dimension_marks(marks, a, b, dimension.kind, dimension.offset, measured(dimension.kind, a, b, 1.0));
+            }
+            Some(id) => match (drawing.views.iter().find(|v| &v.id == id), shown.get(id)) {
+                (Some(view), Some(shown)) => {
+                    let (a, b) = (on_sheet(view, &shown.projection, dimension.a), on_sheet(view, &shown.projection, dimension.b));
+                    dimension_marks(marks, a, b, dimension.kind, dimension.offset, measured(dimension.kind, a, b, view.scale));
+                }
+                _ => page.problems.push(format!("A dimension belongs to the view “{id}”, which is not there.")),
+            },
+        }
+    }
+
+    // The parts list of the first assembly view, and the balloons that point at its parts.
+    let listed = drawing.views.iter().find_map(|v| shown.get(&v.id).filter(|s| !s.parts.is_empty()).map(|s| (v, s)));
+    if let (Some(corner), Some((_, shown))) = (drawing.parts_list, listed) {
+        // Parts of the same name are one row, counted.
+        let mut rows: Vec<(String, usize)> = vec![];
+        for (name, _) in &shown.parts {
+            let name = part_name(name);
+            match rows.iter_mut().find(|r| r.0 == name) {
+                Some(row) => row.1 += 1,
+                None => rows.push((name, 1)),
+            }
+        }
+        let (row, widths) = (6.0, [12.0, 70.0, 14.0]);
+        let total: f64 = widths.iter().sum();
+        let (x0, top) = (corner[0] - total, corner[1]);
+        let bottom = top - row * (rows.len() + 1) as f64;
+        for k in 0..=rows.len() + 1 {
+            let y = top - row * k as f64;
+            marks.push(line([x0, y], [corner[0], y], if k <= 1 { Stroke::Frame } else { Stroke::Thin }));
+        }
+        let mut x = x0;
+        for w in [0.0, widths[0], widths[1], widths[2]] {
+            x += w;
+            marks.push(line([x, top], [x, bottom], Stroke::Thin));
+        }
+        let texts = |marks: &mut Vec<Mark>, k: usize, cells: [&str; 3], size: f64| {
+            let y = top - row * (k + 1) as f64 + 1.8;
+            marks.push(Mark::Text { at: [x0 + widths[0] / 2.0, y], text: cells[0].into(), size, anchor: Anchor::Middle });
+            marks.push(Mark::Text { at: [x0 + widths[0] + 2.0, y], text: cells[1].into(), size, anchor: Anchor::Left });
+            marks.push(Mark::Text { at: [x0 + widths[0] + widths[1] + widths[2] / 2.0, y], text: cells[2].into(), size, anchor: Anchor::Middle });
+        };
+        texts(marks, 0, ["ITEM", "PART", "QTY"], 2.2);
+        for (k, (name, count)) in rows.iter().enumerate() {
+            texts(marks, k + 1, [&(k + 1).to_string(), name, &count.to_string()], 2.8);
+        }
+    }
+    for balloon in &drawing.balloons {
+        let found = drawing.views.iter().find(|v| v.id == balloon.view).and_then(|v| shown.get(&v.id).map(|s| (v, s)));
+        let Some((view, shown)) = found else {
+            page.problems.push(format!("A balloon belongs to the view “{}”, which is not there.", balloon.view));
+            continue;
+        };
+        let Some((name, middle)) = shown.parts.get(balloon.part) else {
+            page.problems.push("A balloon points at a part that is no longer in the assembly.".into());
+            continue;
+        };
+        let p = &shown.projection;
+        let centre = [(p.low[0] + p.high[0]) / 2.0, (p.low[1] + p.high[1]) / 2.0];
+        let target = [view.at[0] + (middle[0] - centre[0]) * view.scale, view.at[1] + (middle[1] - centre[1]) * view.scale];
+        // Its number is its row in the parts list: parts of one name share one.
+        let mut names: Vec<String> = vec![];
+        for (other, _) in &shown.parts {
+            let other = part_name(other);
+            if !names.contains(&other) {
+                names.push(other);
+            }
+        }
+        let item = names.iter().position(|n| *n == part_name(name)).map_or(0, |i| i + 1);
+        let away = gap(balloon.at, target).max(1e-9);
+        let dir = [(target[0] - balloon.at[0]) / away, (target[1] - balloon.at[1]) / away];
+        marks.push(line([balloon.at[0] + dir[0] * 4.0, balloon.at[1] + dir[1] * 4.0], target, Stroke::Thin));
+        marks.push(Mark::Circle { center: target, radius: 0.6, stroke: Stroke::Visible });
+        marks.push(Mark::Circle { center: balloon.at, radius: 4.0, stroke: Stroke::Thin });
+        marks.push(Mark::Text { at: [balloon.at[0], balloon.at[1] - 1.3], text: item.to_string(), size: 3.2, anchor: Anchor::Middle });
+    }
+
+    // Notes, and what is drawn by hand.
+    for note in &drawing.notes {
+        for (k, text) in note.text.lines().enumerate() {
+            marks.push(Mark::Text { at: [note.at[0], note.at[1] - k as f64 * note.size * 1.4], text: text.to_string(), size: note.size, anchor: Anchor::Left });
+        }
+    }
+    let pen = |pen: Pen| match pen {
+        Pen::Thick => Stroke::Visible,
+        Pen::Thin => Stroke::Thin,
+        Pen::Hidden => Stroke::Hidden,
+        Pen::Centre => Stroke::Centre,
+    };
+    for entity in &drawing.draft {
+        marks.push(match entity {
+            Entity::Line { a, b, pen: p } => Mark::Line { a: *a, b: *b, stroke: pen(*p) },
+            Entity::Circle { center, radius, pen: p } => Mark::Circle { center: *center, radius: *radius, stroke: pen(*p) },
+            Entity::Arc { center, radius, from, to, pen: p } => Mark::Arc { center: *center, radius: *radius, from: *from, to: *to, stroke: pen(*p) },
+            Entity::Text { at, text, size } => Mark::Text { at: *at, text: text.clone(), size: *size, anchor: Anchor::Left },
+        });
+    }
+    page
+}
+
+/// A part's name as it is listed: its file's name without the ending, or the id it has in the assembly without its number.
+fn part_name(name: &str) -> String {
+    let name = name.rsplit('/').next().unwrap_or(name);
+    let name = name.trim_end_matches(".json").trim_end_matches(".sprocky");
+    // "pin 2" and "pin" are both a pin.
+    let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
+    if trimmed.is_empty() || trimmed.len() == name.len() {
+        name.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+// --- writing it out --------------------------------------------------------------
+
+/// An arc as short straight pieces, for where curves are not to hand.
+fn arc_points(center: P2, radius: f64, from: f64, to: f64) -> Vec<P2> {
+    let sweep = if to > from { to - from } else { to - from + 360.0 };
+    let steps = ((sweep / 6.0).ceil() as usize).max(2);
+    (0..=steps).map(|k| (from + sweep * k as f64 / steps as f64).to_radians()).map(|a| [center[0] + radius * a.cos(), center[1] + radius * a.sin()]).collect()
+}
+
+fn arrow_corners(tip: P2, along: P2) -> [P2; 3] {
+    let (length, half) = (2.6, 0.5);
+    let back = [tip[0] - along[0] * length, tip[1] - along[1] * length];
+    [tip, [back[0] - along[1] * half, back[1] + along[0] * half], [back[0] + along[1] * half, back[1] - along[0] * half]]
+}
+
+impl Page {
+    /// As a one-page PDF, true to size: lines as lines, text as text.
+    pub fn to_pdf(&self) -> Vec<u8> {
+        const PT: f64 = 72.0 / 25.4;
+        let n = |v: f64| format!("{:.3}", v * PT);
+        let mut body = String::from("1 J 1 j\n");
+        let mut pen: Option<Stroke> = None;
+        let mut set = |body: &mut String, stroke: Stroke| {
+            if pen != Some(stroke) {
+                body.push_str(&format!("{} w [{}] 0 d\n", n(stroke.width()), stroke.dashes().iter().map(|d| n(*d)).collect::<Vec<_>>().join(" ")));
+                pen = Some(stroke);
+            }
+        };
+        for mark in &self.marks {
+            match mark {
+                Mark::Line { a, b, stroke } => {
+                    set(&mut body, *stroke);
+                    body.push_str(&format!("{} {} m {} {} l S\n", n(a[0]), n(a[1]), n(b[0]), n(b[1])));
+                }
+                Mark::Circle { center, radius, stroke } => {
+                    set(&mut body, *stroke);
+                    // Four curves make a circle.
+                    let k = radius * 0.5522847498;
+                    let (x, y, r) = (center[0], center[1], *radius);
+                    body.push_str(&format!("{} {} m ", n(x + r), n(y)));
+                    for (c1, c2, end) in [([x + r, y + k], [x + k, y + r], [x, y + r]), ([x - k, y + r], [x - r, y + k], [x - r, y]), ([x - r, y - k], [x - k, y - r], [x, y - r]), ([x + k, y - r], [x + r, y - k], [x + r, y])] {
+                        body.push_str(&format!("{} {} {} {} {} {} c ", n(c1[0]), n(c1[1]), n(c2[0]), n(c2[1]), n(end[0]), n(end[1])));
+                    }
+                    body.push_str("s\n");
+                }
+                Mark::Arc { center, radius, from, to, stroke } => {
+                    set(&mut body, *stroke);
+                    let points = arc_points(*center, *radius, *from, *to);
+                    body.push_str(&format!("{} {} m ", n(points[0][0]), n(points[0][1])));
+                    for p in &points[1..] {
+                        body.push_str(&format!("{} {} l ", n(p[0]), n(p[1])));
+                    }
+                    body.push_str("S\n");
+                }
+                Mark::Arrow { tip, along } => {
+                    let c = arrow_corners(*tip, *along);
+                    body.push_str(&format!("{} {} m {} {} l {} {} l f\n", n(c[0][0]), n(c[0][1]), n(c[1][0]), n(c[1][1]), n(c[2][0]), n(c[2][1])));
+                }
+                Mark::Text { at, text, size, anchor } => {
+                    let x = match anchor {
+                        Anchor::Left => at[0],
+                        Anchor::Middle => at[0] - text_width(text, *size) / 2.0,
+                        Anchor::Right => at[0] - text_width(text, *size),
+                    };
+                    // The standard fonts speak Latin-1; anything else becomes a question mark.
+                    let mut encoded = String::new();
+                    for c in text.chars() {
+                        match c {
+                            '(' | ')' | '\\' => {
+                                encoded.push('\\');
+                                encoded.push(c);
+                            }
+                            c if (c as u32) < 128 => encoded.push(c),
+                            c if (c as u32) < 256 => encoded.push_str(&format!("\\{:03o}", c as u32)),
+                            _ => encoded.push('?'),
+                        }
+                    }
+                    body.push_str(&format!("BT /F1 {:.2} Tf {} {} Td ({encoded}) Tj ET\n", size * PT * 1.35, n(x), n(at[1])));
+                }
+            }
+        }
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents 5 0 R /Resources << /Font << /F1 4 0 R >> >> >>", n(self.width), n(self.height)),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{body}endstream", body.len()),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut starts = vec![];
+        for (i, object) in objects.iter().enumerate() {
+            starts.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", i + 1).as_bytes());
+        }
+        let table = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for start in starts {
+            out.extend_from_slice(format!("{start:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n", objects.len() + 1).as_bytes());
+        out
+    }
+
+    /// As a DXF file other CAD programs open: lines, circles, arcs and text on layers by kind of line.
+    pub fn to_dxf(&self) -> String {
+        let mut out = String::from("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLTYPE\n70\n3\n");
+        out.push_str("0\nLTYPE\n2\nCONTINUOUS\n70\n0\n3\nSolid\n72\n65\n73\n0\n40\n0.0\n");
+        out.push_str("0\nLTYPE\n2\nHIDDEN\n70\n0\n3\nDashed\n72\n65\n73\n2\n40\n3.7\n49\n2.5\n49\n-1.2\n");
+        out.push_str("0\nLTYPE\n2\nCENTER\n70\n0\n3\nCentre\n72\n65\n73\n4\n40\n12.5\n49\n8.0\n49\n-1.5\n49\n1.5\n49\n-1.5\n");
+        out.push_str("0\nENDTAB\n0\nTABLE\n2\nLAYER\n70\n5\n");
+        for (stroke, colour) in [(Stroke::Visible, 7), (Stroke::Hidden, 8), (Stroke::Thin, 3), (Stroke::Centre, 1), (Stroke::Frame, 7)] {
+            let kind = match stroke {
+                Stroke::Hidden => "HIDDEN",
+                Stroke::Centre => "CENTER",
+                _ => "CONTINUOUS",
+            };
+            out.push_str(&format!("0\nLAYER\n2\n{}\n70\n0\n62\n{colour}\n6\n{kind}\n", stroke.layer()));
+        }
+        out.push_str("0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n");
+        let n = |v: f64| format!("{v:.4}");
+        for mark in &self.marks {
+            match mark {
+                Mark::Line { a, b, stroke } => out.push_str(&format!("0\nLINE\n8\n{}\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", stroke.layer(), n(a[0]), n(a[1]), n(b[0]), n(b[1]))),
+                Mark::Circle { center, radius, stroke } => out.push_str(&format!("0\nCIRCLE\n8\n{}\n10\n{}\n20\n{}\n40\n{}\n", stroke.layer(), n(center[0]), n(center[1]), n(*radius))),
+                Mark::Arc { center, radius, from, to, stroke } => out.push_str(&format!("0\nARC\n8\n{}\n10\n{}\n20\n{}\n40\n{}\n50\n{}\n51\n{}\n", stroke.layer(), n(center[0]), n(center[1]), n(*radius), n(*from), n(*to))),
+                Mark::Arrow { tip, along } => {
+                    let c = arrow_corners(*tip, *along);
+                    out.push_str(&format!("0\nSOLID\n8\nDIMENSIONS\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n12\n{}\n22\n{}\n13\n{}\n23\n{}\n", n(c[0][0]), n(c[0][1]), n(c[1][0]), n(c[1][1]), n(c[2][0]), n(c[2][1]), n(c[2][0]), n(c[2][1])));
+                }
+                Mark::Text { at, text, size, anchor } => {
+                    let x = match anchor {
+                        Anchor::Left => at[0],
+                        Anchor::Middle => at[0] - text_width(text, *size) / 2.0,
+                        Anchor::Right => at[0] - text_width(text, *size),
+                    };
+                    // DXF writes the diameter sign and the degree sign its own way.
+                    let text = text.replace('Ø', "%%c").replace('°', "%%d").replace('±', "%%p");
+                    out.push_str(&format!("0\nTEXT\n8\nDIMENSIONS\n10\n{}\n20\n{}\n40\n{}\n1\n{text}\n", n(x), n(at[1]), n(*size)));
+                }
+            }
+        }
+        out.push_str("0\nENDSEC\n0\nEOF\n");
+        out
+    }
+
+    /// As an SVG picture, in millimetres.
+    pub fn to_svg(&self) -> String {
+        let y = |v: f64| self.height - v;
+        let mut out = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}mm\" height=\"{h}mm\" viewBox=\"0 0 {w} {h}\">\n<rect width=\"{w}\" height=\"{h}\" fill=\"white\"/>\n", w = self.width, h = self.height);
+        let style = |stroke: Stroke| {
+            let dashes = stroke.dashes();
+            format!("fill=\"none\" stroke=\"black\" stroke-width=\"{}\" stroke-linecap=\"round\"{}", stroke.width(), if dashes.is_empty() { String::new() } else { format!(" stroke-dasharray=\"{}\"", dashes.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(" ")) })
+        };
+        for mark in &self.marks {
+            match mark {
+                Mark::Line { a, b, stroke } => out.push_str(&format!("<line x1=\"{:.3}\" y1=\"{:.3}\" x2=\"{:.3}\" y2=\"{:.3}\" {}/>\n", a[0], y(a[1]), b[0], y(b[1]), style(*stroke))),
+                Mark::Circle { center, radius, stroke } => out.push_str(&format!("<circle cx=\"{:.3}\" cy=\"{:.3}\" r=\"{:.3}\" {}/>\n", center[0], y(center[1]), radius, style(*stroke))),
+                Mark::Arc { center, radius, from, to, stroke } => {
+                    let points: Vec<String> = arc_points(*center, *radius, *from, *to).iter().map(|p| format!("{:.3},{:.3}", p[0], y(p[1]))).collect();
+                    out.push_str(&format!("<polyline points=\"{}\" {}/>\n", points.join(" "), style(*stroke)));
+                }
+                Mark::Arrow { tip, along } => {
+                    let c = arrow_corners(*tip, *along);
+                    out.push_str(&format!("<polygon points=\"{:.3},{:.3} {:.3},{:.3} {:.3},{:.3}\" fill=\"black\"/>\n", c[0][0], y(c[0][1]), c[1][0], y(c[1][1]), c[2][0], y(c[2][1])));
+                }
+                Mark::Text { at, text, size, anchor } => {
+                    let anchor = match anchor {
+                        Anchor::Left => "start",
+                        Anchor::Middle => "middle",
+                        Anchor::Right => "end",
+                    };
+                    let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+                    out.push_str(&format!("<text x=\"{:.3}\" y=\"{:.3}\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"{:.3}\" text-anchor=\"{anchor}\">{text}</text>\n", at[0], y(at[1]), size * 1.35));
+                }
+            }
+        }
+        out.push_str("</svg>\n");
+        out
+    }
+
+    /// Every mark as straight lines, text included, for drawing where there are no fonts: a picture for an agent.
+    /// Each line is two points on the sheet and its width in mm.
+    pub fn strokes(&self) -> Vec<(P2, P2, f64)> {
+        let mut out = vec![];
+        let dashed = |out: &mut Vec<(P2, P2, f64)>, a: P2, b: P2, stroke: Stroke| {
+            let dashes = stroke.dashes();
+            let length = gap(a, b);
+            if dashes.is_empty() || length < 1e-9 {
+                out.push((a, b, stroke.width()));
+                return;
+            }
+            let at = |d: f64| [a[0] + (b[0] - a[0]) * d / length, a[1] + (b[1] - a[1]) * d / length];
+            let (mut d, mut k) = (0.0, 0);
+            while d < length {
+                let end = (d + dashes[k % dashes.len()]).min(length);
+                if k % 2 == 0 {
+                    out.push((at(d), at(end), stroke.width()));
+                }
+                d = end;
+                k += 1;
+            }
+        };
+        for mark in &self.marks {
+            match mark {
+                Mark::Line { a, b, stroke } => dashed(&mut out, *a, *b, *stroke),
+                Mark::Circle { center, radius, stroke } => {
+                    for pair in arc_points(*center, *radius, 0.0, 360.0).windows(2) {
+                        out.push((pair[0], pair[1], stroke.width()));
+                    }
+                }
+                Mark::Arc { center, radius, from, to, stroke } => {
+                    for pair in arc_points(*center, *radius, *from, *to).windows(2) {
+                        out.push((pair[0], pair[1], stroke.width()));
+                    }
+                }
+                Mark::Arrow { tip, along } => {
+                    let c = arrow_corners(*tip, *along);
+                    for (p, q) in [(c[0], c[1]), (c[1], c[2]), (c[2], c[0]), (c[0], [(c[1][0] + c[2][0]) / 2.0, (c[1][1] + c[2][1]) / 2.0])] {
+                        out.push((p, q, 0.3));
+                    }
+                }
+                Mark::Text { at, text, size, anchor } => {
+                    let advance = size * 0.62;
+                    let width = advance * text.chars().count() as f64;
+                    let mut x = match anchor {
+                        Anchor::Left => at[0],
+                        Anchor::Middle => at[0] - width / 2.0,
+                        Anchor::Right => at[0] - width,
+                    };
+                    for c in text.chars() {
+                        for (p, q) in glyph(c) {
+                            // Letters are drawn on a grid four wide and six tall.
+                            let place = |g: (u8, u8)| [x + g.0 as f64 / 4.0 * advance * 0.8, at[1] + g.1 as f64 / 6.0 * size];
+                            out.push((place(p), place(q), (size * 0.09).max(0.12)));
+                        }
+                        x += advance;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A letter as a few straight lines on a grid four wide and six tall. Enough to read numbers and labels by.
+fn glyph(c: char) -> Vec<((u8, u8), (u8, u8))> {
+    let path = |points: &[(u8, u8)]| points.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>();
+    let mut lines = match c.to_ascii_uppercase() {
+        '0' | 'O' => path(&[(0, 0), (4, 0), (4, 6), (0, 6), (0, 0)]),
+        '1' => path(&[(1, 5), (2, 6), (2, 0)]),
+        '2' => path(&[(0, 6), (4, 6), (4, 3), (0, 3), (0, 0), (4, 0)]),
+        '3' => [path(&[(0, 6), (4, 6), (4, 0), (0, 0)]), path(&[(1, 3), (4, 3)])].concat(),
+        '4' => [path(&[(0, 6), (0, 3), (4, 3)]), path(&[(4, 6), (4, 0)])].concat(),
+        '5' | 'S' => path(&[(4, 6), (0, 6), (0, 3), (4, 3), (4, 0), (0, 0)]),
+        '6' => path(&[(4, 6), (0, 6), (0, 0), (4, 0), (4, 3), (0, 3)]),
+        '7' => path(&[(0, 6), (4, 6), (2, 0)]),
+        '8' | 'B' => [path(&[(0, 0), (4, 0), (4, 6), (0, 6), (0, 0)]), path(&[(0, 3), (4, 3)])].concat(),
+        '9' => path(&[(0, 0), (4, 0), (4, 6), (0, 6), (0, 3), (4, 3)]),
+        'A' => [path(&[(0, 0), (0, 4), (2, 6), (4, 4), (4, 0)]), path(&[(0, 3), (4, 3)])].concat(),
+        'C' => path(&[(4, 6), (0, 6), (0, 0), (4, 0)]),
+        'D' => path(&[(0, 0), (0, 6), (3, 6), (4, 5), (4, 1), (3, 0), (0, 0)]),
+        'E' => [path(&[(4, 6), (0, 6), (0, 0), (4, 0)]), path(&[(0, 3), (3, 3)])].concat(),
+        'F' => [path(&[(4, 6), (0, 6), (0, 0)]), path(&[(0, 3), (3, 3)])].concat(),
+        'G' => path(&[(4, 6), (0, 6), (0, 0), (4, 0), (4, 3), (2, 3)]),
+        'H' => [path(&[(0, 0), (0, 6)]), path(&[(4, 0), (4, 6)]), path(&[(0, 3), (4, 3)])].concat(),
+        'I' => path(&[(2, 0), (2, 6)]),
+        'J' => path(&[(4, 6), (4, 0), (0, 0), (0, 2)]),
+        'K' => [path(&[(0, 0), (0, 6)]), path(&[(4, 6), (0, 3), (4, 0)])].concat(),
+        'L' => path(&[(0, 6), (0, 0), (4, 0)]),
+        'M' => path(&[(0, 0), (0, 6), (2, 3), (4, 6), (4, 0)]),
+        'N' => path(&[(0, 0), (0, 6), (4, 0), (4, 6)]),
+        'P' => path(&[(0, 0), (0, 6), (4, 6), (4, 3), (0, 3)]),
+        'Q' => [path(&[(0, 0), (4, 0), (4, 6), (0, 6), (0, 0)]), path(&[(2, 2), (4, 0)])].concat(),
+        'R' => [path(&[(0, 0), (0, 6), (4, 6), (4, 3), (0, 3)]), path(&[(1, 3), (4, 0)])].concat(),
+        'T' => [path(&[(0, 6), (4, 6)]), path(&[(2, 6), (2, 0)])].concat(),
+        'U' => path(&[(0, 6), (0, 0), (4, 0), (4, 6)]),
+        'V' => path(&[(0, 6), (2, 0), (4, 6)]),
+        'W' => path(&[(0, 6), (1, 0), (2, 3), (3, 0), (4, 6)]),
+        'X' => [path(&[(0, 0), (4, 6)]), path(&[(0, 6), (4, 0)])].concat(),
+        'Y' => [path(&[(0, 6), (2, 3), (4, 6)]), path(&[(2, 3), (2, 0)])].concat(),
+        'Z' => path(&[(0, 6), (4, 6), (0, 0), (4, 0)]),
+        'Ø' => [path(&[(0, 0), (4, 0), (4, 6), (0, 6), (0, 0)]), path(&[(0, 0), (4, 6)])].concat(),
+        '.' | ',' => path(&[(2, 0), (2, 1)]),
+        ':' => [path(&[(2, 1), (2, 2)]), path(&[(2, 4), (2, 5)])].concat(),
+        '-' => path(&[(1, 3), (3, 3)]),
+        '+' => [path(&[(0, 3), (4, 3)]), path(&[(2, 1), (2, 5)])].concat(),
+        '/' => path(&[(0, 0), (4, 6)]),
+        '°' => path(&[(1, 4), (3, 4), (3, 6), (1, 6), (1, 4)]),
+        '(' => path(&[(3, 6), (2, 4), (2, 2), (3, 0)]),
+        ')' => path(&[(1, 6), (2, 4), (2, 2), (1, 0)]),
+        ' ' => vec![],
+        _ => path(&[(1, 0), (3, 0), (3, 4), (1, 4), (1, 0)]),
+    };
+    lines.shrink_to_fit();
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A box from the origin, with its twelve edges, as a kernel would mesh it.
+    fn block(size: V3) -> RenderMesh {
+        let corner = |i: usize| [if i & 1 == 0 { 0.0 } else { size[0] as f32 }, if i & 2 == 0 { 0.0 } else { size[1] as f32 }, if i & 4 == 0 { 0.0 } else { size[2] as f32 }];
+        let mut mesh = RenderMesh { positions: vec![], normals: vec![], indices: vec![], triangle_faces: vec![], edges: vec![], edge_ids: vec![] };
+        // Six faces, each two triangles with its own corners.
+        for (face, (quad, normal)) in [([0, 2, 6, 4], [-1.0, 0.0, 0.0]), ([1, 5, 7, 3], [1.0, 0.0, 0.0]), ([0, 4, 5, 1], [0.0, -1.0, 0.0]), ([2, 3, 7, 6], [0.0, 1.0, 0.0]), ([0, 1, 3, 2], [0.0, 0.0, -1.0]), ([4, 6, 7, 5], [0.0, 0.0, 1.0])].into_iter().enumerate() {
+            let base = mesh.positions.len() as u32;
+            for i in quad {
+                mesh.positions.push(corner(i));
+                mesh.normals.push(normal);
+            }
+            mesh.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+            mesh.triangle_faces.extend([face as u32, face as u32]);
+        }
+        for (id, (a, b)) in [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)].into_iter().enumerate() {
+            mesh.edges.extend([corner(a), corner(b)]);
+            mesh.edge_ids.push(id as u32);
+        }
+        mesh
+    }
+
+    fn total(lines: &[[P2; 2]]) -> f64 {
+        lines.iter().map(|l| gap(l[0], l[1])).sum()
+    }
+
+    #[test]
+    fn a_block_is_seen_from_each_side_with_its_back_hidden() {
+        let mesh = block([60.0, 40.0, 10.0]);
+        // From the front: a 60 by 40 rectangle. The back edges lie under the front ones, and are not drawn twice.
+        let front = project(&mesh, Look::Front, true, None);
+        assert!((total(&front.visible) - 200.0).abs() < 1e-6, "{}", total(&front.visible));
+        assert!(front.hidden.is_empty(), "{:?}", front.hidden);
+        assert_eq!((front.low, front.high), ([0.0, 0.0], [60.0, 40.0]));
+        assert_eq!(front.corners.len(), 4, "eight corners, in line two by two");
+        // From above: 60 by 10, with the front of the block at the bottom.
+        let top = project(&mesh, Look::Top, true, None);
+        assert_eq!((top.low, top.high), ([0.0, -10.0], [60.0, 0.0]));
+        assert!((total(&top.visible) - 140.0).abs() < 1e-6);
+        // From the right, its depth runs across the paper.
+        let right = project(&mesh, Look::Right, true, None);
+        assert_eq!((right.high[0] - right.low[0], right.high[1] - right.low[1]), (10.0, 40.0));
+        // In the isometric view three faces show: nine edges seen, three hidden behind them.
+        let iso = project(&mesh, Look::Iso, true, None);
+        let edges_3d = 4.0 * (60.0 + 40.0 + 10.0);
+        let shrink = (2.0f64 / 3.0).sqrt();
+        assert!((total(&iso.visible) - edges_3d * shrink * 0.75).abs() < 0.5, "{}", total(&iso.visible));
+        assert!((total(&iso.hidden) - edges_3d * shrink * 0.25).abs() < 0.5, "{}", total(&iso.hidden));
+        assert!(project(&mesh, Look::Iso, false, None).hidden.is_empty());
+    }
+
+    #[test]
+    fn a_section_cuts_the_block_and_hatches_the_cut() {
+        let mesh = block([60.0, 40.0, 10.0]);
+        // Looking from the right, cut halfway along: the cut face is the block's 10 by 40 cross-section.
+        let cut = project(&mesh, Look::Right, true, Some(30.0));
+        assert!((total(&cut.cut) - 100.0).abs() < 1e-6, "{}", total(&cut.cut));
+        assert!(!cut.hatch.is_empty());
+        // Every hatch line lies within the cut face and runs at 45°.
+        for l in &cut.hatch {
+            for p in l {
+                assert!(p[0] >= -10.0 - 1e-6 && p[0] <= 1e-6 && p[1] >= -1e-6 && p[1] <= 40.0 + 1e-6, "{p:?}");
+            }
+            assert!(((l[1][0] - l[0][0]).abs() - (l[1][1] - l[0][1]).abs()).abs() < 1e-6);
+        }
+        // Nothing in front of the cut is left.
+        assert!(cut.corners.iter().all(|(_, at)| at[0] <= 30.0 + 1e-6));
+    }
+
+    #[test]
+    fn a_drawing_is_laid_out_and_written_out() {
+        let mesh = block([60.0, 40.0, 10.0]);
+        let mut drawing = Drawing { title: Title { title: "Base plate".into(), drawn_by: "N".into(), date: "2026-12-27".into(), ..Default::default() }, ..Default::default() };
+        drawing.views.push(View { id: "front".into(), source: "plate.sprocky.json".into(), look: Look::Front, at: [120.0, 180.0], scale: 2.0, hidden: true, cut: None, exploded: 0.0 });
+        drawing.views.push(View { id: "gone".into(), source: "missing.sprocky.json".into(), look: Look::Top, at: [300.0, 180.0], scale: 2.0, hidden: true, cut: None, exploded: 0.0 });
+        // The plate's width along the bottom, measured in the model: 60, though it is drawn 120 mm wide.
+        drawing.dimensions.push(Dimension { view: Some("front".into()), a: [0.0, 0.0, 10.0], b: [60.0, 0.0, 10.0], kind: DimKind::Horizontal, offset: -12.0 });
+        drawing.notes.push(Note { at: [20.0, 280.0], text: "Break all edges".into(), size: 3.5 });
+        drawing.draft.push(Entity::Circle { center: [300.0, 100.0], radius: 15.0, pen: Pen::Thick });
+        // A measurement on the sheet itself.
+        drawing.dimensions.push(Dimension { view: None, a: [300.0, 100.0, 0.0], b: [315.0, 100.0, 0.0], kind: DimKind::Diameter, offset: 8.0 });
+
+        let mut shown = HashMap::new();
+        shown.insert("front".to_string(), Shown { projection: project(&mesh, Look::Front, true, None), parts: vec![] });
+        let page = layout(&drawing, &shown);
+        assert_eq!((page.width, page.height), (420.0, 297.0));
+        assert_eq!(page.problems.len(), 1, "{:?}", page.problems);
+        // The view sits where it was put, at twice the size.
+        assert_eq!(page.views[0], ("front".to_string(), [60.0, 140.0], [180.0, 220.0]));
+        let texts: Vec<&str> = page.marks.iter().filter_map(|m| if let Mark::Text { text, .. } = m { Some(text.as_str()) } else { None }).collect();
+        for expected in ["Base plate", "2:1", "60", "Ø30", "Break all edges", "Front", "missing.sprocky.json not found"] {
+            assert!(texts.contains(&expected), "{expected} in {texts:?}");
+        }
+        // The dimension line is 12 mm below the plate's bottom edge.
+        assert!(page.marks.iter().any(|m| matches!(m, Mark::Line { a, b, stroke: Stroke::Thin } if (a[1] - 128.0).abs() < 1e-9 && (b[1] - 128.0).abs() < 1e-9 && (b[0] - a[0]).abs() == 120.0)));
+
+        // Written out three ways.
+        let pdf = String::from_utf8_lossy(&page.to_pdf()).into_owned();
+        assert!(pdf.starts_with("%PDF-1.4") && pdf.ends_with("%%EOF\n") && pdf.contains("/MediaBox [0 0 1190.551 841.890]") && pdf.contains("(Base plate) Tj") && pdf.contains("(\\33030) Tj"), "the diameter sign in the fonts' own code");
+        let start: usize = pdf[pdf.rfind("startxref\n").unwrap() + 10..].lines().next().unwrap().parse().unwrap();
+        assert!(pdf[start..].starts_with("xref"), "the table of contents is where the file says");
+        let dxf = page.to_dxf();
+        assert!(dxf.contains("0\nLINE\n8\nVISIBLE\n") && dxf.contains("0\nCIRCLE\n8\nVISIBLE\n10\n300.0000\n20\n100.0000\n40\n15.0000\n") && dxf.contains("%%c30") && dxf.ends_with("0\nEOF\n"));
+        let svg = page.to_svg();
+        assert!(svg.contains("viewBox=\"0 0 420 297\"") && svg.contains(">Base plate</text>") && svg.contains("stroke-dasharray"));
+        assert!(page.strokes().len() > 100);
+
+        // The file keeps what was asked for and nothing worked out.
+        let text = serde_json::to_string(&drawing).unwrap();
+        assert_eq!(serde_json::from_str::<Drawing>(&text).unwrap(), drawing);
+        assert!(text.contains(r#""look":"front""#) && !text.contains("exploded") && !text.contains("balloons"));
+        assert_eq!(serde_json::from_str::<Drawing>("{}").unwrap().sheet.size_mm(), [420.0, 297.0]);
+    }
+
+    #[test]
+    fn an_assembly_gets_a_parts_list_and_numbered_balloons() {
+        let mut drawing = Drawing::default();
+        drawing.views.push(View { id: "iso".into(), source: "gearbox.assembly.json".into(), look: Look::Iso, at: [150.0, 170.0], scale: 1.0, hidden: false, cut: None, exploded: 1.0 });
+        drawing.parts_list = Some([410.0, 287.0]);
+        drawing.balloons.push(Balloon { view: "iso".into(), part: 2, at: [60.0, 240.0] });
+        let mut shown = HashMap::new();
+        shown.insert("iso".to_string(), Shown { projection: project(&block([60.0, 40.0, 10.0]), Look::Iso, false, None), parts: vec![("housing".into(), [0.0, 0.0]), ("pin".into(), [10.0, 5.0]), ("pin 2".into(), [20.0, 5.0]), ("disc".into(), [5.0, 9.0])] });
+        let page = layout(&drawing, &shown);
+        let texts: Vec<(&str, P2)> = page.marks.iter().filter_map(|m| if let Mark::Text { text, at, .. } = m { Some((text.as_str(), *at)) } else { None }).collect();
+        let has = |t: &str| texts.iter().any(|(text, _)| *text == t);
+        // Two pins are one row with a count of two.
+        assert!(has("ITEM") && has("housing") && has("pin") && has("disc") && !has("pin 2"));
+        let pin_row = texts.iter().find(|(t, _)| *t == "pin").unwrap().1[1];
+        assert!(texts.iter().any(|(t, at)| *t == "2" && (at[1] - pin_row).abs() < 1e-9 && at[0] > 400.0), "quantity 2 on the pin's row");
+        // The balloon on the second pin carries the pin's item number.
+        assert!(texts.iter().any(|(t, at)| *t == "2" && (at[0] - 60.0).abs() < 1e-9));
+        assert!(page.marks.iter().any(|m| matches!(m, Mark::Circle { center, radius, .. } if *center == [60.0, 240.0] && *radius == 4.0)));
+        assert!(page.problems.is_empty());
+        assert_eq!((scale_text(0.5), scale_text(2.0), scale_text(1.0)), ("1:2".into(), "2:1".into(), "1:1".into()));
+    }
+}
