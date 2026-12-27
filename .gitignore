@@ -5,3 +5,4 @@ out/
 *.png
 *.sprocky.json
 !packaging/*.png
+!site/img/*.png

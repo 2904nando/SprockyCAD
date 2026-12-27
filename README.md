@@ -174,8 +174,9 @@ Builds are ready about 10 minutes after a push.
 
 SprockyCAD is written by an AI (Claude) working with its maintainer, who asks
 for features, tries each one on a preview channel and decides what ships.
-Every feature goes out on a `preview/<name>` branch first and is promoted to
-`main` once it has been tried.
+Every feature goes out on a `preview/<name>` branch first, with its docs and
+its part of the website, and is promoted to `main` once it has been tried.
+The working rules are in [CLAUDE.md](CLAUDE.md).
 
 | Version | Date | What arrived |
 |---|---|---|
