@@ -307,6 +307,16 @@ impl Chat {
         self.running.is_some()
     }
 
+    /// What the person last asked for, if the assistant is at work on it or has just been.
+    pub fn last_request(&self) -> Option<String> {
+        self.items.iter().rev().find_map(|i| if let Item::User { text, .. } = i { Some(short(text, 400)) } else { None })
+    }
+
+    /// The name of the assistant in use, for saying which was at work.
+    pub fn assistant_name(&self) -> String {
+        self.provider().name
+    }
+
     /// Changes are waiting for a verdict.
     pub fn reviewing(&self) -> bool {
         self.review.is_some()

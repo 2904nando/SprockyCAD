@@ -413,6 +413,12 @@ pub struct App {
     ribbon_seen: (bool, bool),
     /// The bar changed the assembly this frame.
     ribbon_changed: bool,
+    /// The last few things done, by name, to say in a report of an unexpected error.
+    recent: Vec<String>,
+    /// An unexpected error being shown.
+    report: Option<crate::report::Report>,
+    /// How many frames in a row could not be drawn.
+    crash_streak: usize,
     toasts: Vec<Toast>,
     palette: Option<Palette>,
     pending: Vec<Action>,
@@ -527,6 +533,9 @@ impl App {
             ribbon: Ribbon::Solid,
             ribbon_seen: (false, false),
             ribbon_changed: false,
+            recent: vec![],
+            report: None,
+            crash_streak: 0,
             toasts: vec![],
             palette: None,
             pending: vec![],
@@ -1149,6 +1158,12 @@ impl App {
     fn run(&mut self, action: Action) {
         if !self.enabled(action) {
             return;
+        }
+        if !matches!(action, Action::Palette | Action::ToggleChat) {
+            self.recent.push(action.info().1.to_string());
+            if self.recent.len() > 8 {
+                self.recent.remove(0);
+            }
         }
         match action {
             Action::New => self.new_tab(),
@@ -3889,9 +3904,159 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.guarded_frame(ui);
+    }
+}
+
+impl App {
+    /// Draw a frame. If something in it fails in a way nobody expected, the failure is shown and the next frame is tried:
+    /// the window stays, with the work in it.
+    fn guarded_frame(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if self.crash_streak >= 3 {
+            // It fails every time it is drawn. Stop trying, and leave a way out that loses nothing.
+            self.stuck_screen(ui);
+        } else if sprocky_core::crash::guard(|| self.frame(ui)).is_err() {
+            self.crash_streak += 1;
+            ctx.request_repaint();
+        } else {
+            self.crash_streak = 0;
+        }
+        // Whatever was caught this frame, here or under a command, is shown.
+        for crash in sprocky_core::crash::reported() {
+            self.crashed(crash);
+        }
+        self.report_window(&ctx);
+    }
+
+    /// Note an unexpected error: keep a copy of the work, and get the report ready to show.
+    fn crashed(&mut self, crash: sprocky_core::crash::Crash) {
+        if let Some(open) = self.report.as_mut().filter(|r| r.crash.message == crash.message) {
+            open.times += 1;
+            return;
+        }
+        // A copy of what is open, somewhere it cannot overwrite anything.
+        let recovery = sprocky_core::crash::guard(|| {
+            let dir = theme::config_dir()?.join("recovery");
+            std::fs::create_dir_all(&dir).ok()?;
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| if self.assembly.is_some() { "untitled.assembly.json".into() } else { "untitled.sprocky.json".into() });
+            let file = dir.join(format!("{stamp}-{name}"));
+            match &self.assembly {
+                Some(doc) => doc.save(&file).ok()?,
+                None if self.engine.features().is_empty() => return None,
+                None => std::fs::write(&file, serde_json::to_string_pretty(&self.engine.document()).ok()?).ok()?,
+            }
+            Some(file)
+        })
+        .ok()
+        .flatten();
+        let _ = sprocky_core::crash::reported();
+        let mut context = vec![match &self.assembly {
+            Some(doc) => format!("An assembly with {} parts and {} mates{}", doc.assembly.parts.len(), doc.assembly.mates.len(), if doc.assembly.drive.is_some() { ", with a drive" } else { "" }),
+            None => format!("A part with {} features{}", self.engine.features().len(), if self.sketch.is_some() { ", in a sketch" } else { "" }),
+        }];
+        context.push(format!("{} open, display {:?}{}", if self.tabs.len() == 1 { "1 tab".to_string() } else { format!("{} tabs", self.tabs.len()) }, self.display, if self.section.is_some() { ", section view on" } else { "" }));
+        let working = self.chat.working();
+        if working {
+            context.push(format!("The assistant ({}) was working", self.chat.assistant_name()));
+        }
+        let asked = self.chat.last_request().filter(|_| working);
+        let report = crate::report::Report::new(crash, &self.recent, asked, context, recovery);
+        // For whoever started it from a terminal, the same report there.
+        eprintln!("\n{}\n\n{}", report.title(), report.body());
+        self.report = Some(report);
+    }
+
+    /// The window that says what happened and offers to report it.
+    fn report_window(&mut self, ctx: &egui::Context) {
+        let Some(mut report) = self.report.take() else { return };
+        let mut keep = true;
+        let mut close = false;
+        egui::Window::new(format!("{}  Something went wrong", icon::WARNING)).open(&mut keep).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).default_width(560.0).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.add(egui::Label::new(RichText::new("SprockyCAD hit an error it did not expect. It is still running, and your work is still open.").color(theme::text())).wrap());
+            egui::Frame::new().fill(theme::hover()).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(report.crash.message.trim()).monospace().size(12.5).color(theme::bad())).wrap());
+                let mut where_ = report.crash.place.clone();
+                if report.times > 1 {
+                    where_.push_str(&format!("  ·  {} times", report.times));
+                }
+                if !where_.is_empty() {
+                    ui.label(RichText::new(where_).size(11.5).color(theme::faint()));
+                }
+            });
+            if let Some(file) = &report.recovery {
+                ui.add(egui::Label::new(RichText::new(format!("{}  To be safe, a copy of what is open was saved to {}", icon::FLOPPY_DISK, sprocky_core::crash::tidy(&file.to_string_lossy()))).size(12.0).color(theme::muted())).wrap());
+            }
+            ui.separator();
+            ui.label(RichText::new("Report it").strong());
+            ui.add(egui::Label::new(RichText::new("What were you doing? This is the most useful part. Change it as you like: it goes in the report as written.").size(12.0).color(theme::muted())).wrap());
+            ui.add(egui::TextEdit::multiline(&mut report.doing).desired_rows(5).desired_width(f32::INFINITY).hint_text("What you did, or asked for, just before this"));
+            let build = crate::report::build();
+            ui.label(RichText::new(format!("SprockyCAD {}  ·  channel {}  ·  commit {}  ·  {}", build.version, build.channel, build.commit, build.target)).size(11.5).color(theme::faint()));
+            ui.checkbox(&mut report.details, "Show the whole report");
+            if report.details {
+                egui::Frame::new().fill(theme::hover()).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(format!("{}\n\n{}", report.title(), report.body())).monospace().size(11.5).color(theme::text())).wrap().selectable(true));
+                    });
+                });
+            }
+            ui.add(egui::Label::new(RichText::new("Nothing is sent from here. The button opens the report in your browser as a new issue on GitHub, for you to read and submit. It holds the text above and nothing of your model or files.").size(11.5).color(theme::faint())).wrap());
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new(format!("{}  Open as an issue on GitHub", icon::GITHUB_LOGO)).color(theme::on_accent())).fill(theme::accent())).clicked() {
+                    ctx.open_url(egui::OpenUrl::new_tab(report.url()));
+                }
+                if ui.button(format!("{}  {}", icon::COPY, if report.copied { "Copied" } else { "Copy the report" })).clicked() {
+                    ctx.copy_text(format!("{}\n\n{}", report.title(), report.body()));
+                    report.copied = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = ui.button("Close").clicked();
+                });
+            });
+        });
+        if keep && !close {
+            self.report = Some(report);
+        } else if self.crash_streak >= 3 {
+            // Closed while the window could not be drawn: try drawing it again.
+            self.crash_streak = 0;
+        }
+    }
+
+    /// Shown in place of the window's contents when they fail every time they are drawn.
+    fn stuck_screen(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.3);
+                ui.label(RichText::new(icon::WARNING).size(34.0).color(theme::bad()));
+                ui.label(RichText::new("The window could not be drawn").size(18.0));
+                ui.add_space(6.0);
+                ui.label(RichText::new("The same error came back each time. Your work is still in memory, and a copy was saved.").color(theme::muted()));
+                ui.add_space(12.0);
+                if ui.button("Try again").clicked() {
+                    self.crash_streak = 0;
+                }
+                if ui.button("Save and try again").on_hover_text("Saves the document on screen where it already lives, if it has a file").clicked() {
+                    let _ = sprocky_core::crash::guard(|| self.run(Action::Save));
+                    self.crash_streak = 0;
+                }
+            });
+        });
+    }
+
+    fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.now = ctx.input(|i| i.time);
         self.frames += 1;
+        // For trying the safety net: one frame that fails.
+        if self.frames == 7 && std::env::var("SPROCKY_DEMO").as_deref() == Ok("crash") {
+            self.recent = vec!["Sketch".into(), "Extrude".into(), "Fillet".into()];
+            panic!("a deliberate failure, to try the safety net");
+        }
         // For pictures: SPROCKY_STYLE picks the display style.
         if self.shot.is_some() && self.frames == 6 {
             match std::env::var("SPROCKY_STYLE").as_deref() {

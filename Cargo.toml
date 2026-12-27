@@ -15,5 +15,6 @@ serde_json = "1"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = true
-panic = "abort"
+# Names are kept so that an error report can say where it happened; an unexpected error is caught and shown, not fatal.
+strip = "debuginfo"
+panic = "unwind"

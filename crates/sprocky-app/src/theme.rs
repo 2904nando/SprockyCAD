@@ -136,6 +136,17 @@ pub const HIT: f32 = 28.0;
 pub const ROW: f32 = 26.0;
 pub const RADIUS: u8 = 4;
 
+/// Where the app keeps what is its own: settings, and copies of work saved when something went wrong.
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("SPROCKY_CONFIG_DIR").map(std::path::PathBuf::from).or_else(|| {
+        if cfg!(windows) {
+            std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("sprocky"))
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))).map(|d| d.join("sprocky"))
+        }
+    })
+}
+
 fn settings_file() -> Option<std::path::PathBuf> {
     let dir = std::env::var_os("SPROCKY_CONFIG_DIR").map(std::path::PathBuf::from).or_else(|| {
         if cfg!(windows) {
