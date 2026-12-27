@@ -45,19 +45,21 @@ whole run one undo step.
 - Works with Claude, DeepSeek, OpenAI, OpenRouter, a local model through Ollama, or the Claude Code already signed in on your computer.
 - Works across a whole project: it opens parts in tabs, saves them, assembles them, and keeps notes and research in the project folder.
 - Paste or drop pictures and set their scale, so it can measure off a photo or a datasheet.
+- With research turned on it reads the web for datasheets and standards, with any provider, and lists every page it read.
 - Every session is written to the project as it happens and comes back when you reopen it.
 
 ### Assemblies that move
 
-Join parts by clicking a face or edge on each. Then give the mechanism a drive
-and play it: every other part follows by its mates. Gear and screw mates carry
+Join parts by clicking a face, edge or corner on each, and drag a part to move
+it as far as its mates allow. Then give the mechanism a drive and play it:
+every other part follows by its mates. Gear and screw mates carry
 motion between parts that push each other, and a collision check runs the
 whole motion and says what hits what, and where.
 
 ![A crank, rod and slider playing through a full turn](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/motion.gif)
 
 The exploded view pulls the parts apart along their mates to show how it goes
-together.
+together. Drag a part while it is apart to place it by hand.
 
 ![The same assembly opening into an exploded view](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/explode.gif)
 
@@ -116,7 +118,7 @@ irm https://raw.githubusercontent.com/2904nando/SprockyCAD/main/install.ps1 | ie
 
 Both install the newest build of the `main` channel and check its checksum.
 The builds are not signed yet, so macOS and Windows will ask you to confirm
-the first time you open it.
+the first time you open it ([why, and what it takes](docs/SIGNING.md)).
 
 ## Try it
 
@@ -188,14 +190,14 @@ The working rules are in [CLAUDE.md](CLAUDE.md).
 | 0.6.0 | 26 Dec | Projects, tabs, assemblies and mates, the assistant across parts, section view |
 | 0.6.1 – 0.6.3 | 26 – 27 Dec | True wireframe outlines; sessions that are never lost |
 | 0.7.0 | 27 Dec | Mechanisms in motion, gear and screw mates, collision check, exploded views, tools in tabs, errors that do not close the program |
+| 0.8.0 | 27 Dec | Polish: drag parts, mate by corners, place the exploded view by hand, a colour per part, rename and move files, tables in replies, web research with every provider |
 
 ## What's next
 
 - Drawings generated from parts and assemblies (PDF and DXF), then a 2D drafting mode
 - Materials and mass properties
-- Dragging parts in an assembly, and adjusting an exploded view by hand
 - Loads through a motion, then stress analysis as an optional add-on
-- Signed builds
+- Signed builds: the build signs itself once a certificate is added ([docs/SIGNING.md](docs/SIGNING.md))
 
 More in [docs/IDEAS.md](docs/IDEAS.md).
 

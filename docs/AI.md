@@ -73,10 +73,26 @@ Ctrl/Cmd+J, closes and reopens it, and the app remembers which you left it.
   decisions and reasons, linked to each other with `[[note name]]`. They are
   listed under the clock button, and are plain files you can read, edit or
   add to.
-- **Research** (the globe, with Claude Code only). When on, the assistant may
-  search and read the web. It is off until you turn it on. Web pages are
-  treated as information, not instructions, but a page can still be wrong or
-  misleading, so check sources that a design depends on.
+- **Research** (the globe). Off until you turn it on. When on, the assistant
+  may use the web for datasheets, standards and formulas:
+
+  | Provider | Search | Read a page |
+  |---|---|---|
+  | Claude Code | yes | yes |
+  | Claude (API) | yes, run by Anthropic; web search must be enabled for your organisation in the Anthropic Console | yes |
+  | OpenRouter | yes, run by OpenRouter | yes |
+  | DeepSeek, OpenAI, Ollama and others | no | yes, pages whose address the model knows or is given |
+
+  Pages are fetched by the app itself and reduced to their text; each one
+  read is listed in the conversation. Only addresses out on the web are
+  read, never this computer or its network, and files such as PDFs are not
+  read (attach those instead). Web pages are treated as information, not
+  instructions, but a page can still be wrong or misleading, so check
+  sources that a design depends on.
+- **Files.** The assistant can rename a part or assembly, or move it into a
+  folder of the project; assemblies that use it are updated to find it. You
+  can do the same by right-clicking a file in the project list.
+- **Tables.** Replies can hold tables, for comparing options or listing sizes.
 - **Copy, paste and files.** Replies can be selected, and each has a Copy
   button. Pictures paste from the clipboard; pictures and text files can be
   dropped on the window or attached with the paperclip. A dropped part or

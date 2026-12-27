@@ -112,6 +112,7 @@ footer{margin-top:88px;border-top:1px solid var(--line);padding:26px 0 40px;colo
         <li><b>Nothing is kept until you say so.</b> Keep makes the run one undo step; Discard puts everything back.</li>
         <li><b>It works across a project:</b> parts in tabs, assemblies, notes and research kept in the project folder.</li>
         <li><b>Sessions are never lost.</b> Each is written as it happens and comes back when you reopen the project.</li>
+        <li><b>It can look things up.</b> With research on, it reads the web for datasheets and standards with any provider, and lists every page it read.</li>
       </ul>
     </div>
     <figure class="shot"><img loading="lazy" src="img/review.png" width="1440" height="900" alt="A bracket with a newly added tube shown in green and two cut windows shown in red, waiting for review"><figcaption>Changes under review: added in green, cut away in red</figcaption></figure>
@@ -122,9 +123,9 @@ footer{margin-top:88px;border-top:1px solid var(--line);padding:26px 0 40px;colo
 <section id="motion">
   <div class="split flip">
     <div class="words">
-      <span class="new">New in 0.7</span>
+      <span class="new">New in 0.7 and 0.8</span>
       <h2>Assemblies that move</h2>
-      <p>Join parts by clicking a face or edge on each. Give the mechanism a drive, press play, and every other part follows by its mates.</p>
+      <p>Join parts by clicking a face, edge or corner on each, and drag a part to move it as far as its mates allow. Give the mechanism a drive, press play, and every other part follows.</p>
       <ul class="ticks">
         <li><b>Turn or slide</b> any part that is free to move, over a range you set.</li>
         <li><b>Gear and screw mates</b> carry motion between parts that push each other: gears, belts, racks, lead screws, cycloidal discs.</li>
@@ -140,7 +141,7 @@ footer{margin-top:88px;border-top:1px solid var(--line);padding:26px 0 40px;colo
   <div class="split">
     <div class="words">
       <h2>See how it goes together</h2>
-      <p>The exploded view pulls each part off the face it sits on, or out along the axis it shares, and parts further down the chain travel further. One button plays it open and closed.</p>
+      <p>The exploded view pulls each part off the face it sits on, or out along the axis it shares, and parts further down the chain travel further. One button plays it open and closed, and you can drag any part to place it by hand.</p>
       <p>Section view cuts parts and assemblies open along any axis. The assistant can use both to look inside what it built.</p>
     </div>
     <figure class="shot"><img loading="lazy" src="img/explode.gif" width="1080" height="675" alt="The crank assembly opening into an exploded view and closing again"><figcaption>Exploded view, played</figcaption></figure>
@@ -155,7 +156,7 @@ footer{margin-top:88px;border-top:1px solid var(--line);padding:26px 0 40px;colo
     <div class="cell"><span class="dim">⌖ snap</span><h3>Snaps that find things</h3><p>Midpoints, quadrants, centres, and the corners and edges of the solid you are sketching on.</p></div>
     <div class="cell"><span class="dim">↥ features</span><h3>Extrude, cut, revolve, sweep, loft</h3><p>Blind, mid-plane, through-all and up-to-face. Shell, fillet and chamfer by picking edges. Linear, circular and mirror patterns.</p></div>
     <div class="cell"><span class="dim">◎ holes</span><h3>A real hole tool</h3><p>Plain, counterbored and countersunk holes sized for a screw, placed by position on a face.</p></div>
-    <div class="cell"><span class="dim">⛓ mates</span><h3>Assemblies and mates</h3><p>Coincident, flush, concentric, parallel, perpendicular, distance and angle. The app says how many ways the parts can still move.</p></div>
+    <div class="cell"><span class="dim">⛓ mates</span><h3>Assemblies and mates</h3><p>Coincident, flush, concentric, parallel, perpendicular, distance and angle, between faces, edges and corners. Each part has its own colour, and the app says how many ways they can still move.</p></div>
     <div class="cell"><span class="dim">↔ measure</span><h3>Measure anything</h3><p>Select faces or edges for lengths, distances, angles and diameters. Every change reports volume, area and size.</p></div>
     <div class="cell"><span class="dim">◫ display</span><h3>Four ways to see it</h3><p>Shaded with edges, shaded, hidden lines removed, and wireframe with true outlines and hidden edges dashed.</p></div>
     <div class="cell"><span class="dim">▤ tabs</span><h3>Tools in tabs</h3><p>Solid, Sketch and View for a part; Assembly, Motion and View for an assembly. Open parts sit in tabs, side by side if you like.</p></div>
@@ -181,9 +182,9 @@ footer{margin-top:88px;border-top:1px solid var(--line);padding:26px 0 40px;colo
   <h2>Four days from first commit to moving mechanisms</h2>
   <p class="sub">SprockyCAD is written by an AI working with its maintainer, who asks for features, tries each one on a preview channel and decides what ships.</p>
   <div class="band" style="margin-bottom:28px">
-    <div><b>0.7.0</b><span>current version</span></div>
+    <div><b>0.8.0</b><span>current version</span></div>
     <div><b>5</b><span>platforms built on every push</span></div>
-    <div><b>90+</b><span>automated tests</span></div>
+    <div><b>95+</b><span>automated tests</span></div>
     <div><b>6</b><span>ways to bring your own model</span></div>
   </div>
   <ol class="tl">
@@ -192,7 +193,8 @@ footer{margin-top:88px;border-top:1px solid var(--line);padding:26px 0 40px;colo
     <li><span class="v">0.3</span><span class="d">25 Dec</span><p>The assistant: live preview, review with Keep and Discard, several providers.</p></li>
     <li><span class="v">0.4 – 0.5</span><span class="d">25 Dec</span><p>Hole tool, measuring, references that follow the part. Installers for macOS, Windows and Linux.</p></li>
     <li><span class="v">0.6</span><span class="d">26 Dec</span><p>Projects, tabs, assemblies and mates, the assistant across parts, section view, true wireframe outlines, sessions that are never lost.</p></li>
-    <li class="now"><span class="v">0.7</span><span class="d">27 Dec</span><p>Mechanisms in motion, gear and screw mates, collision check, exploded views, tools in tabs, and errors that no longer close the program.</p></li>
+    <li><span class="v">0.7</span><span class="d">27 Dec</span><p>Mechanisms in motion, gear and screw mates, collision check, exploded views, tools in tabs, and errors that no longer close the program.</p></li>
+    <li class="now"><span class="v">0.8</span><span class="d">27 Dec</span><p>Polish: drag parts, mate by corners, place the exploded view by hand, a colour per part, rename and move files, tables in replies, web research with every provider.</p></li>
     <li><span class="v">next</span><span class="d">planned</span><p>Drawings from parts and assemblies, materials and mass, then loads and stress analysis.</p></li>
   </ol>
 </section>

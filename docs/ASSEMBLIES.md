@@ -7,22 +7,27 @@ the parts and the mates holding them together.
 
 - **Start one** with "Assembly" in the tab row (or "New assembly" in the
   menu). It opens in its own tab; saved assemblies open like parts.
-- **Add parts** with "Add part…". The first is fixed in place (the pin icon);
-  each further one is set down beside the others.
-- **Mate two parts** by clicking a face or edge on one, then on the other. A
-  card offers the mates that make sense, best guess first: two round edges
-  give Concentric, two flat faces give Face to face, Flush or a Distance, and
-  so on. A round edge stands for the centre line of its hole or shaft.
+- **Add parts** with **Add part** on the Assembly tab of the bar. The first is
+  fixed in place (the pin icon); each further one is set down beside the
+  others. Each part has a colour of its own in the view, shown as a dot
+  beside its name.
+- **Mate two parts** by clicking a face, an edge or a corner on one, then on
+  the other. The mate buttons that suit the two light up: two round edges
+  give Concentric, two flat faces give Mate, Flush or a Distance, a corner
+  can sit on a corner, an edge or a face. A round edge stands for the centre
+  line of its hole or shaft. A corner shows as a dot under the pointer.
+- **Drag a part** to move it. It goes as far as its mates allow and whatever
+  is mated to it follows: an arm swings on its pin, a slider runs in its
+  guide, gears turn each other. Fixed parts do not move; a drag that starts
+  on one, or on empty space, turns the view. One undo takes a drag back.
+- **Change a value** (a distance, an angle, a gear ratio) in the list of
+  mates.
 - **The panel** lists parts and mates, each removable, and says whether the
   assembly is fully held or how many ways it can still move. Mates that
   cannot be met are shown in red and nothing is forced.
-- Undo steps back through added parts and mates. Parts are read from their
-  files when the assembly opens; edit a part in its own tab, save it, and
-  reopen the assembly to see the change.
-
-Not there yet: dragging parts by hand, picking corners as points, editing a
-mate's value after making it, an interference check, and the assistant
-working in assemblies.
+- Undo steps back through added parts, mates and drags. Parts are read from
+  their files; edit a part in its own tab and save it, and open assemblies
+  that use it show the change.
 
 ## The file
 
@@ -135,8 +140,12 @@ and where, which is what catches that.
 The exploded view pulls the parts apart to show how the assembly goes together.
 Each part leaves the one it is mated to along the mate between them: off the
 face it sits on, or out along a shared axis, and parts further down the chain
-go further. It is a way of looking, with a slider and a button that plays it;
-nothing in the file changes.
+go further. A slider and a button that plays it are on the Assembly tab.
+
+While it is shown apart, **drag any part** to put it where it reads best.
+What is mated to it goes along. That placing is kept in the assembly's file
+(`explode`: for each part, how much further it goes when fully apart) and
+**Auto** forgets it. The assembled positions are never changed by it.
 
 ### For agents
 
