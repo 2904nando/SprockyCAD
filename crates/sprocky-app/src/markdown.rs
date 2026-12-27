@@ -1,6 +1,6 @@
 //! Just enough Markdown for an assistant's replies: paragraphs, headings,
-//! bullet and numbered lists, code blocks, and **bold**, *italic* and `code`
-//! within a line.
+//! bullet and numbered lists, tables, code blocks, and **bold**, *italic* and
+//! `code` within a line.
 
 use crate::theme;
 use eframe::egui::{self, text::LayoutJob, Color32, FontFamily, FontId, RichText, Stroke, TextFormat};
@@ -86,6 +86,8 @@ pub enum Line<'a> {
     Bullet(usize, String, &'a str),
     Fence,
     Rule,
+    /// A row of a table: its cells. `None` for the line of dashes under the heading row.
+    Row(Option<Vec<&'a str>>),
     Text(&'a str),
 }
 
@@ -100,6 +102,13 @@ pub fn classify(raw: &str) -> Line<'_> {
     }
     if trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-' || c == ' ') && trimmed.matches('-').count() >= 3 {
         return Line::Rule;
+    }
+    // A table row is fenced by bars: | a | b |
+    if trimmed.starts_with('|') && trimmed.trim_end().len() > 1 && trimmed.trim_end().ends_with('|') {
+        let inside = trimmed.trim_end();
+        let cells: Vec<&str> = inside[1..inside.len() - 1].split('|').map(str::trim).collect();
+        let dashes = cells.iter().all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')) && c.contains('-'));
+        return Line::Row(if dashes { None } else { Some(cells) });
     }
     let hashes = trimmed.chars().take_while(|c| *c == '#').count();
     if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
@@ -136,6 +145,45 @@ pub fn show(ui: &mut egui::Ui, text: &str) {
         });
         ui.add_space(5.0);
     };
+    // The rows of a table being gathered, and whether its first row is a heading.
+    let mut table: (Vec<Vec<&str>>, bool) = (vec![], false);
+    let end_table = |ui: &mut egui::Ui, table: &mut (Vec<Vec<&str>>, bool)| {
+        let (rows, headed) = std::mem::take(table);
+        let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if columns == 0 {
+            return;
+        }
+        egui::Frame::new().stroke(Stroke::new(1.0, theme::border())).corner_radius(theme::RADIUS).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            let whole = ui.available_width();
+            // Columns share the width by how much they hold, within limits, so a column of numbers stays narrow.
+            let weight: Vec<f32> = (0..columns).map(|c| rows.iter().filter_map(|r| r.get(c)).map(|cell| cell.chars().count()).max().unwrap_or(1).clamp(4, 40) as f32).collect();
+            let total: f32 = weight.iter().sum();
+            for (r, row) in rows.iter().enumerate() {
+                let heading = headed && r == 0;
+                let top = ui.cursor().top();
+                // The heading's band goes under its words, and is only known once they are laid out.
+                let under = ui.painter().add(egui::Shape::Noop);
+                let done = ui.horizontal_top(|ui| {
+                    for (c, share) in weight.iter().enumerate() {
+                        let width = whole * share / total;
+                        ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.set_width(width);
+                            egui::Frame::new().inner_margin(egui::Margin::symmetric(7, 4)).show(ui, |ui| line(ui, row.get(c).copied().unwrap_or(""), 12.5, heading));
+                        });
+                    }
+                });
+                let band = egui::Rect::from_min_max(egui::pos2(done.response.rect.left(), top), egui::pos2(done.response.rect.left() + whole, done.response.rect.bottom()));
+                if heading {
+                    ui.painter().set(under, egui::Shape::rect_filled(band, 0.0, theme::hover().gamma_multiply(0.6)));
+                }
+                if r + 1 < rows.len() {
+                    ui.painter().hline(band.x_range(), band.bottom(), Stroke::new(1.0, theme::border()));
+                }
+            }
+        });
+        ui.add_space(6.0);
+    };
     for raw in text.lines() {
         if let Some(lines) = &mut code {
             if classify(raw) == Line::Fence {
@@ -147,8 +195,20 @@ pub fn show(ui: &mut egui::Ui, text: &str) {
             continue;
         }
         match classify(raw) {
-            Line::Text(t) => paragraph.push(t),
+            Line::Row(cells) => {
+                end_paragraph(ui, &mut paragraph);
+                match cells {
+                    Some(cells) => table.0.push(cells),
+                    // The line of dashes says the row above it is the heading.
+                    None => table.1 = table.0.len() == 1,
+                }
+            }
+            Line::Text(t) => {
+                end_table(ui, &mut table);
+                paragraph.push(t)
+            }
             other => {
+                end_table(ui, &mut table);
                 end_paragraph(ui, &mut paragraph);
                 match other {
                     Line::Fence => code = Some(vec![]),
@@ -175,6 +235,7 @@ pub fn show(ui: &mut egui::Ui, text: &str) {
         }
     }
     end_paragraph(ui, &mut paragraph);
+    end_table(ui, &mut table);
     // A reply still streaming may have an open code block: show what there is.
     if let Some(lines) = code {
         code_block(ui, &lines);
@@ -212,5 +273,10 @@ mod tests {
         assert_eq!(classify(""), Line::Blank);
         assert_eq!(classify("#hashtag and 60 mm."), Line::Text("#hashtag and 60 mm."));
         assert_eq!(classify("**Bold start** of a line"), Line::Text("**Bold start** of a line"));
+        // Tables: rows between bars, and the line of dashes under the heading.
+        assert_eq!(classify("| Part | Teeth |"), Line::Row(Some(vec!["Part", "Teeth"])));
+        assert_eq!(classify("|---|:--:|"), Line::Row(None));
+        assert_eq!(classify("| a || c |"), Line::Row(Some(vec!["a", "", "c"])));
+        assert_eq!(classify("|x| is the absolute value"), Line::Text("|x| is the absolute value"));
     }
 }

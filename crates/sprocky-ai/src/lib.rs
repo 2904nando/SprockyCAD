@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod provider;
 pub mod secrets;
 pub mod tools;
+pub mod web;
 
 pub use tools::{Host, ToolResult};
 

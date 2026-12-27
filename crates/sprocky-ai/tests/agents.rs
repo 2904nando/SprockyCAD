@@ -233,6 +233,7 @@ fn anthropic_turn_streams_text_runs_tools_and_carries_notes() {
     let outcome = provider::run(turn(Kind::Anthropic, &url, true), &mut host, &notes, &AtomicBool::new(false), &mut |e| match e {
         Event::Text(t) => said.push_str(&t),
         Event::NoteDelivered(n) => delivered.push(n),
+        Event::Reading(_) => {}
     })
     .unwrap();
 
@@ -370,4 +371,26 @@ fn claude_code_is_started_with_only_the_part_tools_and_its_stream_is_read() {
     assert_eq!(after("--tools"), "WebSearch,WebFetch");
     assert!(after("--allowedTools").ends_with(",WebSearch,WebFetch"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn research_gives_api_providers_the_web_only_when_it_is_on() {
+    use sprocky_ai::provider::{anthropic_body, openai_body};
+    let names = |body: &serde_json::Value| body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().or(t["function"]["name"].as_str()).or(t["type"].as_str()).unwrap_or_default().to_string()).collect::<Vec<_>>();
+    // Off: no way to the web is offered at all.
+    let mut t = turn(Kind::Anthropic, "https://api.anthropic.com", false);
+    let off = anthropic_body(&t, &t.history);
+    assert!(!names(&off).iter().any(|n| n.contains("web")) && !off["system"].as_str().unwrap().contains("Research is on"));
+    // On, with Claude: Anthropic searches, and the app reads pages.
+    t.research = true;
+    let on = anthropic_body(&t, &t.history);
+    assert!(on["tools"].as_array().unwrap().iter().any(|tool| tool["type"] == "web_search_20250305" && tool["max_uses"] == 5));
+    assert!(names(&on).contains(&"read_web_page".to_string()) && on["system"].as_str().unwrap().contains("Research is on"));
+    // An OpenAI-style provider reads pages; only OpenRouter can also search.
+    let mut t = turn(Kind::OpenAi, "https://api.deepseek.com/v1", false);
+    t.research = true;
+    let plain = openai_body(&t, &t.history);
+    assert!(names(&plain).contains(&"read_web_page".to_string()) && !names(&plain).iter().any(|n| n.contains("search")));
+    t.provider.base_url = "https://openrouter.ai/api/v1".into();
+    assert!(names(&openai_body(&t, &t.history)).contains(&"openrouter:web_search".to_string()));
 }

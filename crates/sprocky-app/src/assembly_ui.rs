@@ -285,12 +285,24 @@ fn conjugate(q: assembly::Quat) -> assembly::Quat {
     [q[0], -q[1], -q[2], -q[3]]
 }
 
+/// A point in the assembly, in a part's own coordinates.
+fn to_local(instance: &Instance, at: V3) -> V3 {
+    assembly::rotate(conjugate(instance.rotation), [at[0] - instance.position[0], at[1] - instance.position[1], at[2] - instance.position[2]])
+}
+
 fn v3(v: Vec3) -> V3 {
     [v.x as f64, v.y as f64, v.z as f64]
 }
 
 /// The kinds of mate that make sense between two picks, best guess first.
 fn offers(a: &Pick, b: &Pick) -> Vec<(&'static str, MateKind)> {
+    // A corner joins anything by lying on it, or by a distance from it.
+    match (&a.place, &b.place) {
+        (Place::Point { .. }, Place::Point { .. }) => return vec![("Corner on corner", MateKind::Coincident { flip: false }), ("Distance apart", MateKind::Distance { value: 10.0 })],
+        (Place::Point { .. }, Place::Axis { .. }) | (Place::Axis { .. }, Place::Point { .. }) => return vec![("Corner on the edge", MateKind::Coincident { flip: false })],
+        (Place::Point { .. }, Place::Plane { .. }) | (Place::Plane { .. }, Place::Point { .. }) => return vec![("Corner on the face", MateKind::Coincident { flip: false }), ("Distance apart", MateKind::Distance { value: 10.0 })],
+        _ => {}
+    }
     let flat = |p: &Pick| matches!(p.place, Place::Plane { .. });
     match (flat(a), flat(b)) {
         (true, true) => vec![
@@ -513,6 +525,26 @@ impl AssemblyDoc {
     }
 
     /// A part file was saved: read it again wherever this assembly uses it. Returns whether it does.
+    /// A file of the project was renamed or moved: name the parts by where they now are. `own` is this assembly's
+    /// own file, if it has one. Returns whether anything here changed.
+    pub fn file_renamed(&mut self, own: Option<&Path>, from: &Path, to: &Path) -> bool {
+        let tidy = crate::project::tidy;
+        // If it is this assembly that moved, its parts are named from its new folder.
+        let folder = if own.is_some_and(|own| tidy(own) == tidy(to)) { to.parent().map(Path::to_path_buf).unwrap_or_default() } else { self.folder.clone() };
+        let mut changed = folder != self.folder;
+        for part in &mut self.assembly.parts {
+            let target = tidy(&self.folder.join(&part.file));
+            let target = if target == tidy(from) { to.to_path_buf() } else { target };
+            let now = crate::project::relative(&folder, &target);
+            if now != part.file {
+                part.file = now;
+                changed = true;
+            }
+        }
+        self.folder = folder;
+        changed
+    }
+
     pub fn part_saved(&mut self, file: &Path) -> bool {
         let mut used = false;
         for (part, loaded) in self.assembly.parts.iter().zip(&mut self.loaded) {
@@ -574,6 +606,9 @@ impl AssemblyDoc {
         self.assembly.parts.remove(index);
         self.loaded.remove(index);
         self.assembly.mates.retain(|m| m.a.part != index && m.b.part != index);
+        if index < self.assembly.explode.len() {
+            self.assembly.explode.remove(index);
+        }
         match &mut self.assembly.drive {
             Some(drive) if drive.part == index => self.assembly.drive = None,
             Some(drive) if drive.part > index => drive.part -= 1,
@@ -623,9 +658,8 @@ impl AssemblyDoc {
         let shown = self.shown();
         let Some(instance) = shown.get(part) else { return };
         // From where it is shown back to the part's own coordinates.
-        let back = conjugate(instance.rotation);
-        let at = assembly::rotate(back, [at[0] - instance.position[0], at[1] - instance.position[1], at[2] - instance.position[2]]);
-        let direction = assembly::rotate(back, direction);
+        let at = to_local(instance, at);
+        let direction = assembly::rotate(conjugate(instance.rotation), direction);
         let (place, what) = if flat { (Place::Plane { at, normal: direction }, "a face") } else { (Place::Axis { at, direction }, if round { "a round edge" } else { "an edge" }) };
         let pick = Pick { part, place, round, label: format!("{what} of {}", instance.id) };
         match self.picks.as_slice() {
@@ -633,6 +667,63 @@ impl AssemblyDoc {
             [one] if one.part != part => self.picks.push(pick),
             _ => self.picks = vec![pick],
         }
+    }
+
+    /// A corner of a part was clicked: it stands for that point.
+    pub fn pick_corner(&mut self, edge: u32, at: Vec3) {
+        let Some(part) = self.part_of_edge(edge) else { return };
+        let shown = self.shown();
+        let Some(instance) = shown.get(part) else { return };
+        let pick = Pick { part, place: Place::Point { at: to_local(instance, v3(at)) }, round: false, label: format!("a corner of {}", instance.id) };
+        match self.picks.as_slice() {
+            [one] if one.part != part => self.picks.push(pick),
+            _ => self.picks = vec![pick],
+        }
+    }
+
+    /// Where the corners picked for a mate are shown, to mark them in the view.
+    pub fn picked_corners(&self) -> Vec<Vec3> {
+        let shown = self.shown();
+        self.picks.iter().filter_map(|p| if let Place::Point { at } = p.place { shown.get(p.part).map(|i| i.point(at)) } else { None }).map(|p| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)).collect()
+    }
+
+    /// Whether a part can be taken hold of and moved: any part while the assembly is shown apart, otherwise one that is not fixed.
+    pub fn can_drag(&self, part: usize) -> bool {
+        let anchored = self.assembly.parts.iter().any(|p| p.fixed);
+        self.assembly.parts.get(part).is_some_and(|p| self.explode > 0.0 || !(p.fixed || (!anchored && part == 0)))
+    }
+
+    /// Take hold of a part at a point in the view. Returns that point in the part's own coordinates, to drag it by.
+    pub fn drag_start(&mut self, part: usize, at: Vec3) -> Option<V3> {
+        if !self.can_drag(part) {
+            return None;
+        }
+        // One step back undoes the whole drag.
+        self.before_change();
+        self.shown().get(part).map(|instance| to_local(instance, v3(at)))
+    }
+
+    /// Pull the part held at `grab` towards `target`. Assembled, it moves as far as its mates allow and what is
+    /// mated to it follows. Shown apart, only where it is shown apart changes.
+    pub fn drag_to(&mut self, part: usize, grab: V3, target: Vec3) {
+        if self.explode > 0.0 {
+            let Some(now) = self.shown().get(part).map(|i| i.point(grab)) else { return };
+            if self.assembly.explode.len() != self.assembly.parts.len() {
+                self.assembly.explode = vec![[0.0; 3]; self.assembly.parts.len()];
+            }
+            let by = self.explode as f64;
+            let nudge = &mut self.assembly.explode[part];
+            *nudge = [nudge[0] + (target.x as f64 - now[0]) / by, nudge[1] + (target.y as f64 - now[1]) / by, nudge[2] + (target.z as f64 - now[2]) / by];
+        } else if assembly::drag(&mut self.assembly, part, grab, v3(target)) {
+            self.report = assembly::solve(&mut self.assembly);
+        }
+        self.pose_changed = true;
+    }
+
+    /// Which part each colour belongs to, for the list beside the view.
+    pub fn tint(index: usize) -> egui::Color32 {
+        let c = TINTS[index % TINTS.len()].0;
+        egui::Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8)
     }
 
     /// Notice what was just clicked in the view. `owner` says which part each flat face belongs to.
@@ -869,7 +960,10 @@ impl AssemblyDoc {
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 let broken = self.loaded.get(i).and_then(|l| l.error.clone());
-                let label = ui.label(RichText::new(format!("{}  {}", if broken.is_some() { icon::WARNING } else { icon::CUBE }, part.id)).color(if broken.is_some() { theme::bad() } else { theme::text() }));
+                // The part's colour in the view.
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.5, Self::tint(i));
+                let label = ui.label(RichText::new(format!("{}{}", if broken.is_some() { format!("{}  ", icon::WARNING) } else { String::new() }, part.id)).color(if broken.is_some() { theme::bad() } else { theme::text() }));
                 if let Some(why) = broken {
                     label.on_hover_text(format!("{}: {why}", part.file));
                 }
@@ -1054,11 +1148,17 @@ impl AssemblyDoc {
                 self.explode_to = None;
                 self.pose_changed = true;
             }
+            if self.assembly.explode.iter().any(|by| by.iter().any(|v| v.abs() > 1e-9)) && bar_button(ui, icon::ARROW_COUNTER_CLOCKWISE, Some("Auto"), false, true, None).on_hover_text("Forget where parts were dragged to in the exploded view, and place them by their mates again").clicked() {
+                self.before_change();
+                self.assembly.explode.clear();
+                changed = true;
+            }
             bar_rule(ui);
         }
         match self.picks.len() {
             0 if self.assembly.parts.len() < 2 => Self::bar_note(ui, "Add the parts that go together.", "The first one is fixed; the others are moved to it.", theme::muted()),
-            0 => Self::bar_note(ui, "To join two parts, click a face or edge on each.", "Round edges stand for the centre of a hole or shaft.", theme::muted()),
+            0 if self.explode > 0.0 => Self::bar_note(ui, "Drag a part to place it in the exploded view.", "What is mated to it goes along. Auto puts them back.", theme::muted()),
+            0 => Self::bar_note(ui, "To join two parts, click a face, edge or corner on each.", "Round edges stand for the centre of a hole or shaft. Drag a part to move it.", theme::muted()),
             1 => Self::bar_note(ui, &self.picked(), "Now click a face or edge on another part.", theme::text()),
             _ => Self::bar_note(ui, &self.picked(), "Choose how to join them. Esc clears.", theme::text()),
         }
@@ -1269,6 +1369,46 @@ mod tests {
             doc.tick(0.1);
         }
         assert_eq!(doc.explode, 0.0);
+        // Dragged in the view, the pin goes where it is pulled (nothing holds it now), and one undo puts it back.
+        doc.explode = 0.0;
+        let before = doc.assembly.parts[1].position;
+        assert!(doc.can_drag(1) && !doc.can_drag(0), "the plate is fixed");
+        let grab = doc.drag_start(1, Vec3::new(before[0] as f32, before[1] as f32, before[2] as f32)).unwrap();
+        doc.drag_to(1, grab, Vec3::new(before[0] as f32 + 7.0, before[1] as f32, before[2] as f32 + 3.0));
+        let after = doc.assembly.parts[1].position;
+        assert!((after[0] - before[0] - 7.0).abs() < 1e-4 && (after[2] - before[2] - 3.0).abs() < 1e-4, "{after:?}");
+        doc.undo();
+        assert_eq!(doc.assembly.parts[1].position, before);
+        // Shown apart, dragging changes only where it is shown apart: any part, the fixed one included.
+        doc.explode = 0.5;
+        assert!(doc.can_drag(0));
+        let shown = doc.shown()[1].position;
+        let grab = doc.drag_start(1, Vec3::new(shown[0] as f32, shown[1] as f32, shown[2] as f32)).unwrap();
+        doc.drag_to(1, grab, Vec3::new(shown[0] as f32, shown[1] as f32 + 10.0, shown[2] as f32));
+        assert_eq!(doc.assembly.parts[1].position, before, "the part itself has not moved");
+        assert!((doc.shown()[1].position[1] - shown[1] - 10.0).abs() < 1e-4);
+        assert!((doc.assembly.explode[1][1] - 20.0).abs() < 1e-4, "kept as how far it goes when fully apart");
+        doc.explode = 0.0;
+
+        // A corner of the plate and the rim of the pin: the corner can sit on the pin's axis.
+        let (mesh, owner) = doc.merged();
+        let (faces, edges) = (crate::faces::FaceMap::build_with(mesh.as_ref().unwrap(), &owner), crate::faces::EdgeMap::build(mesh.as_ref().unwrap()));
+        let corners = edges.corners();
+        assert_eq!(corners.iter().filter(|c| doc.part_of_edge(c.1) == Some(0)).count(), 8, "a plate has eight corners; holes and the pin have none");
+        let (at, edge) = *corners.iter().find(|c| c.0.distance(Vec3::new(60.0, 40.0, 10.0)) < 1e-3).expect("the far top corner");
+        doc.follow_selection(&faces, &edges, None, &[]);
+        doc.pick_corner(edge, at);
+        assert!(matches!(doc.picks[0].place, Place::Point { at } if (at[0] - 60.0).abs() < 1e-4 && (at[2] - 10.0).abs() < 1e-4));
+        assert_eq!(doc.picked_corners().len(), 1);
+        let rim = edges.find([before[0] + 4.0, before[1], before[2]]).expect("the foot of the pin");
+        doc.follow_selection(&faces, &edges, None, &[rim]);
+        assert_eq!(offers(&doc.picks[0], &doc.picks[1])[0].0, "Corner on the edge");
+        assert!(doc.join(&|k| matches!(k, MateKind::Coincident { flip: false })));
+        let pin = &doc.assembly.parts[1];
+        let foot = pin.point([0.0, 0.0, 0.0]);
+        assert!(doc.report.solved && (foot[0] - 60.0).abs() < 1e-4 && (foot[1] - 40.0).abs() < 1e-4, "the pin's axis now passes through that corner: {foot:?}");
+        doc.undo();
+
         // A gear mate is made the same way as any other, and removing the driven part removes the drive.
         doc.agent(&json!({"mates": [{"id": "mesh", "type": "gear", "ratio": -0.5, "a": {"part": "plate", "place": hole}, "b": {"part": "pin", "place": shaft}}]})).unwrap();
         assert!(matches!(doc.assembly.mates.last().unwrap().kind, MateKind::Gear { ratio } if ratio == -0.5));

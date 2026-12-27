@@ -28,6 +28,10 @@ pub struct Assembly {
     /// How the mechanism is set in motion, if it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive: Option<Drive>,
+    /// Where parts were moved to by hand in the exploded view: for each part, how much further it goes when
+    /// fully apart, on top of where the mates send it. Empty, or one entry per part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explode: Vec<V3>,
 }
 
 /// What sets a mechanism in motion: one part turned about an axis, or slid along it.
@@ -619,6 +623,90 @@ pub fn advance(assembly: &mut Assembly, drive: &Drive, amount: f64) -> Moved {
     Moved { reached: amount, blocked: None }
 }
 
+/// Pull a part by a point on it (`grab`, in the part's own coordinates) towards `target`, as far as its mates
+/// allow, and let whatever is mated to it follow. A part held on a pin swings round it; one in a slot slides;
+/// gears turn each other. Returns whether anything moved.
+pub fn drag(assembly: &mut Assembly, part: usize, grab: V3, target: V3) -> bool {
+    let free = free_parts(assembly);
+    if !free.contains(&part) {
+        return false;
+    }
+    let n = free.len() * 6;
+    let start = assembly.parts.clone();
+    let step = Step { from: &start, drive: None };
+    let mut moved = false;
+    for _ in 0..6 {
+        let parts = assembly.parts.clone();
+        let held = parts[part].point(grab);
+        let want = sub(target, held);
+        if dot(want, want).sqrt() < 1e-6 {
+            break;
+        }
+        // How the grabbed point moves with each way the free parts can be nudged.
+        let small = 1e-6;
+        let mut x = vec![0.0; n];
+        let mut pull = vec![0.0; 3 * n];
+        for col in 0..n {
+            x[col] = small;
+            let at = nudged(&parts, &free, &x)[part].point(grab);
+            for k in 0..3 {
+                pull[k * n + col] = (at[k] - held[k]) / small;
+            }
+            x[col] = 0.0;
+        }
+        // Take out of each of those the part the mates forbid: what is left moves the point without breaking a mate.
+        let r = all_residuals(assembly, &parts, Some(&step));
+        let m = r.len();
+        if m > 0 {
+            let j = jacobian(assembly, &parts, &free, &r, Some(&step));
+            for k in 0..3 {
+                let row: Vec<f64> = pull[k * n..(k + 1) * n].to_vec();
+                let mut jjt = vec![0.0; m * m];
+                for a in 0..m {
+                    for b in 0..m {
+                        jjt[a * m + b] = (0..n).map(|c| j[a * n + c] * j[b * n + c]).sum::<f64>() + if a == b { 1e-9 } else { 0.0 };
+                    }
+                }
+                let mut y: Vec<f64> = (0..m).map(|a| (0..n).map(|c| j[a * n + c] * row[c]).sum()).collect();
+                if !solve_square(&mut jjt, &mut y, m) {
+                    return moved;
+                }
+                for c in 0..n {
+                    pull[k * n + c] = row[c] - (0..m).map(|a| j[a * n + c] * y[a]).sum::<f64>();
+                }
+            }
+        }
+        // The smallest allowed move that takes the point where it is wanted, or as near as it can go.
+        let mut aat = [0.0; 9];
+        for a in 0..3 {
+            for b in 0..3 {
+                aat[a * 3 + b] = (0..n).map(|c| pull[a * n + c] * pull[b * n + c]).sum::<f64>() + if a == b { 1e-4 } else { 0.0 };
+            }
+        }
+        let mut y = want.to_vec();
+        if !solve_square(&mut aat, &mut y, 3) {
+            break;
+        }
+        let mut x: Vec<f64> = (0..n).map(|c| (0..3).map(|k| pull[k * n + c] * y[k]).sum()).collect();
+        // Swing round a little at a time: a straight step along a curve drifts off it.
+        let turn = x.chunks(6).fold(0.0f64, |a, s| a.max(s[3].abs()).max(s[4].abs()).max(s[5].abs()));
+        if turn > ARM * 0.15 {
+            x.iter_mut().for_each(|v| *v *= ARM * 0.15 / turn);
+        }
+        if x.iter().all(|v| v.abs() < 1e-9) {
+            break;
+        }
+        // Tidy what a straight step leaves over, so the mates hold exactly; if they cannot, stay put.
+        let (settled, left) = settle(assembly, nudged(&parts, &free, &x), &free, Some(&step));
+        if norm(&left) > 1e-5 {
+            break;
+        }
+        assembly.parts = settled;
+        moved = true;
+    }
+    moved
+}
+
 /// How far each part moves when the assembly is pulled apart to show how it goes together: 0 is assembled,
 /// 1 fully apart. Each part leaves the one it is mated to along the mate between them (out of a hole, off
 /// a face), and parts further down the chain go further. `boxes` are the parts' extents in their own coordinates.
@@ -628,6 +716,8 @@ pub fn exploded(assembly: &Assembly, boxes: &[(V3, V3)], amount: f64) -> Vec<V3>
     if count == 0 || amount == 0.0 {
         return offset;
     }
+    // What was set by hand comes on top, and whatever is mated to a part moved by hand goes with it.
+    let by_hand = |i: usize| scale(assembly.explode.get(i).copied().unwrap_or([0.0; 3]), amount);
     let corners = |i: usize| -> Vec<V3> {
         let (low, high) = boxes.get(i).copied().unwrap_or(([-10.0; 3], [10.0; 3]));
         (0..8).map(|k| assembly.parts[i].point([if k & 1 == 0 { low[0] } else { high[0] }, if k & 2 == 0 { low[1] } else { high[1] }, if k & 4 == 0 { low[2] } else { high[2] }])).collect()
@@ -640,6 +730,9 @@ pub fn exploded(assembly: &Assembly, boxes: &[(V3, V3)], amount: f64) -> Vec<V3>
     };
     let anchored = assembly.parts.iter().any(|p| p.fixed);
     let mut placed: Vec<bool> = assembly.parts.iter().enumerate().map(|(i, p)| p.fixed || (!anchored && i == 0)).collect();
+    for i in (0..count).filter(|i| placed[*i]) {
+        offset[i] = by_hand(i);
+    }
     let mut depth = vec![0usize; count];
     let overall = scale((0..count).fold([0.0; 3], |sum, i| add(sum, middle(i))), 1.0 / count as f64);
     // The way a part leaves the one it is mated to, and how telling the mate is: a part seated on a face lifts
@@ -677,7 +770,7 @@ pub fn exploded(assembly: &Assembly, boxes: &[(V3, V3)], amount: f64) -> Vec<V3>
             }
         }
         if let Some((_, parent, child, way)) = best {
-            offset[child] = add(offset[parent], scale(way, amount * 1.5 * (reach(parent, way) + reach(child, way))));
+            offset[child] = add(add(offset[parent], scale(way, amount * 1.5 * (reach(parent, way) + reach(child, way)))), by_hand(child));
             depth[child] = depth[parent] + 1;
             placed[child] = true;
             continue;
@@ -685,7 +778,7 @@ pub fn exploded(assembly: &Assembly, boxes: &[(V3, V3)], amount: f64) -> Vec<V3>
         // Parts mated to nothing reached so far move straight out from the middle, and anything mated to them follows.
         let Some(loose) = (0..count).find(|i| !placed[*i]) else { break };
         let way = unit(sub(middle(loose), overall));
-        offset[loose] = scale(way, amount * 1.5 * reach(loose, way));
+        offset[loose] = add(scale(way, amount * 1.5 * reach(loose, way)), by_hand(loose));
         placed[loose] = true;
     }
     offset
@@ -715,6 +808,7 @@ mod tests {
         // The pin: its axis along its own x, its shoulder a face at x = 0 looking along -x.
         let mut assembly = Assembly {
             drive: None,
+            explode: vec![],
             parts: vec![part("plate", true, [0.0; 3]), part("pin", false, [80.0, -30.0, 40.0])],
             mates: vec![
                 mate("in the hole", MateKind::Concentric, (0, Place::Axis { at: [20.0, 15.0, 0.0], direction: Z }), (1, Place::Axis { at: [0.0; 3], direction: X })),
@@ -739,7 +833,7 @@ mod tests {
     #[test]
     fn points_edges_and_distances() {
         // A block hung from a corner: point to point leaves it free to turn every way.
-        let mut assembly = Assembly { drive: None, parts: vec![part("a", true, [0.0; 3]), part("b", false, [5.0, 5.0, 5.0])], mates: vec![mate("corner", MateKind::Coincident { flip: false }, (0, Place::Point { at: [10.0, 0.0, 0.0] }), (1, Place::Point { at: [0.0, 0.0, 2.0] }))] };
+        let mut assembly = Assembly { drive: None, explode: vec![], parts: vec![part("a", true, [0.0; 3]), part("b", false, [5.0, 5.0, 5.0])], mates: vec![mate("corner", MateKind::Coincident { flip: false }, (0, Place::Point { at: [10.0, 0.0, 0.0] }), (1, Place::Point { at: [0.0, 0.0, 2.0] }))] };
         let report = solve(&mut assembly);
         assert!(report.solved && report.freedom == 3, "{report:?}");
         assert!(close(assembly.parts[1].point([0.0, 0.0, 2.0]), [10.0, 0.0, 0.0]));
@@ -747,6 +841,7 @@ mod tests {
         // Edge on edge, then a point 25 mm from a face: it can still turn about the edge... but not slide.
         let mut assembly = Assembly {
             drive: None,
+            explode: vec![],
             parts: vec![part("a", true, [0.0; 3]), part("b", false, [3.0, -7.0, 11.0])],
             mates: vec![
                 mate("edge on edge", MateKind::Coincident { flip: false }, (0, Place::Axis { at: [0.0; 3], direction: X }), (1, Place::Axis { at: [0.0, 4.0, 0.0], direction: Y })),
@@ -761,6 +856,7 @@ mod tests {
         // Two faces held 12 apart and a 30 degree angle between two edges.
         let mut assembly = Assembly {
             drive: None,
+            explode: vec![],
             parts: vec![part("a", true, [0.0; 3]), part("b", false, [0.0, 0.0, 40.0])],
             mates: vec![
                 mate("gap", MateKind::Distance { value: 12.0 }, (0, Place::Plane { at: [0.0, 0.0, 10.0], normal: Z }), (1, Place::Plane { at: [0.0; 3], normal: [0.0, 0.0, -1.0] })),
@@ -778,13 +874,14 @@ mod tests {
         // The same two faces asked to be both touching and 5 apart.
         let touching = (0, Place::Plane { at: [0.0; 3], normal: Z });
         let other = (1, Place::Plane { at: [0.0; 3], normal: [0.0, 0.0, -1.0] });
-        let mut assembly = Assembly { drive: None, parts: vec![part("a", true, [0.0; 3]), part("b", false, [0.0, 0.0, 9.0])], mates: vec![mate("touch", MateKind::Coincident { flip: false }, touching, other), mate("apart", MateKind::Distance { value: 5.0 }, touching, other)] };
+        let mut assembly = Assembly { drive: None, explode: vec![], parts: vec![part("a", true, [0.0; 3]), part("b", false, [0.0, 0.0, 9.0])], mates: vec![mate("touch", MateKind::Coincident { flip: false }, touching, other), mate("apart", MateKind::Distance { value: 5.0 }, touching, other)] };
         let report = solve(&mut assembly);
         assert!(!report.solved && !report.unmet.is_empty(), "{report:?}");
 
         // A mate that makes no sense for its places, and one naming a part that is not there.
         let mut assembly = Assembly {
             drive: None,
+            explode: vec![],
             parts: vec![part("a", true, [0.0; 3]), part("b", false, [0.0; 3])],
             mates: vec![mate("odd", MateKind::Concentric, (0, Place::Point { at: [0.0; 3] }), (1, Place::Point { at: [0.0; 3] })), mate("lost", MateKind::Parallel, (0, Place::Axis { at: [0.0; 3], direction: X }), (7, Place::Axis { at: [0.0; 3], direction: X }))],
         };
@@ -841,6 +938,45 @@ mod tests {
         let d = assembly.parts[small].direction(X);
         assert!((d[0] + 1.0).abs() < 1e-6 && d[1].abs() < 1e-6, "the small one has gone on to 180° (90 + 90 + six whole turns): {d:?}");
         assert!(solve(&mut assembly).solved);
+    }
+
+    #[test]
+    fn a_part_is_dragged_as_far_as_its_mates_allow() {
+        // A loose part goes where it is pulled.
+        let mut assembly = Assembly { parts: vec![part("base", true, [0.0; 3]), part("loose", false, [50.0, 0.0, 0.0])], ..Default::default() };
+        assert!(drag(&mut assembly, 1, [0.0; 3], [60.0, 5.0, -3.0]));
+        assert!(close(assembly.parts[1].position, [60.0, 5.0, -3.0]), "{:?}", assembly.parts[1].position);
+        assert!(close(assembly.parts[1].direction(X), X), "pulled by its middle, it does not turn");
+        // The fixed part does not move.
+        assert!(!drag(&mut assembly, 0, [0.0; 3], [5.0, 0.0, 0.0]) && close(assembly.parts[0].position, [0.0; 3]));
+
+        // An arm on a pin, pulled by its tip, swings round the pin and stays on it.
+        let mut assembly = Assembly { parts: vec![part("base", true, [0.0; 3])], ..Default::default() };
+        let arm = hinged(&mut assembly, "arm", [0.0; 3]);
+        solve(&mut assembly);
+        let tip = [40.0, 0.0, 0.0];
+        assert!(drag(&mut assembly, arm, tip, [0.0, 40.0, 0.0]));
+        assert!(close(assembly.parts[arm].position, [0.0; 3]), "{:?}", assembly.parts[arm].position);
+        let now = assembly.parts[arm].point(tip);
+        assert!((now[0].powi(2) + now[1].powi(2)).sqrt() > 39.99 && now[1] > 20.0 && now[2].abs() < 1e-6, "the tip went round towards where it was pulled: {now:?}");
+        // Pulled straight away from the pin it cannot follow, and the mates still hold.
+        let before = assembly.parts[arm].point(tip);
+        drag(&mut assembly, arm, tip, scale(before, 2.0));
+        assert!(close(assembly.parts[arm].point(tip), before));
+        assert!(solve(&mut assembly).solved);
+
+        // In mesh, dragging one gear turns the other.
+        let mut assembly = Assembly { parts: vec![part("base", true, [0.0; 3])], ..Default::default() };
+        let (small, large) = (hinged(&mut assembly, "small", [0.0; 3]), hinged(&mut assembly, "large", [30.0, 0.0, 0.0]));
+        assembly.mates.push(mate("mesh", MateKind::Gear { ratio: -0.5 }, (small, axis([0.0; 3], Z)), (large, axis([0.0; 3], Z))));
+        solve(&mut assembly);
+        for k in 1..=9 {
+            let a = (k as f64 * 10.0).to_radians();
+            drag(&mut assembly, small, [10.0, 0.0, 0.0], [10.0 * a.cos(), 10.0 * a.sin(), 0.0]);
+        }
+        assert!(close(assembly.parts[small].direction(X), Y), "{:?}", assembly.parts[small].direction(X));
+        let d = assembly.parts[large].direction(X);
+        assert!((d[0] - 45f64.to_radians().cos()).abs() < 1e-4 && (d[1] + 45f64.to_radians().sin()).abs() < 1e-4, "{d:?}");
     }
 
     #[test]
@@ -942,6 +1078,7 @@ mod tests {
         // A plate (10 thick, top at z = 10), a pin down through a hole in it, and a washer under the pin's head.
         let assembly = Assembly {
             drive: None,
+            explode: vec![],
             parts: vec![part("plate", true, [0.0; 3]), part("washer", false, [20.0, 15.0, 10.0]), part("pin", false, [20.0, 15.0, 12.0]), part("spare", false, [200.0, 0.0, 0.0])],
             mates: vec![
                 mate("washer on plate", MateKind::Coincident { flip: false }, (0, plane([0.0, 0.0, 10.0], Z)), (1, plane([0.0; 3], [0.0, 0.0, -1.0]))),
@@ -960,5 +1097,13 @@ mod tests {
         assert!(apart[3][0] > 1.0);
         // Halfway is half as far.
         assert!((exploded(&assembly, &boxes, 0.5)[2][2] - apart[2][2] / 2.0).abs() < 1e-9);
+        // A part moved by hand goes that much further, and what is mated to it goes with it.
+        let mut adjusted = assembly.clone();
+        adjusted.explode = vec![[0.0; 3], [12.0, 0.0, 0.0], [0.0; 3], [0.0; 3]];
+        let moved = exploded(&adjusted, &boxes, 1.0);
+        assert!((moved[1][0] - 12.0).abs() < 1e-9 && (moved[1][2] - apart[1][2]).abs() < 1e-9);
+        assert!((moved[2][0] - 12.0).abs() < 1e-9 && (moved[2][2] - apart[2][2]).abs() < 1e-9, "the pin follows its washer");
+        assert_eq!(moved[3], apart[3]);
+        assert!(serde_json::to_string(&adjusted).unwrap().contains(r#""explode":[[0.0,0.0,0.0],[12.0,0.0,0.0]"#) && !serde_json::to_string(&assembly).unwrap().contains("explode"));
     }
 }

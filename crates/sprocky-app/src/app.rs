@@ -440,6 +440,12 @@ pub struct App {
     assembly: Option<crate::assembly_ui::AssemblyDoc>,
     /// The assembly was drawn in a new pose without making its faces and edges pickable there yet.
     pose_stale: bool,
+    /// In an assembly, which part each triangle of the mesh on screen belongs to.
+    tri_owner: Vec<u32>,
+    /// A part being dragged in the view: which, the point it is held by (in its own coordinates), and where that point was taken hold of.
+    dragging_part: Option<(usize, [f64; 3], Vec3)>,
+    /// The corner of a part under the pointer, and an edge that ends there.
+    hover_corner: Option<(Vec3, u32)>,
     /// The open tabs are shown side by side.
     split: bool,
     /// The view is cut open by a plane.
@@ -553,6 +559,9 @@ impl App {
             next_doc: 1,
             assembly: None,
             pose_stale: false,
+            tri_owner: vec![],
+            dragging_part: None,
+            hover_corner: None,
             split: false,
             section: None,
             agent_acting: false,
@@ -587,9 +596,10 @@ impl App {
     /// Draw the assembly's parts where they now are, while they are moving: quicker than making them pickable each frame.
     fn pose_assembly(&mut self) {
         let Some(doc) = &mut self.assembly else { return };
-        let (mesh, _) = doc.merged();
+        let (mesh, owner) = doc.merged();
         if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
-            scene.set_mesh(&render.device, mesh.as_ref(), &self.faces.triangle_face, &[]);
+            let tints: Vec<u8> = owner.iter().map(|o| 3 + (*o % 8) as u8).collect();
+            scene.set_mesh(&render.device, mesh.as_ref(), &self.faces.triangle_face, &tints);
             self.camera.scene = scene.bounds.unwrap_or((Vec3::ZERO, 100.0));
         }
         self.hover_face = None;
@@ -613,9 +623,12 @@ impl App {
         self.hover_edge = None;
         self.selected_edges.clear();
         if let (Some(scene), Some(render)) = (&mut self.scene, &self.render) {
-            scene.set_mesh(&render.device, mesh.as_ref(), &self.faces.triangle_face, &[]);
+            // Each part in its own colour.
+            let tints: Vec<u8> = owner.iter().map(|o| 3 + (*o % 8) as u8).collect();
+            scene.set_mesh(&render.device, mesh.as_ref(), &self.faces.triangle_face, &tints);
             self.camera.scene = scene.bounds.unwrap_or((Vec3::ZERO, 100.0));
         }
+        self.tri_owner = owner;
         self.last_mesh = mesh;
         self.scene_dirty = true;
     }
@@ -700,9 +713,8 @@ impl App {
             return Ok(format!("“{}” is on screen.", facts[index].0));
         }
         let folder = self.chat.project.clone().filter(|f| !f.as_os_str().is_empty()).ok_or("There is no project folder, and no tab of that name.")?;
-        let file = [format!("{wanted}.sprocky.json"), format!("{wanted}.assembly.json")].into_iter().map(|f| folder.join(f)).find(|p| p.exists());
-        let Some(file) = file else {
-            let have: Vec<String> = std::fs::read_dir(&folder).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(".json")).map(|n| tab_title(&Some(PathBuf::from(n)))).collect();
+        let Some(file) = crate::project::find(&folder, wanted) else {
+            let have: Vec<String> = crate::project::files(&folder).iter().map(|f| crate::project::name_of(&folder, f)).map(|n| tab_title(&Some(PathBuf::from(n)))).collect();
             return Err(format!("There is no part or assembly called “{wanted}”. The project has: {}.", have.join(", ")));
         };
         self.open_path(file.clone());
@@ -711,6 +723,33 @@ impl App {
         } else {
             Err(format!("“{wanted}” could not be opened."))
         }
+    }
+
+    /// Rename a part or assembly of the project, or move it into a folder of it, and keep everything that is
+    /// open pointing at it: tabs, and the assemblies that use it.
+    fn rename_file(&mut self, from: &str, to: &str) -> Result<String, String> {
+        let folder = self.chat.project.clone().filter(|f| !f.as_os_str().is_empty()).ok_or("There is no project folder to rename files in.")?;
+        let done = crate::project::rename(&folder, from, to)?;
+        let moved = |path: &mut Option<PathBuf>| {
+            if path.as_ref().is_some_and(|p| crate::project::tidy(p) == crate::project::tidy(&done.from)) {
+                *path = Some(done.to.clone());
+            }
+        };
+        moved(&mut self.path);
+        let own = self.path.clone();
+        if let Some(doc) = &mut self.assembly {
+            doc.file_renamed(own.as_deref(), &done.from, &done.to);
+        }
+        for tab in self.tabs.iter_mut().flatten() {
+            moved(&mut tab.path);
+            let own = tab.path.clone();
+            if let Some(doc) = &mut tab.assembly {
+                doc.file_renamed(own.as_deref(), &done.from, &done.to);
+            }
+        }
+        self.project_listed = f64::NEG_INFINITY;
+        let used = if done.assemblies.is_empty() { String::new() } else { format!(" {} that used it now {} it there.", if done.assemblies.len() == 1 { "1 assembly".to_string() } else { format!("{} assemblies", done.assemblies.len()) }, if done.assemblies.len() == 1 { "finds" } else { "find" }) };
+        Ok(format!("“{}” is now “{}”.{used}", crate::project::name_of(&folder, &done.from), crate::project::name_of(&folder, &done.to)))
     }
 
     /// A part was saved: every open assembly that uses it shows the new shape.
@@ -1065,9 +1104,7 @@ impl App {
         };
         if self.now - self.project_listed > 2.0 {
             self.project_listed = self.now;
-            let mut files: Vec<PathBuf> = std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
-            files.sort();
-            self.project_files = files;
+            self.project_files = crate::project::files(&folder);
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -1081,12 +1118,38 @@ impl App {
             });
         });
         let mut open = None;
+        let mut rename: Option<(String, String)> = None;
         for file in &self.project_files {
             let here = self.path.as_ref() == Some(file);
-            let label = RichText::new(format!("{}  {}", icon::CUBE, tab_title(&Some(file.clone())))).color(if here { theme::text() } else { theme::muted() });
+            let name = crate::project::name_of(&folder, file);
+            let glyph = if file.to_string_lossy().ends_with(".assembly.json") { icon::STACK } else { icon::CUBE };
+            let label = RichText::new(format!("{glyph}  {name}")).color(if here { theme::text() } else { theme::muted() });
             let row = ui.add(egui::Button::new(label).fill(if here { theme::accent_wash() } else { Color32::TRANSPARENT }).frame(here).min_size(egui::vec2(ui.available_width(), theme::ROW)).right_text(""));
             if row.clicked() {
                 open = Some(file.clone());
+            }
+            // Right-click: a new name, or `folder/name` to move it.
+            row.context_menu(|ui| {
+                ui.set_min_width(240.0);
+                ui.label(RichText::new("Rename or move").size(12.0).color(theme::muted()));
+                let draft = ui.scope_id().with(("rename", file));
+                let mut text = ui.data_mut(|d| d.get_temp::<String>(draft)).unwrap_or_else(|| name.clone());
+                let field = ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY));
+                ui.label(RichText::new("Write folder/name to put it in a folder.").size(11.0).color(theme::faint()));
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if (ui.button("Rename").clicked() || enter) && text.trim() != name {
+                    rename = Some((name.clone(), text.clone()));
+                    ui.data_mut(|d| d.remove::<String>(draft));
+                    ui.close();
+                } else {
+                    ui.data_mut(|d| d.insert_temp(draft, text));
+                }
+            });
+        }
+        if let Some((from, to)) = rename {
+            match self.rename_file(&from, &to) {
+                Ok(said) => self.toast(ToastKind::Good, said, None),
+                Err(why) => self.toast(ToastKind::Bad, "Not renamed", Some(why)),
             }
         }
         if self.project_files.is_empty() {
@@ -2925,7 +2988,35 @@ if open == Some(true) {
             }
         }
         let shift = ui.input(|i| i.modifiers.shift);
-        let primary = !sketching && response.dragged_by(egui::PointerButton::Primary);
+        // In an assembly, a drag that starts on a part that can move takes hold of the part; anywhere else it turns the view.
+        if response.drag_started_by(egui::PointerButton::Primary) && !shift && !self.pose_stale {
+            if let (Some(doc), Some(p)) = (&mut self.assembly, ui.input(|i| i.pointer.press_origin())) {
+                let (origin, dir) = self.camera.ray(p, rect);
+                if let Some((triangle, t)) = self.faces.pick_triangle(origin, dir) {
+                    let (part, at) = (self.tri_owner.get(triangle).copied().unwrap_or(u32::MAX) as usize, origin + dir * t);
+                    if let Some(grab) = doc.drag_start(part, at) {
+                        self.dragging_part = Some((part, grab, at));
+                        self.modified = true;
+                    }
+                }
+            }
+        }
+        if let Some((part, grab, held)) = self.dragging_part {
+            match (response.dragged_by(egui::PointerButton::Primary), ui.input(|i| i.pointer.interact_pos()), &mut self.assembly) {
+                (true, Some(p), Some(doc)) => {
+                    // The point follows the pointer in the plane facing the viewer through where it was taken hold of.
+                    let (origin, dir) = self.camera.ray(p, rect);
+                    let facing = self.camera.ray(rect.center(), rect).1;
+                    let along = dir.dot(facing);
+                    if along.abs() > 1e-6 {
+                        doc.drag_to(part, grab, origin + dir * ((held - origin).dot(facing) / along));
+                    }
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+                _ => self.dragging_part = None,
+            }
+        }
+        let primary = !sketching && self.dragging_part.is_none() && response.dragged_by(egui::PointerButton::Primary);
         if response.dragged_by(egui::PointerButton::Middle) || (primary && !shift) {
             self.camera.orbit(response.drag_delta());
             self.scene_dirty = true;
@@ -3054,6 +3145,26 @@ if open == Some(true) {
             };
             self.edges.pick(|w| self.camera.project(w, rect).map(|s| [s.x, s.y]), depth, [p.x, p.y], 6.0)
         });
+        // In an assembly a corner can be picked too, and wins over the edges that meet there.
+        let corner = pointer.filter(|_| free && self.assembly.is_some() && !self.pose_stale).and_then(|p| {
+            self.edges
+                .corners()
+                .into_iter()
+                .filter_map(|(at, id)| {
+                    let on_screen = self.camera.project(at, rect)?;
+                    let (origin, dir) = self.camera.ray(on_screen, rect);
+                    let far = (at - origin).dot(dir);
+                    let hidden = self.display != Display::Wireframe && self.faces.pick(origin, dir).is_some_and(|(_, t)| t < far - 0.05);
+                    (on_screen.distance(p) < 8.0 && !hidden).then_some((far, at, id))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, at, id)| (at, id))
+        });
+        if corner != self.hover_corner {
+            self.hover_corner = corner;
+            ui.ctx().request_repaint();
+        }
+        let edge = edge.filter(|_| corner.is_none());
         self.hover_edge = edge;
         let hit = pointer.filter(|_| edge.is_none() && (free || pick_face)).and_then(|p| {
             let (origin, dir) = self.camera.ray(p, rect);
@@ -3083,7 +3194,21 @@ if open == Some(true) {
             }
         }
 
-        if blend {
+        // Corners: the one under the pointer, and those picked for a mate.
+        let picked = self.assembly.as_ref().map(|d| d.picked_corners()).unwrap_or_default();
+        for (at, color) in picked.iter().map(|at| (*at, theme::accent())).chain(corner.map(|c| (c.0, theme::select()))) {
+            if let Some(s) = self.camera.project(at, rect) {
+                painter.circle_filled(s, 5.0, color);
+                painter.circle_stroke(s, 5.0, Stroke::new(1.0, theme::panel()));
+            }
+        }
+
+        if let (true, Some((at, id)), Some(doc)) = (free && response.clicked(), corner, &mut self.assembly) {
+            doc.pick_corner(id, at);
+            self.selected_edges.clear();
+            self.selected_face = None;
+            self.scene_dirty = true;
+        } else if blend {
             if let (true, Some(id)) = (response.clicked(), edge) {
                 if let (Some(point), Some(edit)) = (self.edges.point_on(id), &mut self.editing) {
                     if let FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } = &mut edit.draft.kind {
@@ -3151,7 +3276,7 @@ if open == Some(true) {
                 }
             }
         }
-        if edge.is_some() || face.is_some() || plane.is_some() {
+        if edge.is_some() || face.is_some() || plane.is_some() || corner.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
     }
@@ -3530,7 +3655,7 @@ if open == Some(true) {
             self.modified = false;
             self.fit(Some(iso_rotation()));
             match name {
-                "chat" => self.chat.demo(false),
+                "chat" | "chattable" => self.chat.demo(false),
                 "ghost" => {
                     // The last two features, as if the assistant had just made them.
                     let ids: Vec<String> = self.engine.features().iter().map(|f| f.id.clone()).collect();
@@ -3668,7 +3793,7 @@ if open == Some(true) {
             "measure" => {
                 self.selected_edges = self.edges.find([0.0, 20.0, 12.0]).into_iter().chain(self.edges.find([60.0, 20.0, 12.0])).collect();
             }
-            "chat" => self.chat.demo(false),
+            "chat" | "chattable" => self.chat.demo(false),
             "chatsettings" => self.chat.demo(true),
             "chatempty" => self.chat.toggle(),
             "cut" => {
@@ -4182,6 +4307,11 @@ impl App {
                                 Ok(format!("Closed “{}”.", facts[i].0))
                             }
                         }
+                    } else if !args["rename"].is_null() {
+                        match (args["rename"]["from"].as_str(), args["rename"]["to"].as_str()) {
+                            (Some(from), Some(to)) => self.rename_file(from, to),
+                            _ => Err("`rename` needs {\"from\": the name it has, \"to\": the new name, or folder/name to move it}.".into()),
+                        }
                     } else {
                         Ok(String::new())
                     };
@@ -4189,11 +4319,9 @@ impl App {
                     let open: Vec<serde_json::Value> = facts.iter().map(|f| serde_json::json!({"name": f.0, "kind": if f.1 { "assembly" } else { "part" }, "unsaved_changes": f.2, "changes_waiting_for_review": f.3, "on_screen": f.4})).collect();
                     let closed: Vec<String> = folder
                         .iter()
-                        .flat_map(|f| std::fs::read_dir(f).into_iter().flatten().flatten())
-                        .filter_map(|e| e.file_name().into_string().ok())
-                        .filter(|n| n.ends_with(".json"))
-                        .map(|n| format!("{}{}", tab_title(&Some(PathBuf::from(&n))), if n.ends_with(".assembly.json") { " (assembly)" } else { "" }))
-                        .filter(|n| !facts.iter().any(|f| n.trim_end_matches(" (assembly)").eq_ignore_ascii_case(&f.0)))
+                        .flat_map(|f| crate::project::files(f).into_iter().map(move |file| (crate::project::name_of(f, &file), file)))
+                        .filter(|(name, _)| !facts.iter().any(|f| name.rsplit('/').next().is_some_and(|last| last.eq_ignore_ascii_case(&f.0))))
+                        .map(|(name, file)| format!("{name}{}", if file.to_string_lossy().ends_with(".assembly.json") { " (assembly)" } else { "" }))
                         .collect();
                     let state = serde_json::json!({"open_tabs": open, "in_the_project_but_not_open": closed});
                     match done {

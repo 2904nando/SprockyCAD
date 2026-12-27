@@ -6,6 +6,7 @@ mod chat;
 mod ghost;
 mod markdown;
 mod outline;
+mod project;
 pub mod report;
 mod picture;
 mod faces;

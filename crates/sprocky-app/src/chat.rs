@@ -700,6 +700,8 @@ impl Chat {
                             *delivered = true;
                         }
                     }
+                    // What is read from the web is said in the conversation, so it is never done unseen.
+                    FromWorker::Event(provider::Event::Reading(url)) => self.items.push(Item::Info(format!("{}  Read {}", icon::GLOBE, short(&url, 90)))),
                     FromWorker::End(result) => ended = Some(result),
                 }
             }
@@ -1209,8 +1211,8 @@ impl Chat {
                 if ui.add_enabled(self.running.is_none(), small(icon::PLUS, false)).on_hover_text("New session. This one stays in the project's history.").clicked() {
                     self.start_new_session();
                 }
-                if self.provider().kind == Kind::ClaudeCode {
-                    let tip = if self.settings.research { "Research is on: the assistant may search and read the web for datasheets, standards and formulas, and keeps what it uses in the project's knowledge folder. Web pages are read as information only." } else { "Research is off. Turn on to let the assistant search and read the web (through your Claude Code)." };
+                {
+                    let tip = if self.settings.research { "Research is on: the assistant may search and read the web for datasheets, standards and formulas, and keeps what it uses in the project's knowledge folder. Web pages are read as information only." } else { "Research is off. Turn on to let the assistant read the web. Claude, Claude Code and OpenRouter models can search it too; other providers read pages whose address they know." };
                     if ui.add(small(icon::GLOBE, self.settings.research)).on_hover_text(tip).clicked() {
                         self.settings.research = !self.settings.research;
                         self.save_settings();
@@ -1751,7 +1753,12 @@ impl Chat {
             Item::Note { text: "add two windows in the wall to save weight".into(), delivered: true },
             step("Added cut “Windows”", "40.6 cm³ · 60 × 78 × 40 mm", true, Some("Windows")),
             step("Checked how it would 3D print", "", true, None),
-            Item::Assistant("The wall now has **two windows**, 16 × 28 mm each, which saves about *12%* of the material.\n\nFor printing:\n- lay it on its side (`+z` up): the tube and windows then need no support\n- the plate holes will bridge at 6 mm".into()),
+            // For a picture of a table in a reply.
+            Item::Assistant(if std::env::var("SPROCKY_DEMO").as_deref() == Ok("chattable") {
+                "The wall now has **two windows**. What changed:\n\n| | Before | After |\n|---|---|---|\n| Volume | 46.0 cm³ | **40.6 cm³** |\n| Mass in PLA | 57 g | 50 g |\n| Overhang on its side | 0 mm² | 0 mm² |\n\nIt still prints without support lying on its side.".into()
+            } else {
+                "The wall now has **two windows**, 16 × 28 mm each, which saves about *12%* of the material.\n\nFor printing:\n- lay it on its side (`+z` up): the tube and windows then need no support\n- the plate holes will bridge at 6 mm".into()
+            }),
         ];
         self.review = Some(Review { checkpoint: 0, changes: 3 });
         if settings {
@@ -1782,7 +1789,7 @@ impl Chat {
 }
 
 
-fn count(n: usize, what: &str) -> String {
+pub(crate) fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 

@@ -262,7 +262,11 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let shade = 0.52 * max(dot(n, key), 0.0) + 0.30 * max(n.z, 0.0) + 0.30;
     var color = u.base_color.rgb;
     // Changes waiting for review: green where material was added, red where it was cut away.
-    if (in.change > 1.5) {
+    if (in.change > 2.5) {
+        // In an assembly each part has a colour of its own, to tell them apart.
+        var tints = array<vec3<f32>, 8>(vec3<f32>(0.36, 0.55, 0.86), vec3<f32>(0.93, 0.56, 0.22), vec3<f32>(0.33, 0.70, 0.42), vec3<f32>(0.84, 0.33, 0.33), vec3<f32>(0.62, 0.45, 0.80), vec3<f32>(0.25, 0.71, 0.74), vec3<f32>(0.85, 0.75, 0.25), vec3<f32>(0.60, 0.60, 0.64));
+        color = mix(color, tints[i32(in.change - 2.5) % 8], 0.40);
+    } else if (in.change > 1.5) {
         color = mix(color, vec3<f32>(0.93, 0.33, 0.30), 0.62);
     } else if (in.change > 0.5) {
         color = mix(color, vec3<f32>(0.22, 0.74, 0.45), 0.58);

@@ -70,6 +70,32 @@ impl EdgeMap {
         by_edge.into_values().collect()
     }
 
+    /// The corners of the body: where an edge ends. Each with an edge that ends there. (A circle has none.)
+    pub fn corners(&self) -> Vec<(Vec3, u32)> {
+        let mut ends: Vec<(Vec3, u32)> = vec![];
+        for run in self.all_with_ids() {
+            let (id, pieces) = run;
+            let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else { continue };
+            if first.0.distance(last.1) < 1e-4 {
+                continue; // closed: it has no ends
+            }
+            for end in [first.0, last.1] {
+                if !ends.iter().any(|(at, _)| at.distance(end) < 1e-4) {
+                    ends.push((end, id));
+                }
+            }
+        }
+        ends
+    }
+
+    fn all_with_ids(&self) -> Vec<(u32, Vec<(Vec3, Vec3)>)> {
+        let mut by_edge: std::collections::BTreeMap<u32, Vec<(Vec3, Vec3)>> = Default::default();
+        for (id, a, b) in &self.segments {
+            by_edge.entry(*id).or_default().push((*a, *b));
+        }
+        by_edge.into_iter().collect()
+    }
+
     pub fn lines(&self, id: u32) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
         self.segments.iter().filter(move |s| s.0 == id).map(|s| (s.1, s.2))
     }
@@ -150,6 +176,31 @@ impl FaceMap {
             let t = e2.dot(q) / det;
             if t > 1e-4 && best.is_none_or(|(_, bt)| t < bt) {
                 best = Some((self.triangle_face[k], t));
+            }
+        }
+        best
+    }
+
+    /// The first triangle a ray hits, by its number, and how far along the ray.
+    pub fn pick_triangle(&self, origin: Vec3, dir: Vec3) -> Option<(usize, f32)> {
+        let mut best: Option<(usize, f32)> = None;
+        for (k, [a, b, c]) in self.triangles.iter().enumerate() {
+            let (e1, e2) = (*b - *a, *c - *a);
+            let h = dir.cross(e2);
+            let det = e1.dot(h);
+            if det.abs() < 1e-9 {
+                continue;
+            }
+            let s = origin - *a;
+            let u = s.dot(h) / det;
+            let q = s.cross(e1);
+            let v = dir.dot(q) / det;
+            if u < 0.0 || v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = e2.dot(q) / det;
+            if t > 1e-4 && best.is_none_or(|(_, bt)| t < bt) {
+                best = Some((k, t));
             }
         }
         best

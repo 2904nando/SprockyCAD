@@ -57,8 +57,8 @@ pub fn tools(with_look: bool) -> Vec<Tool> {
     });
     all.push(Tool {
         name: "tabs",
-        description: "What is open in the app, and control over it. With no arguments: every open tab (its name, whether it is a part or an assembly, unsaved changes, changes waiting for review, which one is on screen) and the project's files that are not open. `{\"open\":\"name\"}` brings an existing part or assembly on screen, opening its file if it has no tab. `{\"close\":\"name\"}` closes a tab that has nothing unsaved. ALWAYS open the existing part or assembly to change it; `apply`, `assemble` and `save_part` act on whatever is on screen.",
-        schema: json!({"type": "object", "properties": {"open": {"type": "string"}, "close": {"type": "string"}}}),
+        description: "What is open in the app, and control over it. With no arguments: every open tab (its name, whether it is a part or an assembly, unsaved changes, changes waiting for review, which one is on screen) and the project's files that are not open. `{\"open\":\"name\"}` brings an existing part or assembly on screen, opening its file if it has no tab. `{\"close\":\"name\"}` closes a tab that has nothing unsaved. ALWAYS open the existing part or assembly to change it; `apply`, `assemble` and `save_part` act on whatever is on screen. `{\"rename\":{\"from\":\"name\",\"to\":\"new name\"}}` renames a part or assembly of the project; write `folder/new name` to move it into a folder. Assemblies that use it are updated to find it, on disk and in open tabs.",
+        schema: json!({"type": "object", "properties": {"open": {"type": "string"}, "close": {"type": "string"}, "rename": {"type": "object", "required": ["from", "to"], "properties": {"from": {"type": "string"}, "to": {"type": "string"}}}}}),
     });
     all.push(Tool {
         name: "new_part",
