@@ -463,6 +463,8 @@ pub struct App {
     tab_shown: usize,
     /// The tab being dragged along the bar.
     tab_drag: Option<usize>,
+    /// A file being dragged out of the project list, to drop on a drawing.
+    file_drag: Option<PathBuf>,
     assembly_demo: bool,
     /// Steps of the side-by-side picture for the documentation still to do.
     split_demo: u8,
@@ -578,6 +580,7 @@ impl App {
             agent_acting: false,
             tab_shown: usize::MAX,
             tab_drag: None,
+            file_drag: None,
             split_demo: 0,
             assembly_demo: false,
         }
@@ -1035,7 +1038,7 @@ impl App {
             let side = if self.tabs.len() > 1 || self.split { 118.0 } else { 0.0 };
             let room = (ui.available_width() - side).max(60.0);
             let over = ui.rect_contains_pointer(ui.max_rect());
-            egui::ScrollArea::horizontal().max_width(room).auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            egui::ScrollArea::horizontal().max_width(room).auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).scroll_source(egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..egui::scroll_area::ScrollSource::ALL }).show(ui, |ui| {
                 // An ordinary mouse wheel scrolls the tabs sideways.
                 let wheel = ui.input(|i| i.smooth_scroll_delta);
                 if over && wheel.y != 0.0 && wheel.x == 0.0 {
@@ -1044,7 +1047,6 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     let mut pills: Vec<Rect> = Vec::with_capacity(count);
-                    let mut dragged = None;
                     for (i, tab) in self.tabs.iter().enumerate() {
                         let (path, modified, together, sheet) = match tab {
                             Some(doc) => (&doc.path, doc.modified, doc.assembly.is_some(), doc.drawing.is_some()),
@@ -1080,17 +1082,6 @@ impl App {
                         if name.drag_started() {
                             self.tab_drag = Some(i);
                         }
-                        if name.dragged() {
-                            dragged = Some(i);
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                        }
-                        if name.drag_stopped() {
-                            self.tab_drag = None;
-                            // Let go over the view: show the tabs side by side, with this one in hand.
-                            if ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.y > bar.bottom() + 24.0) && count > 1 {
-                                tear = Some(i);
-                            }
-                        }
                         let name = name.on_hover_text(path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Not saved yet".into()));
                         name.context_menu(|ui| {
                             ui.set_min_width(170.0);
@@ -1117,13 +1108,29 @@ impl App {
                             }
                         });
                     }
-                    // Dragging along the bar: the tab changes places with a neighbour once the pointer is past its middle.
-                    if let (Some(i), Some(at)) = (dragged, ui.input(|i| i.pointer.interact_pos())) {
-                        if i > 0 && at.x < pills[i - 1].center().x {
-                            swap = Some((i, i - 1));
-                        } else if i + 1 < count && at.x > pills[i + 1].center().x {
-                            swap = Some((i, i + 1));
+                    // The drag is followed by which tab it is, not by the widget under the pointer: once two tabs
+                    // change places the widget that began the drag belongs to the other one.
+                    let (down, at) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+                    if let Some(i) = self.tab_drag.filter(|&i| i < count) {
+                        if down {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            if let Some(at) = at.filter(|p| p.y <= bar.bottom() + 24.0) {
+                                // It changes places with a neighbour once the pointer is past that neighbour's middle.
+                                if i > 0 && at.x < pills[i - 1].center().x {
+                                    swap = Some((i, i - 1));
+                                } else if i + 1 < count && at.x > pills[i + 1].center().x {
+                                    swap = Some((i, i + 1));
+                                }
+                            }
+                        } else {
+                            self.tab_drag = None;
+                            // Let go over the view: show the tabs side by side, with this one in hand.
+                            if at.is_some_and(|p| p.y > bar.bottom() + 24.0) && count > 1 {
+                                tear = Some(i);
+                            }
                         }
+                    } else {
+                        self.tab_drag = None;
                     }
                     ui.add_space(2.0);
                     // One button for everything new.
@@ -1275,18 +1282,33 @@ impl App {
         });
         let mut open = None;
         let mut rename: Option<(String, String)> = None;
+        let (mut drag, mut draw) = (None, None);
+        let on_sheet = self.drawing.is_some();
         for file in &self.project_files {
             let here = self.path.as_ref() == Some(file);
             let name = crate::project::name_of(&folder, file);
             let glyph = if file.to_string_lossy().ends_with(".assembly.json") { icon::STACK } else if file.to_string_lossy().ends_with(".drawing.json") { icon::FILE_TEXT } else { icon::CUBE };
             let label = RichText::new(format!("{glyph}  {name}")).color(if here { theme::text() } else { theme::muted() });
-            let row = ui.add(egui::Button::new(label).fill(if here { theme::accent_wash() } else { Color32::TRANSPARENT }).frame(here).min_size(egui::vec2(ui.available_width(), theme::ROW)).right_text(""));
+            let sheet = file.to_string_lossy().ends_with(".drawing.json");
+            let row = ui.add(egui::Button::new(label).fill(if here { theme::accent_wash() } else { Color32::TRANSPARENT }).frame(here).min_size(egui::vec2(ui.available_width(), theme::ROW)).right_text("").sense(Sense::click_and_drag()));
             if row.clicked() {
                 open = Some(file.clone());
             }
+            // A part or assembly can be dragged onto a drawing.
+            if row.drag_started() && !sheet {
+                drag = Some(file.clone());
+            }
+            let row = if on_sheet && !sheet { row.on_hover_text("Drag onto the sheet to add views of it") } else { row };
             // Right-click: a new name, or `folder/name` to move it.
             row.context_menu(|ui| {
                 ui.set_min_width(240.0);
+                if !sheet {
+                    if ui.button(format!("{}  New drawing of this", icon::FILE_TEXT)).clicked() {
+                        draw = Some(file.clone());
+                        ui.close();
+                    }
+                    ui.separator();
+                }
                 ui.label(RichText::new("Rename or move").size(12.0).color(theme::muted()));
                 let draft = ui.scope_id().with(("rename", file));
                 let mut text = ui.data_mut(|d| d.get_temp::<String>(draft)).unwrap_or_else(|| name.clone());
@@ -1301,6 +1323,43 @@ impl App {
                     ui.data_mut(|d| d.insert_temp(draft, text));
                 }
             });
+        }
+        if drag.is_some() {
+            self.file_drag = drag;
+        }
+        if let Some(file) = self.file_drag.clone() {
+            let (down, at) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+            let panel = ui.clip_rect();
+            if down {
+                // Its name follows the pointer.
+                if let Some(at) = at {
+                    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("file drag")));
+                    let words = painter.layout_no_wrap(format!("{}  {}", icon::CUBE, crate::project::name_of(&folder, &file)), FontId::proportional(12.5), theme::text());
+                    let frame = Rect::from_min_size(at + egui::vec2(12.0, 8.0), words.size() + egui::vec2(14.0, 8.0));
+                    painter.rect_filled(frame, 5.0, theme::raised());
+                    painter.rect_stroke(frame, 5.0, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+                    painter.galley(frame.min + egui::vec2(7.0, 4.0), words, theme::text());
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+            } else {
+                self.file_drag = None;
+                if at.is_some_and(|p| !panel.contains(p)) {
+                    match &mut self.drawing {
+                        Some(doc) => {
+                            doc.drop_file(&crate::project::relative(&doc.folder.clone(), &file));
+                            self.ribbon = Ribbon::Drawing;
+                        }
+                        None => self.toast(ToastKind::Info, "Open a drawing first", Some("A part dragged onto a drawing gets its views there. Right-click the part for a new drawing of it.".into())),
+                    }
+                }
+            }
+        }
+        if let Some(file) = draw.filter(|_| self.held_here().is_none()) {
+            let name = crate::project::name_of(&folder, &file);
+            self.new_tab();
+            self.drawing = Some(crate::drawing_ui::DrawingDoc::of_file(folder.clone(), &crate::project::relative(&folder, &file), &name));
+            self.modified = true;
+            self.refresh_mesh();
         }
         if let Some((from, to)) = rename {
             match self.rename_file(&from, &to) {

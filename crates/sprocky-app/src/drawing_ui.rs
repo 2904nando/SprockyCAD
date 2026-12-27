@@ -9,7 +9,7 @@ use crate::app::{bar_button, bar_rule};
 use crate::theme;
 use eframe::egui::{self, Align, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_phosphor::regular as icon;
-use sprocky_core::drawing::{self, Anchor, Balloon, Detail, DimKind, Dimension, Drawing, Entity, Look, Mark, Note, Page, Pen, Shown, View, P2, V3};
+use sprocky_core::drawing::{self, Anchor, Balloon, Break, Detail, DimKind, Dimension, Drawing, Entity, Look, Mark, Note, Page, Pen, Shown, View, P2, V3};
 use sprocky_core::{Command, Engine, RenderMesh};
 use sprocky_occt::OcctKernel;
 use std::collections::HashMap;
@@ -31,6 +31,14 @@ pub enum Tool {
     Note,
     Balloon,
     Detail,
+    /// Putting a view on the sheet: the first of a part, or one projected from a view already there.
+    Place,
+    Angle,
+    Break,
+    Auxiliary,
+    Trim,
+    Offset,
+    Mirror,
     Line,
     Rectangle,
     Circle,
@@ -59,6 +67,13 @@ struct Snap {
     circle: Option<(V3, V3)>,
 }
 
+/// A view being put on the sheet with the pointer: of which file, and from which view it is projected, if any.
+#[derive(Clone, Debug)]
+struct Placing {
+    source: String,
+    parent: Option<String>,
+}
+
 pub struct DrawingDoc {
     pub drawing: Drawing,
     /// Where the files the views name are looked for.
@@ -82,6 +97,21 @@ pub struct DrawingDoc {
     dragging: Option<Pick>,
     /// Text being typed: for which note or drawn text, and the words so far.
     typing: Option<(Pick, String)>,
+    /// The view following the pointer until it is put down.
+    placing: Option<Placing>,
+    /// While a view is dragged: from the pointer to its middle, and the lines it has fallen into step with.
+    grab: P2,
+    guides: Vec<[P2; 2]>,
+    /// A file was just let go over the sheet: put its view down where the pointer is.
+    dropped: bool,
+    /// How far the Offset tool sets its copy off, in mm.
+    pub offset_by: f64,
+    /// A size typed while drawing, to make the thing exactly that big.
+    typed: String,
+    /// Dimensions whose points should be looked up in the model again.
+    rehold: bool,
+    /// How many dimension points have lost the edge they measured from.
+    lost: usize,
     /// Which file new views show.
     pub of: String,
     /// First-angle projection (the top view goes below the front), as ISO and ABNT have it; otherwise third-angle.
@@ -137,6 +167,14 @@ impl DrawingDoc {
             typing: None,
             of: String::new(),
             first_angle: true,
+            placing: None,
+            grab: [0.0; 2],
+            guides: vec![],
+            dropped: false,
+            offset_by: 5.0,
+            typed: String::new(),
+            rehold: true,
+            lost: 0,
         }
     }
 
@@ -164,6 +202,7 @@ impl DrawingDoc {
     }
 
     fn changed(&mut self) {
+        self.rehold = true;
         self.undo.push(self.drawing.clone());
         if self.undo.len() > 200 {
             self.undo.remove(0);
@@ -190,6 +229,7 @@ impl DrawingDoc {
 
     /// A file of the project changed on disk: views of it are made again.
     pub fn file_changed(&mut self, file: &Path) {
+        self.rehold = true;
         let folder = self.folder.clone();
         self.sources.retain(|source, _| crate::project::tidy(&folder.join(source.split('#').next().unwrap_or(source))) != crate::project::tidy(file));
         self.shown.clear();
@@ -225,6 +265,62 @@ impl DrawingDoc {
             return;
         }
         self.stale = false;
+        // The files first, so that dimensions can be brought up to date before anything is laid out.
+        for view in &self.drawing.views {
+            let key = format!("{}#{}", view.source, view.exploded);
+            if !self.sources.contains_key(&key) {
+                let loaded = load(&self.folder, &view.source, view.exploded);
+                self.sources.insert(key, loaded);
+                self.rehold = true;
+            }
+        }
+        if std::mem::take(&mut self.rehold) {
+            // Each dimension point holds on to an end or a round edge of the part. Points not holding on to anything
+            // yet take hold of what is under them; the others move to where their edge is now.
+            self.lost = 0;
+            for dimension in &mut self.drawing.dimensions {
+                let Some(view) = dimension.view.as_ref().and_then(|id| self.drawing.views.iter().find(|v| &v.id == id)) else { continue };
+                if view.exploded != 0.0 {
+                    continue;
+                }
+                let Some(Ok(source)) = self.sources.get(&format!("{}#{}", view.source, view.exploded)) else { continue };
+                if matches!(dimension.kind, DimKind::Diameter | DimKind::Radius) {
+                    // A circle's size is held by its middle alone: the point on it keeps its direction and goes
+                    // out to wherever the circle now is.
+                    if dimension.hold[0].is_none() {
+                        dimension.hold[0] = drawing::hold_at(&source.mesh, dimension.a);
+                    }
+                    if let Some(drawing::Hold::Centre { edge }) = dimension.hold[0] {
+                        match drawing::round(&source.mesh, edge) {
+                            Some((centre, radius)) => {
+                                let out = [0, 1, 2].map(|k| dimension.b[k] - dimension.a[k]);
+                                let far = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2]).sqrt();
+                                if far > 1e-9 {
+                                    dimension.a = centre;
+                                    dimension.b = [0, 1, 2].map(|k| centre[k] + out[k] / far * radius);
+                                }
+                            }
+                            None => self.lost += 1,
+                        }
+                    }
+                    continue;
+                }
+                let mut c = dimension.c.unwrap_or_default();
+                let count = if dimension.c.is_some() { 3 } else { 2 };
+                for (k, point) in [&mut dimension.a, &mut dimension.b, &mut c].into_iter().enumerate().take(count) {
+                    match dimension.hold[k] {
+                        None => dimension.hold[k] = drawing::hold_at(&source.mesh, *point),
+                        Some(hold) => match drawing::held(&source.mesh, hold) {
+                            Some(now) => *point = now,
+                            None => self.lost += 1,
+                        },
+                    }
+                }
+                if dimension.c.is_some() {
+                    dimension.c = Some(c);
+                }
+            }
+        }
         let mut shown = HashMap::new();
         for view in &self.drawing.views {
             // An assembly is loaded once for each amount it is shown apart.
@@ -265,6 +361,9 @@ impl DrawingDoc {
             if let Some(Err(why)) = self.sources.get(&format!("{}#{}", view.source, view.exploded)) {
                 self.page.problems.push(format!("{}: {why}", view.source));
             }
+        }
+        if self.lost > 0 {
+            self.page.problems.push(format!("{} of the dimensions' points no longer {} the edge {} measured from; {} shown where {} last.", self.lost, if self.lost == 1 { "has" } else { "have" }, if self.lost == 1 { "it" } else { "they" }, if self.lost == 1 { "it is" } else { "they are" }, if self.lost == 1 { "it was" } else { "they were" }));
         }
         self.page.problems.dedup();
     }
@@ -328,10 +427,148 @@ impl DrawingDoc {
                 _ => 0.0,
             }
         });
-        self.drawing.views.push(View { id: id.clone(), source: self.of.clone(), look, at, scale, hidden: !cut && look != Look::Iso, cut: depth, exploded: 0.0, detail: None });
+        self.drawing.views.push(View { id: id.clone(), source: self.of.clone(), look, at, scale, hidden: !cut && look != Look::Iso, cut: depth, exploded: 0.0, detail: None, broken: None });
         self.selected = Some(Pick::View(id.clone()));
         self.stale = true;
         Some(id)
+    }
+
+    /// Start putting a file's first view on the sheet: it follows the pointer until a click.
+    pub fn begin_placing(&mut self, source: &str) {
+        self.of = source.to_string();
+        self.placing = Some(Placing { source: source.to_string(), parent: None });
+        self.tool = Tool::Place;
+        self.clicks.clear();
+        self.selected = None;
+    }
+
+    /// A file let go over the sheet: its front view goes where the pointer is.
+    pub fn drop_file(&mut self, source: &str) {
+        self.begin_placing(source);
+        self.dropped = true;
+    }
+
+    /// Start projecting views from the selected view, or the first one.
+    pub fn begin_projecting(&mut self) -> bool {
+        let parent = match &self.selected {
+            Some(Pick::View(id)) => self.view(id).cloned(),
+            _ => self.drawing.views.iter().find(|v| v.detail.is_none()).cloned(),
+        };
+        let Some(view) = parent.filter(|v| v.detail.is_none()) else { return false };
+        self.of = view.source.clone();
+        self.placing = Some(Placing { source: view.source.clone(), parent: Some(view.id) });
+        self.tool = Tool::Place;
+        self.clicks.clear();
+        true
+    }
+
+    /// Put a point in line with the middles of the other views when it is nearly so. Returns the lines it fell on.
+    fn aligned(&self, skip: Option<&str>, at: P2) -> (P2, Vec<[P2; 2]>) {
+        let near = 7.0 / self.zoom.max(1e-3) as f64;
+        let (mut at, mut guides) = (at, vec![]);
+        for k in 0..2 {
+            let best = self.drawing.views.iter().filter(|v| Some(v.id.as_str()) != skip).map(|v| v.at).filter(|o| (o[k] - at[k]).abs() < near).min_by(|a, b| (a[k] - at[k]).abs().total_cmp(&(b[k] - at[k]).abs()));
+            if let Some(other) = best {
+                at[k] = other[k];
+                guides.push(other);
+            }
+        }
+        (at, guides.into_iter().map(|other| [other, at]).collect())
+    }
+
+    /// What a click would put down while placing: which way the view looks, where its middle goes, how big it is
+    /// on the paper and at what scale.
+    fn placement(&mut self, raw: P2) -> Option<(Look, P2, P2, f64)> {
+        let placing = self.placing.clone()?;
+        let tidy = |p: P2| [(p[0] * 2.0).round() / 2.0, (p[1] * 2.0).round() / 2.0];
+        match placing.parent.as_ref().and_then(|id| self.view(id).cloned()) {
+            None => {
+                let size = self.extent(&placing.source, Look::Front)?;
+                // At the scale of what is there, else the largest usual one that leaves room for the views around it.
+                let [width, height] = self.drawing.sheet.size_mm();
+                let scale = self.drawing.views.iter().find(|v| v.detail.is_none()).map(|v| v.scale).unwrap_or_else(|| [10.0, 5.0, 2.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01].into_iter().find(|s| size[0] * s <= width * 0.3 && size[1] * s <= height * 0.3).unwrap_or(0.01));
+                Some((Look::Front, tidy(raw), [size[0] * scale, size[1] * scale], scale))
+            }
+            Some(parent) => {
+                let (dx, dy) = (raw[0] - parent.at[0], raw[1] - parent.at[1]);
+                if dx.abs().max(dy.abs()) < 4.0 {
+                    return None;
+                }
+                // Straight across or up is the next view round; out on a diagonal is the isometric.
+                let diagonal = dx.abs().min(dy.abs()) > dx.abs().max(dy.abs()) * 0.6;
+                let (look, at) = if diagonal {
+                    (Look::Iso, raw)
+                } else if dx.abs() >= dy.abs() {
+                    (parent.look.beside([dx.signum(), 0.0], self.first_angle), [raw[0], parent.at[1]])
+                } else {
+                    (parent.look.beside([0.0, dy.signum()], self.first_angle), [parent.at[0], raw[1]])
+                };
+                let size = self.extent(&placing.source, look)?;
+                Some((look, tidy(at), [size[0] * parent.scale, size[1] * parent.scale], parent.scale))
+            }
+        }
+    }
+
+    /// The view following the pointer, and putting it down.
+    fn place_tool(&mut self, ui: &mut egui::Ui, rect: Rect, painter: &egui::Painter, response: &egui::Response, pointer: Option<P2>) -> bool {
+        let dropped = std::mem::take(&mut self.dropped);
+        if response.dragged_by(egui::PointerButton::Primary) {
+            self.pan += response.drag_delta();
+        }
+        // A file dragged in is over the sheet without the sheet having been hovered yet.
+        let pointer = pointer.or_else(|| ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)).map(|p| self.to_sheet(rect, p)));
+        let Some(raw) = pointer else { return false };
+        let Some((look, at, size, scale)) = self.placement(raw) else { return false };
+        let parent = self.placing.as_ref().and_then(|p| p.parent.clone()).and_then(|id| self.view(&id).cloned());
+        let (at, guides) = if parent.is_none() { self.aligned(None, at) } else { (at, vec![]) };
+        let ghost = Stroke::new(1.5, theme::accent());
+        let frame = Rect::from_two_pos(self.to_screen(rect, [at[0] - size[0] / 2.0, at[1] - size[1] / 2.0]), self.to_screen(rect, [at[0] + size[0] / 2.0, at[1] + size[1] / 2.0]));
+        painter.rect_filled(frame, 2.0, theme::accent().gamma_multiply(0.08));
+        painter.rect_stroke(frame, 2.0, ghost, egui::StrokeKind::Middle);
+        painter.text(frame.center(), Align2::CENTER_CENTER, look.name(), FontId::proportional(12.0), theme::accent());
+        for line in guides.iter().copied().chain(parent.iter().filter(|_| look != Look::Iso).map(|p| [p.at, at])) {
+            painter.extend(egui::Shape::dashed_line(&[self.to_screen(rect, line[0]), self.to_screen(rect, line[1])], Stroke::new(1.0, theme::accent().gamma_multiply(0.7)), 5.0, 4.0));
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        if !(response.clicked() || dropped) {
+            return false;
+        }
+        let Some(placing) = self.placing.clone() else { return false };
+        self.changed();
+        let id = self.fresh_id(look, false);
+        let assembly = placing.source.ends_with(".assembly.json");
+        self.drawing.views.push(View { id: id.clone(), source: placing.source.clone(), look, at, scale, hidden: look != Look::Iso && !assembly, cut: None, exploded: 0.0, detail: None, broken: None });
+        // After the first view the pointer goes on to project the others from it.
+        if placing.parent.is_none() {
+            self.placing = Some(Placing { source: placing.source, parent: Some(id.clone()) });
+        }
+        self.selected = Some(Pick::View(id));
+        self.stale = true;
+        true
+    }
+
+    /// The view under a place on the sheet, with what it shows.
+    fn view_under(&self, at: P2) -> Option<(View, &Shown)> {
+        let id = self.page.views.iter().find(|(_, low, high)| at[0] >= low[0] && at[0] <= high[0] && at[1] >= low[1] && at[1] <= high[1]).map(|v| v.0.clone())?;
+        Some((self.view(&id)?.clone(), &self.shown.get(&id)?.1))
+    }
+
+    /// The straight seen line of a view nearest a place on the sheet: its two ends on the sheet, its direction in
+    /// the view's own across and up, and the view.
+    fn line_under(&self, at: P2, reach: f64) -> Option<([P2; 2], P2, View)> {
+        let (view, shown) = self.view_under(at)?;
+        let p = &shown.projection;
+        let mut best: Option<(f64, [P2; 2], P2)> = None;
+        for l in p.visible.iter().chain(&p.cut) {
+            let ends = [view.place(p, l[0]), view.place(p, l[1])];
+            let length = gap2(ends[0], ends[1]);
+            let distance = segment_distance(at, ends[0], ends[1]);
+            if length > 1.0 && distance < reach && best.as_ref().is_none_or(|b| distance < b.0) {
+                let model = gap2(l[0], l[1]).max(1e-12);
+                best = Some((distance, ends, [(l[1][0] - l[0][0]) / model, (l[1][1] - l[0][1]) / model]));
+            }
+        }
+        best.map(|(_, ends, direction)| (ends, direction, view))
     }
 
     /// A numbered balloon for every part of an assembly view, set around the outside of it.
@@ -373,14 +610,29 @@ impl DrawingDoc {
             (Tool::Dimension, _) => "Move to where the dimension should stand and click.",
             (Tool::Note | Tool::Text, _) => "Click where the text goes, type, and press Enter.",
             (Tool::Balloon, _) => "Click a part in a view of an assembly, then where its number goes.",
+            (Tool::Place, _) if self.placing.as_ref().is_some_and(|p| p.parent.is_none()) => "Click where the front view goes. It falls into line with views already there.",
+            (Tool::Place, _) => "Move away from the view and click to project the next one: across or up for a side, out on a diagonal for the isometric. Esc when done.",
+            (Tool::Angle, 0) => "Click the corner of the angle.",
+            (Tool::Angle, 1) => "Click a point on one side of it.",
+            (Tool::Angle, 2) => "Click a point on the other side.",
+            (Tool::Angle, _) => "Move out to where the arc should stand and click.",
+            (Tool::Break, 0) => "Click in a view where the stretch to leave out begins.",
+            (Tool::Break, _) => "Click where it ends. Dimensions across the break still read the full size.",
+            (Tool::Auxiliary, 0) => "Click a slanted edge in a view to look square at its face.",
+            (Tool::Auxiliary, _) => "Click where the auxiliary view goes: the side you move to is the side it is seen from.",
+            (Tool::Trim, _) => "Click the piece of a line, circle or arc to cut away, back to where it meets the others.",
+            (Tool::Offset, _) => "Click a line, circle or arc on the side its copy should go. The distance is in the bar above.",
+            (Tool::Mirror, 0) => "Click the first point of the line to mirror about.",
+            (Tool::Mirror, 1) => "Click its second point.",
+            (Tool::Mirror, _) => "Click each thing to mirror. Esc when done.",
             (Tool::Detail, 0) => "Click the spot in a view to show larger.",
             (Tool::Detail, 1) => "Move out to set how much of it the detail takes in, and click.",
             (Tool::Detail, _) => "Click where the detail view goes.",
             (Tool::Line, 0) | (Tool::Rectangle, 0) => "Click the first point. It snaps to ends, middles, centres and the 5 mm grid; Esc ends.",
-            (Tool::Line, _) => "Click the next point; the line keeps going until Esc.",
-            (Tool::Rectangle, _) => "Click the opposite corner.",
+            (Tool::Line, _) => "Click the next point, or type a length and press Enter. The line keeps going until Esc.",
+            (Tool::Rectangle, _) => "Click the opposite corner, or type width and height (40x25) and press Enter.",
             (Tool::Circle, 0) | (Tool::Arc, 0) => "Click the centre.",
-            (Tool::Circle, _) => "Click a point on the circle.",
+            (Tool::Circle, _) => "Click a point on the circle, or type its diameter and press Enter.",
             (Tool::Arc, 1) => "Click where the arc starts.",
             (Tool::Arc, _) => "Click where it ends; it runs anticlockwise.",
         }
@@ -401,10 +653,10 @@ impl DrawingDoc {
         let (bottom_left, bottom_right, top_right) = (model(p.low), model([p.high[0], p.low[1]]), model(p.high));
         let circle = p.circles.first().map(|c| (c.2, c.3));
         self.changed();
-        self.drawing.dimensions.push(Dimension { view: Some(id.to_string()), a: bottom_left, b: bottom_right, kind: DimKind::Horizontal, offset: -10.0 });
-        self.drawing.dimensions.push(Dimension { view: Some(id.to_string()), a: bottom_right, b: top_right, kind: DimKind::Vertical, offset: 10.0 });
+        self.drawing.dimensions.push(Dimension { view: Some(id.to_string()), a: bottom_left, b: bottom_right, kind: DimKind::Horizontal, offset: -10.0, ..Default::default() });
+        self.drawing.dimensions.push(Dimension { view: Some(id.to_string()), a: bottom_right, b: top_right, kind: DimKind::Vertical, offset: 10.0, ..Default::default() });
         if let Some((centre, rim)) = circle {
-            self.drawing.dimensions.push(Dimension { view: Some(id.to_string()), a: centre, b: rim, kind: DimKind::Diameter, offset: 8.0 });
+            self.drawing.dimensions.push(Dimension { view: Some(id.to_string()), a: centre, b: rim, kind: DimKind::Diameter, offset: 8.0, ..Default::default() });
         }
     }
 
@@ -428,7 +680,7 @@ impl DrawingDoc {
         let assembly = source.ends_with(".assembly.json");
         for (look, at) in [(Look::Front, [front_x, front_y]), (Look::Top, [front_x, top_y]), (Look::Right, [side_x, front_y]), (Look::Iso, [iso_x, front_y])] {
             let id = self.fresh_id(look, false);
-            self.drawing.views.push(View { id, source: source.clone(), look, at, scale, hidden: look != Look::Iso && !assembly, cut: None, exploded: 0.0, detail: None });
+            self.drawing.views.push(View { id, source: source.clone(), look, at, scale, hidden: look != Look::Iso && !assembly, cut: None, exploded: 0.0, detail: None, broken: None });
         }
         self.stale = true;
     }
@@ -553,6 +805,17 @@ impl DrawingDoc {
             }
         };
         let line = match dimension.kind {
+            DimKind::Angle => {
+                // The arc, as its chord: near enough to pick it by.
+                let c = match (&dimension.view, dimension.c?) {
+                    (None, c) => [c[0], c[1]],
+                    (Some(id), c) => drawing::on_sheet(self.view(id)?, &self.shown.get(id)?.1.projection, c),
+                };
+                let (from, to) = drawing::angle_span(a, b, c);
+                let radius = dimension.offset.abs().max(4.0);
+                let on = |degrees: f64| [a[0] + radius * degrees.to_radians().cos(), a[1] + radius * degrees.to_radians().sin()];
+                [on(from), on(to)]
+            }
             DimKind::Diameter | DimKind::Radius => {
                 let r = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt().max(1e-9);
                 let out = [(b[0] - a[0]) / r, (b[1] - a[1]) / r];
@@ -726,13 +989,23 @@ impl DrawingDoc {
         // The tool in hand.
         let changed = match self.tool {
             Tool::Select => self.select_tool(ui, rect, &response, pointer, reach),
+            Tool::Place => self.place_tool(ui, rect, &painter, &response, pointer),
+            Tool::Trim | Tool::Offset | Tool::Mirror => self.edit_tool(ui, rect, &painter, &response, pointer, snapped, reach),
             _ => self.draw_tool(ui, rect, &painter, &response, pointer, snapped, reach),
         };
+        for guide in &self.guides {
+            painter.extend(egui::Shape::dashed_line(&[self.to_screen(rect, guide[0]), self.to_screen(rect, guide[1])], Stroke::new(1.0, theme::accent()), 5.0, 4.0));
+        }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.typing.is_none() {
-            if self.clicks.is_empty() {
+            if self.clicks.is_empty() || self.tool == Tool::Place {
                 self.tool = Tool::Select;
+                self.placing = None;
             }
             self.clicks.clear();
+            self.typed.clear();
+        }
+        if self.tool != Tool::Place {
+            self.placing = None;
         }
         self.type_text(ui, rect);
 
@@ -769,6 +1042,10 @@ impl DrawingDoc {
             let from = ui.input(|i| i.pointer.press_origin()).map(|p| self.to_sheet(rect, p));
             self.dragging = from.and_then(|p| self.pick(p, reach));
             if let Some(pick) = self.dragging.clone() {
+                if let (Pick::View(id), Some(from)) = (&pick, from) {
+                    let at = self.view(id).map_or(from, |v| v.at);
+                    self.grab = [at[0] - from[0], at[1] - from[1]];
+                }
                 self.selected = Some(pick);
                 self.changed();
             }
@@ -781,7 +1058,18 @@ impl DrawingDoc {
                 Some(pick) => {
                     let step = |p: &mut P2| *p = [p[0] + by[0], p[1] + by[1]];
                     match pick {
-                        Pick::View(id) => drop(self.drawing.views.iter_mut().find(|v| v.id == id).map(|v| step(&mut v.at))),
+                        Pick::View(id) => {
+                            // It follows the pointer, and falls into line with the other views when it is nearly
+                            // level with one or straight above it. Alt lets it sit anywhere.
+                            if let Some(p) = pointer {
+                                let free = [p[0] + self.grab[0], p[1] + self.grab[1]];
+                                let (at, guides) = if ui.input(|i| i.modifiers.alt) { (free, vec![]) } else { self.aligned(Some(&id), free) };
+                                self.guides = guides;
+                                if let Some(view) = self.drawing.views.iter_mut().find(|v| v.id == id) {
+                                    view.at = at;
+                                }
+                            }
+                        }
                         Pick::Note(i) => drop(self.drawing.notes.get_mut(i).map(|n| step(&mut n.at))),
                         Pick::Balloon(i) => drop(self.drawing.balloons.get_mut(i).map(|b| step(&mut b.at))),
                         Pick::PartsList => drop(self.drawing.parts_list.as_mut().map(step)),
@@ -790,6 +1078,7 @@ impl DrawingDoc {
                             if let (Some(at), Some((a, b, _))) = (pointer, self.drawing.dimensions.get(i).and_then(|d| self.dimension_line(d))) {
                                 let dimension = &mut self.drawing.dimensions[i];
                                 match dimension.kind {
+                                    DimKind::Angle => dimension.offset = ((at[0] - a[0]).hypot(at[1] - a[1])).max(4.0),
                                     DimKind::Diameter | DimKind::Radius => dimension.offset = (((at[0] - a[0]).powi(2) + (at[1] - a[1]).powi(2)).sqrt() - ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()).max(4.0),
                                     kind => {
                                         let (_, out) = Self::directions(kind, a, b);
@@ -818,8 +1107,19 @@ impl DrawingDoc {
         if response.drag_stopped() {
             // Views and words come to rest on whole half millimetres.
             let tidy = |p: &mut P2| *p = [(p[0] * 2.0).round() / 2.0, (p[1] * 2.0).round() / 2.0];
+            self.guides.clear();
             match self.dragging.take() {
-                Some(Pick::View(id)) => drop(self.drawing.views.iter_mut().find(|v| v.id == id).map(|v| tidy(&mut v.at))),
+                // A view in line with another stays exactly in line; only a free one is tidied.
+                Some(Pick::View(id)) => {
+                    let others: Vec<P2> = self.drawing.views.iter().filter(|v| v.id != id).map(|v| v.at).collect();
+                    if let Some(view) = self.drawing.views.iter_mut().find(|v| v.id == id) {
+                        for k in 0..2 {
+                            if !others.iter().any(|o| o[k] == view.at[k]) {
+                                view.at[k] = (view.at[k] * 2.0).round() / 2.0;
+                            }
+                        }
+                    }
+                }
                 Some(Pick::Note(i)) => drop(self.drawing.notes.get_mut(i).map(|n| tidy(&mut n.at))),
                 _ => {}
             }
@@ -873,9 +1173,45 @@ impl DrawingDoc {
                 here.at[0] = last.at[0];
             }
         }
+        // A size typed while a line, rectangle or circle is being pulled out makes it exactly that big.
+        let mut enter = false;
+        if matches!(self.tool, Tool::Line | Tool::Rectangle | Tool::Circle) && !self.clicks.is_empty() && self.typing.is_none() {
+            let typed = &mut self.typed;
+            ui.input(|i| {
+                for event in &i.events {
+                    match event {
+                        egui::Event::Text(text) => typed.extend(text.chars().filter(|c| c.is_ascii_digit() || ".,x ".contains(*c))),
+                        egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. } => drop(typed.pop()),
+                        egui::Event::Key { key: egui::Key::Enter, pressed: true, .. } => enter = true,
+                        _ => {}
+                    }
+                }
+            });
+            let sizes: Vec<f64> = self.typed.replace(',', ".").split(['x', ' ']).filter_map(|s| s.trim().parse::<f64>().ok()).filter(|v| *v > 0.0).collect();
+            if let (Some(from), Some(size)) = (self.clicks.last().map(|c| c.at), sizes.first().copied()) {
+                let (dx, dy) = (here.at[0] - from[0], here.at[1] - from[1]);
+                let far = dx.hypot(dy);
+                let way = if far < 1e-9 { [1.0, 0.0] } else { [dx / far, dy / far] };
+                here.at = match self.tool {
+                    Tool::Line => [from[0] + way[0] * size, from[1] + way[1] * size],
+                    Tool::Circle => [from[0] + way[0] * size / 2.0, from[1] + way[1] * size / 2.0],
+                    _ => [from[0] + size * if dx < 0.0 { -1.0 } else { 1.0 }, sizes.get(1).map_or(here.at[1], |h| from[1] + h * if dy < 0.0 { -1.0 } else { 1.0 })],
+                };
+                here.view = None;
+            }
+            enter &= !sizes.is_empty();
+        } else {
+            self.typed.clear();
+        }
+        let exact = !self.typed.is_empty();
         if here.view.is_none() {
             here.model = [here.at[0], here.at[1], 0.0];
         }
+        let hovered_line = (self.tool == Tool::Auxiliary && self.clicks.is_empty()).then(|| self.line_under(raw, reach * 1.5)).flatten();
+        let band = match (self.tool, self.clicks.as_slice()) {
+            (Tool::Break, [first]) => self.page.views.iter().find(|v| Some(&v.0) == first.view.as_ref()).map(|v| (v.1, v.2)),
+            _ => None,
+        };
         let screen = |p: P2| self.to_screen(rect, p);
         let ghost = Stroke::new(1.5, theme::accent());
         if snapped.is_some() {
@@ -925,6 +1261,37 @@ impl DrawingDoc {
                 painter.line_segment([screen(target.at), screen(raw)], ghost);
                 painter.circle_stroke(screen(raw), 4.0 * self.zoom, ghost);
             }
+            (Tool::Angle, [corner]) => drop(painter.line_segment([screen(corner.at), screen(here.at)], ghost)),
+            (Tool::Angle, [corner, one]) => {
+                painter.line_segment([screen(corner.at), screen(one.at)], ghost);
+                painter.line_segment([screen(corner.at), screen(here.at)], ghost);
+            }
+            (Tool::Angle, [corner, one, other]) => {
+                let (from, to) = drawing::angle_span(corner.at, one.at, other.at);
+                let radius = length(corner.at, raw).max(4.0);
+                let points: Vec<Pos2> = (0..=40).map(|k| (from + (to - from) * k as f64 / 40.0).to_radians()).map(|a| screen([corner.at[0] + radius * a.cos(), corner.at[1] + radius * a.sin()])).collect();
+                painter.add(egui::Shape::line(points, ghost));
+                say(raw, format!("{:.1}°", to - from));
+            }
+            (Tool::Break, [first]) => {
+                if let Some((low, high)) = band {
+                    // The stretch that would be left out, across the whole view.
+                    let across = (raw[0] - first.at[0]).abs() >= (raw[1] - first.at[1]).abs();
+                    let (a, b) = if across { ([first.at[0], low[1] - 3.0], [raw[0], high[1] + 3.0]) } else { ([low[0] - 3.0, first.at[1]], [high[0] + 3.0, raw[1]]) };
+                    let strip = Rect::from_two_pos(screen(a), screen(b));
+                    painter.rect_filled(strip, 0.0, theme::accent().gamma_multiply(0.15));
+                    painter.rect_stroke(strip, 0.0, ghost, egui::StrokeKind::Middle);
+                }
+            }
+            (Tool::Auxiliary, []) => {
+                if let Some((ends, ..)) = &hovered_line {
+                    painter.line_segment([screen(ends[0]), screen(ends[1])], Stroke::new(3.0, theme::accent()));
+                }
+            }
+            (Tool::Auxiliary, [edge]) => {
+                painter.extend(egui::Shape::dashed_line(&[screen(edge.at), screen(raw)], ghost, 5.0, 4.0));
+                painter.rect_stroke(Rect::from_center_size(screen(raw), egui::vec2(60.0, 40.0)), 2.0, ghost, egui::StrokeKind::Middle);
+            }
             (Tool::Detail, [centre]) => {
                 painter.circle_stroke(screen(centre.at), length(centre.at, raw) as f32 * self.zoom, ghost);
             }
@@ -935,11 +1302,15 @@ impl DrawingDoc {
             }
             _ => {}
         }
+        if exact {
+            say([here.at[0], here.at[1] - 14.0 / self.zoom as f64], format!("{} ⏎", self.typed.trim()));
+        }
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        if !response.clicked() {
+        if !(response.clicked() || enter) {
             return false;
         }
         let _ = (drafting, reach);
+        self.typed.clear();
         let pen = self.pen;
         match (self.tool, self.clicks.clone().as_slice()) {
             (Tool::Line, [.., last]) => {
@@ -962,7 +1333,7 @@ impl DrawingDoc {
                 self.clicks.clear();
             }
             (Tool::Circle, [centre]) => {
-                let radius = (length(centre.at, here.at) * 2.0).round() / 2.0;
+                let radius = if exact { length(centre.at, here.at) } else { (length(centre.at, here.at) * 2.0).round() / 2.0 };
                 if radius > 1e-6 {
                     self.changed();
                     self.drawing.draft.push(Entity::Circle { center: centre.at, radius, pen });
@@ -992,7 +1363,7 @@ impl DrawingDoc {
                     None => [centre[0] + dx / away * radius, centre[1] + dy / away * radius, 0.0],
                 };
                 self.changed();
-                self.drawing.dimensions.push(Dimension { view: first.view.clone(), a: centre, b, kind: DimKind::Diameter, offset: ((away - radius * scale).max(4.0) * 2.0).round() / 2.0 });
+                self.drawing.dimensions.push(Dimension { view: first.view.clone(), a: centre, b, kind: DimKind::Diameter, offset: ((away - radius * scale).max(4.0) * 2.0).round() / 2.0, ..Default::default() });
                 self.clicks.clear();
             }
             (Tool::Dimension, [first]) => {
@@ -1004,7 +1375,7 @@ impl DrawingDoc {
             (Tool::Dimension, [first, second]) => {
                 let (kind, offset) = Self::placed(first.at, second.at, raw);
                 self.changed();
-                self.drawing.dimensions.push(Dimension { view: first.view.clone(), a: first.model, b: second.model, kind, offset });
+                self.drawing.dimensions.push(Dimension { view: first.view.clone(), a: first.model, b: second.model, kind, offset, ..Default::default() });
                 self.clicks.clear();
             }
             (Tool::Note, _) => {
@@ -1019,12 +1390,72 @@ impl DrawingDoc {
                 self.typing = Some((Pick::Entity(self.drawing.draft.len() - 1), String::new()));
                 self.tool = Tool::Select;
             }
+            (Tool::Angle, []) if snapped.is_none() => {} // an angle starts on a corner
+            (Tool::Angle, [first] | [first, _]) => {
+                if snapped.is_some() && here.view == first.view && length(first.at, here.at) > 1e-6 {
+                    self.clicks.push(here);
+                }
+            }
+            (Tool::Angle, [corner, one, other]) => {
+                self.changed();
+                self.drawing.dimensions.push(Dimension { view: corner.view.clone(), a: corner.model, b: one.model, c: Some(other.model), kind: DimKind::Angle, offset: (length(corner.at, raw).max(4.0) * 2.0).round() / 2.0, ..Default::default() });
+                self.clicks.clear();
+            }
+            (Tool::Break, []) => {
+                if let Some((view, shown)) = self.view_under(raw).filter(|(v, _)| v.detail.is_none()) {
+                    let q = view.unplace(&shown.projection, raw);
+                    self.clicks.push(Snap { at: raw, view: Some(view.id.clone()), model: [q[0], q[1], 0.0], circle: None });
+                }
+            }
+            (Tool::Break, [first]) => {
+                let across = (raw[0] - first.at[0]).abs() >= (raw[1] - first.at[1]).abs();
+                let end = first.view.as_ref().and_then(|id| Some((self.view(id)?, self.shown.get(id)?))).map(|(view, (_, shown))| view.unplace(&shown.projection, raw));
+                if let Some(end) = end {
+                    let k = if across { 0 } else { 1 };
+                    let (from, to) = (first.model[k].min(end[k]), first.model[k].max(end[k]));
+                    if to - from > 0.5 {
+                        self.changed();
+                        if let Some(view) = self.drawing.views.iter_mut().find(|v| Some(&v.id) == first.view.as_ref()) {
+                            view.broken = Some(Break { across, from: (from * 10.0).round() / 10.0, to: (to * 10.0).round() / 10.0 });
+                        }
+                    }
+                }
+                self.clicks.clear();
+                self.tool = Tool::Select;
+            }
+            (Tool::Auxiliary, []) => {
+                if let Some((ends, direction, view)) = hovered_line {
+                    self.clicks.push(Snap { at: [(ends[0][0] + ends[1][0]) / 2.0, (ends[0][1] + ends[1][1]) / 2.0], view: Some(view.id), model: [direction[0], direction[1], 0.0], circle: None });
+                }
+            }
+            (Tool::Auxiliary, [edge]) => {
+                if let Some(parent) = edge.view.as_ref().and_then(|id| self.view(id)).cloned() {
+                    // Square to the edge, from the side the pointer went to (the far side, in first angle).
+                    let (right, up, _) = parent.look.basis();
+                    let model = |v: P2| [0, 1, 2].map(|k| right[k] * v[0] + up[k] * v[1]);
+                    let along = [edge.model[0], edge.model[1]];
+                    let mut out = [-along[1], along[0]];
+                    if (raw[0] - edge.at[0]) * out[0] + (raw[1] - edge.at[1]) * out[1] < 0.0 {
+                        out = [-out[0], -out[1]];
+                    }
+                    let side = if self.first_angle { -1.0 } else { 1.0 };
+                    let toward = model(out).map(|c| c * side);
+                    let e = model(along);
+                    // Up on the paper is chosen so that the edge lies level in the new view.
+                    let look = Look::facing(toward, [toward[1] * e[2] - toward[2] * e[1], toward[2] * e[0] - toward[0] * e[2], toward[0] * e[1] - toward[1] * e[0]]);
+                    self.changed();
+                    let id = self.fresh_id(look, false);
+                    self.drawing.views.push(View { id: id.clone(), look, at: [raw[0].round(), raw[1].round()], cut: None, detail: None, broken: None, ..parent });
+                    self.selected = Some(Pick::View(id));
+                }
+                self.clicks.clear();
+                self.tool = Tool::Select;
+            }
             (Tool::Detail, []) => {
                 // A spot in a view that is not itself a detail.
                 let found = self.page.views.iter().find(|(_, low, high)| raw[0] >= low[0] && raw[0] <= high[0] && raw[1] >= low[1] && raw[1] <= high[1]).map(|v| v.0.clone());
                 if let Some((view, (_, shown))) = found.and_then(|id| Some((self.view(&id)?.clone(), self.shown.get(&id)?))).filter(|(v, _)| v.detail.is_none()) {
-                    let middle = view.middle(&shown.projection);
-                    let q = [middle[0] + (raw[0] - view.at[0]) / view.scale, middle[1] + (raw[1] - view.at[1]) / view.scale];
+                    let q = view.unplace(&shown.projection, raw);
                     let (right, up, _) = view.look.basis();
                     let model = [right[0] * q[0] + up[0] * q[1], right[1] * q[0] + up[1] * q[1], right[2] * q[0] + up[2] * q[1]];
                     self.clicks.push(Snap { at: raw, view: Some(view.id.clone()), model, circle: None });
@@ -1040,7 +1471,7 @@ impl DrawingDoc {
                     self.changed();
                     let id = (1..).map(|n| format!("detail {n}")).find(|id| self.view(id).is_none()).unwrap_or_default();
                     let radius = length(centre.at, rim.at) / parent.scale;
-                    self.drawing.views.push(View { id, at: [raw[0].round(), raw[1].round()], scale: parent.scale * 2.0, detail: Some(Detail { at: centre.model, radius: (radius * 2.0).round() / 2.0 }), ..parent });
+                    self.drawing.views.push(View { id, at: [raw[0].round(), raw[1].round()], scale: parent.scale * 2.0, detail: Some(Detail { at: centre.model, radius: (radius * 2.0).round() / 2.0 }), broken: None, ..parent });
                 }
                 self.clicks.clear();
                 self.tool = Tool::Select;
@@ -1049,8 +1480,7 @@ impl DrawingDoc {
                 // The part of an assembly nearest the click.
                 let found = self.page.views.iter().find(|(_, low, high)| raw[0] >= low[0] && raw[0] <= high[0] && raw[1] >= low[1] && raw[1] <= high[1]).map(|v| v.0.clone());
                 if let Some((view, (_, shown))) = found.and_then(|id| Some((self.view(&id)?.clone(), self.shown.get(&id)?))) {
-                    let middle = view.middle(&shown.projection);
-                    let on_sheet = |q: P2| [view.at[0] + (q[0] - middle[0]) * view.scale, view.at[1] + (q[1] - middle[1]) * view.scale];
+                    let on_sheet = |q: P2| view.place(&shown.projection, q);
                     let nearest = shown.parts.iter().enumerate().map(|(i, (_, at))| (length(on_sheet(*at), raw), i, on_sheet(*at))).min_by(|a, b| a.0.total_cmp(&b.0));
                     if let Some((_, part, at)) = nearest {
                         self.clicks.push(Snap { at, view: Some(view.id.clone()), model: [part as f64, 0.0, 0.0], circle: None });
@@ -1063,6 +1493,68 @@ impl DrawingDoc {
                 self.clicks.clear();
             }
             _ => self.clicks.push(here),
+        }
+        self.stale = true;
+        true
+    }
+
+    /// Trim, offset and mirror what is drawn on the sheet.
+    #[allow(clippy::too_many_arguments)]
+    fn edit_tool(&mut self, ui: &mut egui::Ui, rect: Rect, painter: &egui::Painter, response: &egui::Response, pointer: Option<P2>, snapped: Option<Snap>, reach: f64) -> bool {
+        if response.dragged_by(egui::PointerButton::Primary) {
+            self.pan += response.drag_delta();
+        }
+        let Some(raw) = pointer else { return false };
+        let here = snapped.map_or([(raw[0] * 2.0).round() / 2.0, (raw[1] * 2.0).round() / 2.0], |s| s.at);
+        let ghost = Stroke::new(2.0, theme::accent());
+        let near = self.drawing.draft.iter().enumerate().filter(|(_, e)| self.tool == Tool::Mirror || !matches!(e, Entity::Text { .. })).map(|(i, e)| (entity_distance(e, raw), i)).filter(|(d, _)| *d < reach * 1.5).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, i)| i);
+        let choosing_axis = self.tool == Tool::Mirror && self.clicks.len() < 2;
+        let show = |e: &Entity, stroke: Stroke| match e {
+            Entity::Line { a, b, .. } => drop(painter.line_segment([self.to_screen(rect, *a), self.to_screen(rect, *b)], stroke)),
+            Entity::Circle { center, radius, .. } => drop(painter.circle_stroke(self.to_screen(rect, *center), *radius as f32 * self.zoom, stroke)),
+            Entity::Arc { center, radius, from, to, .. } => {
+                let sweep = (to - from).rem_euclid(360.0);
+                let points: Vec<Pos2> = (0..=40).map(|k| (from + sweep * k as f64 / 40.0).to_radians()).map(|a| self.to_screen(rect, [center[0] + radius * a.cos(), center[1] + radius * a.sin()])).collect();
+                painter.add(egui::Shape::line(points, stroke));
+            }
+            Entity::Text { at, .. } => drop(painter.circle_filled(self.to_screen(rect, *at), 4.0, stroke.color)),
+        };
+        // What a click would do, shown first.
+        let made: Vec<Entity> = match (self.tool, near.filter(|_| !choosing_axis).and_then(|i| self.drawing.draft.get(i))) {
+            (Tool::Offset, Some(e)) => offset_entity(e, raw, self.offset_by).into_iter().collect(),
+            (Tool::Mirror, Some(e)) => vec![mirror_entity(e, self.clicks[0].at, self.clicks[1].at)],
+            (Tool::Trim, Some(e)) => {
+                let others: Vec<&Entity> = self.drawing.draft.iter().enumerate().filter(|(k, _)| Some(*k) != near).map(|(_, o)| o).collect();
+                show(e, Stroke::new(2.5, theme::bad()));
+                trim_entity(e, raw, &others)
+            }
+            _ => vec![],
+        };
+        for e in &made {
+            show(e, ghost);
+        }
+        if let (Tool::Mirror, [first, rest @ ..]) = (self.tool, self.clicks.as_slice()) {
+            let end = rest.first().map_or(here, |s| s.at);
+            painter.extend(egui::Shape::dashed_line(&[self.to_screen(rect, first.at), self.to_screen(rect, end)], Stroke::new(1.5, theme::accent()), 8.0, 4.0));
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        if !response.clicked() {
+            return false;
+        }
+        if choosing_axis {
+            if self.clicks.first().is_none_or(|f| gap2(f.at, here) > 1e-6) {
+                self.clicks.push(Snap { at: here, view: None, model: [here[0], here[1], 0.0], circle: None });
+            }
+            return false;
+        }
+        let Some(index) = near else { return false };
+        self.changed();
+        match self.tool {
+            Tool::Trim => {
+                // The pieces that are left take the place of the whole.
+                self.drawing.draft.splice(index..=index, made);
+            }
+            _ => self.drawing.draft.extend(made),
         }
         self.stale = true;
         true
@@ -1117,41 +1609,55 @@ impl DrawingDoc {
     /// The Drawing tab: views of parts, what is written on them, and getting the sheet out.
     pub fn ribbon_drawing(&mut self, ui: &mut egui::Ui, files: &[String]) -> bool {
         let before = (self.undo.len(), self.drawing.clone());
-        // Which file the next view shows.
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.add_space(5.0);
-            ui.label(RichText::new("Views of").size(11.5).color(theme::muted()));
-            let name = |f: &str| f.trim_end_matches(".json").trim_end_matches(".sprocky").trim_end_matches(".assembly").to_string();
-            egui::ComboBox::from_id_salt("drawing of").width(130.0).selected_text(if self.of.is_empty() { "choose a part".to_string() } else { name(&self.of) }).show_ui(ui, |ui| {
-                for file in files {
-                    ui.selectable_value(&mut self.of, file.clone(), format!("{}{}", name(file), if file.ends_with(".assembly.json") { "  (assembly)" } else { "" }));
+        // Put a part on the sheet: choose it, and its front view follows the pointer until a click.
+        let name = |f: &str| f.trim_end_matches(".json").trim_end_matches(".sprocky").trim_end_matches(".assembly").to_string();
+        let adding = self.tool == Tool::Place && self.placing.as_ref().is_some_and(|p| p.parent.is_none());
+        let add = bar_button(ui, icon::PLUS_SQUARE, Some("Add part"), adding, true, None).on_hover_text("Put a part or assembly of the project on the sheet. You can also drag one in from the project list.");
+        egui::Popup::menu(&add).show(|ui| {
+            ui.set_min_width(190.0);
+            for file in files {
+                let glyph = if file.ends_with(".assembly.json") { icon::STACK } else { icon::CUBE };
+                if ui.button(format!("{glyph}  {}", name(file))).clicked() {
+                    self.begin_placing(file);
+                    ui.close();
                 }
-                if files.is_empty() {
-                    ui.label(RichText::new("Save a part into the project first.").color(theme::faint()));
-                }
-            });
+            }
+            if files.is_empty() {
+                ui.label(RichText::new("Save a part into the project first.").color(theme::faint()));
+            }
         });
-        ui.add_space(4.0);
-        let have = !self.of.is_empty();
-        if bar_button(ui, icon::SQUARES_FOUR, Some("Standard"), false, have, None).on_hover_text("Front, top, right and isometric views, at a scale that fits the sheet").clicked() {
+        let have = !self.of.is_empty() || !self.drawing.views.is_empty();
+        if self.of.is_empty() {
+            self.of = self.drawing.views.first().map(|v| v.source.clone()).unwrap_or_default();
+        }
+        let projecting = self.tool == Tool::Place && self.placing.as_ref().is_some_and(|p| p.parent.is_some());
+        if bar_button(ui, icon::ARROWS_OUT_CARDINAL, Some("Projected"), projecting, !self.drawing.views.is_empty(), None).on_hover_text("More views of the selected view's part, lined up with it: move away from it across, up or on a diagonal and click").clicked() {
+            self.begin_projecting();
+        }
+        if bar_button(ui, icon::SQUARES_FOUR, Some("Standard"), false, have, None).on_hover_text(format!("Front, top, right and isometric views{}, laid out at a scale that fits the sheet", if self.of.is_empty() { String::new() } else { format!(" of {}", name(&self.of)) })).clicked() {
+            if let Some(Pick::View(id)) = &self.selected {
+                self.of = self.view(id).map(|v| v.source.clone()).unwrap_or(self.of.clone());
+            }
             self.standard_views();
         }
-        for (look, glyph) in [(Look::Front, icon::SQUARE), (Look::Top, icon::ARROW_LINE_DOWN), (Look::Right, icon::ARROW_LINE_LEFT), (Look::Iso, icon::CUBE)] {
-            if bar_button(ui, glyph, Some(if look == Look::Iso { "Iso" } else { look.name() }), false, have, None).on_hover_text(format!("Add a view from the {}", look.name().to_lowercase())).clicked() {
-                self.add_view(look, false);
-            }
-        }
         if bar_button(ui, icon::SQUARE_HALF, Some("Section"), false, have, None).on_hover_text("Add a view cut through the middle of the part. Choose which way it looks, and how deep it cuts, on the left.").clicked() {
+            if let Some(Pick::View(id)) = &self.selected {
+                self.of = self.view(id).map(|v| v.source.clone()).unwrap_or(self.of.clone());
+            }
             self.add_view(Look::Right, true);
         }
+        self.tool_buttons(ui, &[
+            (Tool::Detail, icon::MAGNIFYING_GLASS_PLUS, "Detail", "Show a small area larger: click the spot in a view, how much to take in, then where the detail goes"),
+            (Tool::Break, icon::ARROWS_IN_LINE_HORIZONTAL, "Break", "Leave out a stretch of a long part: click in a view where the stretch begins and where it ends"),
+            (Tool::Auxiliary, icon::ANGLE, "Auxiliary", "Look square at a slanted face: click its edge in a view, then where the new view goes"),
+        ]);
         bar_rule(ui);
         self.tool_buttons(ui, &[
             (Tool::Select, icon::CURSOR, "Select", "Select, move and delete what is on the sheet"),
             (Tool::Dimension, icon::RULER, "Dimension", "Click two corners, or a circle, then where the size goes"),
+            (Tool::Angle, icon::ANGLE, "Angle", "Click the corner, a point on each side, then where the arc goes"),
             (Tool::Note, icon::TEXT_T, "Note", "Click where a note goes, and type it"),
             (Tool::Balloon, icon::CHAT_CIRCLE, "Balloon", "On a view of an assembly: click a part, then where its number goes"),
-            (Tool::Detail, icon::MAGNIFYING_GLASS_PLUS, "Detail", "Show a small area larger: click the spot in a view, how much to take in, then where the detail goes"),
         ]);
         let listed = self.drawing.parts_list.is_some();
         if bar_button(ui, icon::LIST_NUMBERS, Some("Parts list"), listed, true, None).on_hover_text("A table of the assembly's parts, numbered to match the balloons").clicked() {
@@ -1181,8 +1687,22 @@ impl DrawingDoc {
             (Tool::Circle, icon::CIRCLE, "Circle", "Click the centre, then a point on the circle"),
             (Tool::Arc, icon::ARROW_BEND_UP_RIGHT, "Arc", "Click the centre, where it starts, and where it ends (anticlockwise)"),
             (Tool::Text, icon::TEXT_T, "Text", "Click where the words go, and type them"),
-            (Tool::Dimension, icon::RULER, "Dimension", "Click two ends, or a circle, then where the size goes"),
         ]);
+        bar_rule(ui);
+        self.tool_buttons(ui, &[
+            (Tool::Trim, icon::SCISSORS, "Trim", "Cut a piece of a line, circle or arc away, back to where it meets the others"),
+            (Tool::Offset, icon::COPY_SIMPLE, "Offset", "A copy of a line, circle or arc a set distance away"),
+            (Tool::Mirror, icon::FLIP_HORIZONTAL, "Mirror", "Click two points of a line to mirror about, then each thing to mirror"),
+            (Tool::Dimension, icon::RULER, "Dimension", "Click two ends, or a circle, then where the size goes"),
+            (Tool::Angle, icon::ANGLE, "Angle", "Click the corner, a point on each side, then where the arc goes"),
+        ]);
+        if self.tool == Tool::Offset {
+            ui.vertical(|ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Offset by").size(11.5).color(theme::muted()));
+                ui.add(egui::DragValue::new(&mut self.offset_by).range(0.1..=1000.0).speed(0.25).suffix(" mm"));
+            });
+        }
         bar_rule(ui);
         // The line the next thing is drawn with.
         for (pen, glyph, name, tip) in [(Pen::Thick, icon::MINUS, "Outline", "A thick line: outlines"), (Pen::Thin, icon::LINE_VERTICAL, "Thin", "A thin line"), (Pen::Hidden, icon::DOTS_THREE, "Hidden", "A dashed line: what is behind"), (Pen::Centre, icon::DOTS_SIX, "Centre", "Long and short dashes: centre lines")] {
@@ -1302,7 +1822,7 @@ impl DrawingDoc {
         heading(ui, "Views");
         if edit.views.is_empty() {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new("None yet. Choose a part in the bar above and press Standard, or draw on the sheet with the Draft tab.").size(12.0).color(theme::faint())).wrap());
+                ui.add(egui::Label::new(RichText::new("None yet. Drag a part in from the project list, or use Add part in the bar above. To draw on the sheet yourself, use the Draft tab.").size(12.0).color(theme::faint())).wrap());
             });
         }
         let mut select = None;
@@ -1341,6 +1861,13 @@ impl DrawingDoc {
             if cut != view.cut.is_some() {
                 view.cut = cut.then_some(0.0);
             }
+            if view.broken.is_some() {
+                let mut keep = true;
+                row(ui, "Break", &mut |ui| keep = !ui.button("Make whole again").clicked());
+                if !keep {
+                    view.broken = None;
+                }
+            }
             if view.source.ends_with(".assembly.json") {
                 let mut apart = view.exploded * 100.0;
                 row(ui, "Exploded", &mut |ui| drop(ui.add(egui::Slider::new(&mut apart, 0.0..=100.0).suffix("%").fixed_decimals(0).step_by(5.0))));
@@ -1350,6 +1877,74 @@ impl DrawingDoc {
         if let Some(id) = select {
             self.selected = Some(Pick::View(id));
             self.tool = Tool::Select;
+        }
+        // The dimension that is selected: what stands before and after its size.
+        if let Some(d) = match self.selected { Some(Pick::Dimension(i)) => edit.dimensions.get_mut(i), _ => None } {
+            heading(ui, "Dimension");
+            row(ui, "Before", &mut |ui| drop(ui.add(egui::TextEdit::singleline(&mut d.prefix).hint_text("2×").desired_width(70.0)).on_hover_text("Words before the size, such as how many times it applies")));
+            row(ui, "Tolerance", &mut |ui| {
+                ui.add(egui::DragValue::new(&mut d.plus).range(0.0..=100.0).speed(0.01).prefix("+")).on_hover_text("How much over the size is allowed. The same above and below reads ±.");
+                ui.add(egui::DragValue::new(&mut d.minus).range(0.0..=100.0).speed(0.01).prefix("−")).on_hover_text("How much under the size is allowed");
+            });
+            row(ui, "Fit", &mut |ui| drop(ui.add(egui::TextEdit::singleline(&mut d.fit).hint_text("H7").desired_width(70.0)).on_hover_text("A fit or a few words after the size")));
+            if d.view.is_some() {
+                let holding = d.hold.iter().filter(|h| h.is_some()).count();
+                let points = if d.c.is_some() { 3 } else { 2 };
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(if holding == points { "Follows the part when it changes." } else { "Measured between free points: it will not follow the part." }).size(11.5).color(theme::faint())).wrap());
+                });
+            }
+        }
+        // The drawn thing that is selected, by its numbers.
+        if let Some(e) = match self.selected { Some(Pick::Entity(i)) => edit.draft.get_mut(i), _ => None } {
+            let number = |ui: &mut egui::Ui, v: &mut f64| drop(ui.add(egui::DragValue::new(v).speed(0.25).max_decimals(2)));
+            match e {
+                Entity::Line { a, b, .. } => {
+                    heading(ui, "Line");
+                    row(ui, "From", &mut |ui| {
+                        number(ui, &mut a[0]);
+                        number(ui, &mut a[1]);
+                    });
+                    row(ui, "To", &mut |ui| {
+                        number(ui, &mut b[0]);
+                        number(ui, &mut b[1]);
+                    });
+                    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                    let (mut long, mut turn) = (dx.hypot(dy), dy.atan2(dx).to_degrees());
+                    let was = (long, turn);
+                    row(ui, "Length", &mut |ui| drop(ui.add(egui::DragValue::new(&mut long).range(0.01..=10000.0).speed(0.25).max_decimals(2).suffix(" mm"))));
+                    row(ui, "Angle", &mut |ui| drop(ui.add(egui::DragValue::new(&mut turn).speed(0.5).max_decimals(2).suffix("°"))));
+                    if (long, turn) != was {
+                        *b = [a[0] + long * turn.to_radians().cos(), a[1] + long * turn.to_radians().sin()];
+                    }
+                }
+                Entity::Circle { center, radius, .. } => {
+                    heading(ui, "Circle");
+                    row(ui, "Centre", &mut |ui| {
+                        number(ui, &mut center[0]);
+                        number(ui, &mut center[1]);
+                    });
+                    let mut across = *radius * 2.0;
+                    row(ui, "Diameter", &mut |ui| drop(ui.add(egui::DragValue::new(&mut across).range(0.01..=10000.0).speed(0.25).max_decimals(2).suffix(" mm"))));
+                    *radius = across / 2.0;
+                }
+                Entity::Arc { center, radius, from, to, .. } => {
+                    heading(ui, "Arc");
+                    row(ui, "Centre", &mut |ui| {
+                        number(ui, &mut center[0]);
+                        number(ui, &mut center[1]);
+                    });
+                    row(ui, "Radius", &mut |ui| drop(ui.add(egui::DragValue::new(radius).range(0.01..=10000.0).speed(0.25).max_decimals(2).suffix(" mm"))));
+                    row(ui, "From, to", &mut |ui| {
+                        ui.add(egui::DragValue::new(from).speed(0.5).max_decimals(1).suffix("°"));
+                        ui.add(egui::DragValue::new(to).speed(0.5).max_decimals(1).suffix("°"));
+                    });
+                }
+                Entity::Text { size, .. } => {
+                    heading(ui, "Text");
+                    row(ui, "Height", &mut |ui| drop(ui.add(egui::DragValue::new(size).range(1.5..=50.0).speed(0.1).suffix(" mm"))));
+                }
+            }
         }
         ui.add_space(10.0);
         egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
@@ -1485,6 +2080,208 @@ impl DrawingDoc {
             "problems": self.page.problems,
             "written_to": written,
         }))
+    }
+}
+
+fn gap2(a: P2, b: P2) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn segment_distance(p: P2, a: P2, b: P2) -> f64 {
+    let (ab, ap) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+    let t = if len2 < 1e-12 { 0.0 } else { ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0) };
+    gap2(p, [a[0] + ab[0] * t, a[1] + ab[1] * t])
+}
+
+fn turn_of(centre: P2, p: P2) -> f64 {
+    (p[1] - centre[1]).atan2(p[0] - centre[0]).to_degrees()
+}
+
+/// Whether a direction (degrees) lies on an arc running anticlockwise from `from` to `to`.
+fn on_arc(from: f64, to: f64, turn: f64) -> bool {
+    let sweep = (to - from).rem_euclid(360.0);
+    let sweep = if sweep < 1e-9 { 360.0 } else { sweep };
+    (turn - from).rem_euclid(360.0) <= sweep + 1e-6
+}
+
+fn entity_distance(e: &Entity, p: P2) -> f64 {
+    match e {
+        Entity::Line { a, b, .. } => segment_distance(p, *a, *b),
+        Entity::Circle { center, radius, .. } => (gap2(p, *center) - radius).abs(),
+        Entity::Arc { center, radius, from, to, .. } => {
+            if on_arc(*from, *to, turn_of(*center, p)) {
+                (gap2(p, *center) - radius).abs()
+            } else {
+                let end = |t: f64| [center[0] + radius * t.to_radians().cos(), center[1] + radius * t.to_radians().sin()];
+                gap2(p, end(*from)).min(gap2(p, end(*to)))
+            }
+        }
+        Entity::Text { at, text, size } => {
+            let inside = p[0] >= at[0] - 1.0 && p[0] <= at[0] + drawing::text_width(text, *size) + 1.0 && p[1] >= at[1] - 1.0 && p[1] <= at[1] + size * 1.2;
+            if inside { 0.0 } else { gap2(p, *at) }
+        }
+    }
+}
+
+/// A round thing as its middle, radius and, for an arc, where it runs from and to.
+fn round_of(e: &Entity) -> Option<(P2, f64, Option<(f64, f64)>)> {
+    match e {
+        Entity::Circle { center, radius, .. } => Some((*center, *radius, None)),
+        Entity::Arc { center, radius, from, to, .. } => Some((*center, *radius, Some((*from, *to)))),
+        _ => None,
+    }
+}
+
+/// Whether a point known to be on an entity's line or circle is on the entity itself.
+fn holds(e: &Entity, p: P2) -> bool {
+    match e {
+        Entity::Line { a, b, .. } => segment_distance(p, *a, *b) < 1e-6,
+        Entity::Arc { center, from, to, .. } => on_arc(*from, *to, turn_of(*center, p)),
+        _ => true,
+    }
+}
+
+/// Where two drawn things meet.
+fn meetings(one: &Entity, other: &Entity) -> Vec<P2> {
+    let found: Vec<P2> = match (one, other) {
+        (Entity::Line { a, b, .. }, Entity::Line { a: c, b: d, .. }) => {
+            let (r, s) = ([b[0] - a[0], b[1] - a[1]], [d[0] - c[0], d[1] - c[1]]);
+            let cross = r[0] * s[1] - r[1] * s[0];
+            if cross.abs() < 1e-12 {
+                vec![]
+            } else {
+                let t = ((c[0] - a[0]) * s[1] - (c[1] - a[1]) * s[0]) / cross;
+                vec![[a[0] + r[0] * t, a[1] + r[1] * t]]
+            }
+        }
+        (Entity::Line { a, b, .. }, round) | (round, Entity::Line { a, b, .. }) => match round_of(round) {
+            None => vec![],
+            Some((centre, radius, _)) => {
+                let (d, f) = ([b[0] - a[0], b[1] - a[1]], [a[0] - centre[0], a[1] - centre[1]]);
+                let (qa, qb, qc) = (d[0] * d[0] + d[1] * d[1], 2.0 * (f[0] * d[0] + f[1] * d[1]), f[0] * f[0] + f[1] * f[1] - radius * radius);
+                let disc = qb * qb - 4.0 * qa * qc;
+                if qa < 1e-18 || disc < 0.0 {
+                    vec![]
+                } else {
+                    [-1.0, 1.0].iter().map(|sign| (-qb + sign * disc.sqrt()) / (2.0 * qa)).map(|t| [a[0] + d[0] * t, a[1] + d[1] * t]).collect()
+                }
+            }
+        },
+        (one, other) => match (round_of(one), round_of(other)) {
+            (Some((c0, r0, _)), Some((c1, r1, _))) => {
+                let apart = gap2(c0, c1);
+                if apart < 1e-9 || apart > r0 + r1 || apart < (r0 - r1).abs() {
+                    vec![]
+                } else {
+                    let along = (r0 * r0 - r1 * r1 + apart * apart) / (2.0 * apart);
+                    let off = (r0 * r0 - along * along).max(0.0).sqrt();
+                    let way = [(c1[0] - c0[0]) / apart, (c1[1] - c0[1]) / apart];
+                    let foot = [c0[0] + way[0] * along, c0[1] + way[1] * along];
+                    vec![[foot[0] - way[1] * off, foot[1] + way[0] * off], [foot[0] + way[1] * off, foot[1] - way[0] * off]]
+                }
+            }
+            _ => vec![],
+        },
+    };
+    found.into_iter().filter(|p| holds(one, *p) && holds(other, *p)).collect()
+}
+
+/// What is left of a drawn thing when the piece under `at` is cut away, back to where it meets the others.
+/// Nothing is left of a thing that meets nothing.
+fn trim_entity(e: &Entity, at: P2, others: &[&Entity]) -> Vec<Entity> {
+    let cuts: Vec<P2> = others.iter().flat_map(|o| meetings(e, o)).collect();
+    match e {
+        Entity::Line { a, b, pen } => {
+            let d = [b[0] - a[0], b[1] - a[1]];
+            let len2 = (d[0] * d[0] + d[1] * d[1]).max(1e-18);
+            let along = |p: P2| ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / len2;
+            let point = |t: f64| [a[0] + d[0] * t, a[1] + d[1] * t];
+            let here = along(at).clamp(0.0, 1.0);
+            let low = cuts.iter().map(|p| along(*p)).filter(|t| *t < here && *t > 1e-9).fold(0.0, f64::max);
+            let high = cuts.iter().map(|p| along(*p)).filter(|t| *t > here && *t < 1.0 - 1e-9).fold(1.0, f64::min);
+            let mut left = vec![];
+            if low > 0.0 {
+                left.push(Entity::Line { a: *a, b: point(low), pen: *pen });
+            }
+            if high < 1.0 {
+                left.push(Entity::Line { a: point(high), b: *b, pen: *pen });
+            }
+            left
+        }
+        Entity::Circle { center, radius, pen } => {
+            let here = turn_of(*center, at);
+            // How far round from the click each meeting is, anticlockwise.
+            let mut round: Vec<f64> = cuts.iter().map(|p| (turn_of(*center, *p) - here).rem_euclid(360.0)).collect();
+            round.sort_by(f64::total_cmp);
+            round.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+            match (round.first(), round.last()) {
+                (Some(next), Some(before)) if round.len() >= 2 => vec![Entity::Arc { center: *center, radius: *radius, from: here + next, to: here + before, pen: *pen }],
+                _ => vec![],
+            }
+        }
+        Entity::Arc { center, radius, from, to, pen } => {
+            let sweep = (to - from).rem_euclid(360.0);
+            let sweep = if sweep < 1e-9 { 360.0 } else { sweep };
+            let along = |p: P2| (turn_of(*center, p) - from).rem_euclid(360.0);
+            let here = along(at).min(sweep);
+            let low = cuts.iter().map(|p| along(*p)).filter(|t| *t < here && *t > 1e-6).fold(0.0, f64::max);
+            let high = cuts.iter().map(|p| along(*p)).filter(|t| *t > here && *t < sweep - 1e-6).fold(sweep, f64::min);
+            let mut left = vec![];
+            if low > 0.0 {
+                left.push(Entity::Arc { center: *center, radius: *radius, from: *from, to: from + low, pen: *pen });
+            }
+            if high < sweep {
+                left.push(Entity::Arc { center: *center, radius: *radius, from: from + high, to: *to, pen: *pen });
+            }
+            left
+        }
+        Entity::Text { .. } => vec![e.clone()],
+    }
+}
+
+/// A copy of a line, circle or arc `by` mm away, on the side of `toward`.
+fn offset_entity(e: &Entity, toward: P2, by: f64) -> Option<Entity> {
+    match e {
+        Entity::Line { a, b, pen } => {
+            let long = gap2(*a, *b);
+            if long < 1e-9 {
+                return None;
+            }
+            let mut out = [-(b[1] - a[1]) / long, (b[0] - a[0]) / long];
+            if (toward[0] - a[0]) * out[0] + (toward[1] - a[1]) * out[1] < 0.0 {
+                out = [-out[0], -out[1]];
+            }
+            Some(Entity::Line { a: [a[0] + out[0] * by, a[1] + out[1] * by], b: [b[0] + out[0] * by, b[1] + out[1] * by], pen: *pen })
+        }
+        Entity::Circle { center, radius, pen } => {
+            let r = if gap2(toward, *center) > *radius { radius + by } else { radius - by };
+            (r > 1e-6).then_some(Entity::Circle { center: *center, radius: r, pen: *pen })
+        }
+        Entity::Arc { center, radius, from, to, pen } => {
+            let r = if gap2(toward, *center) > *radius { radius + by } else { radius - by };
+            (r > 1e-6).then_some(Entity::Arc { center: *center, radius: r, from: *from, to: *to, pen: *pen })
+        }
+        Entity::Text { .. } => None,
+    }
+}
+
+/// A drawn thing mirrored about the line through two points.
+fn mirror_entity(e: &Entity, p: P2, q: P2) -> Entity {
+    let long = gap2(p, q).max(1e-12);
+    let way = [(q[0] - p[0]) / long, (q[1] - p[1]) / long];
+    let flip = |v: P2| {
+        let along = (v[0] - p[0]) * way[0] + (v[1] - p[1]) * way[1];
+        let foot = [p[0] + way[0] * along, p[1] + way[1] * along];
+        [2.0 * foot[0] - v[0], 2.0 * foot[1] - v[1]]
+    };
+    let axis = way[1].atan2(way[0]).to_degrees();
+    match e {
+        Entity::Line { a, b, pen } => Entity::Line { a: flip(*a), b: flip(*b), pen: *pen },
+        Entity::Circle { center, radius, pen } => Entity::Circle { center: flip(*center), radius: *radius, pen: *pen },
+        // Mirrored, an arc runs the other way round: its ends change places.
+        Entity::Arc { center, radius, from, to, pen } => Entity::Arc { center: flip(*center), radius: *radius, from: (2.0 * axis - to).rem_euclid(360.0), to: (2.0 * axis - from).rem_euclid(360.0), pen: *pen },
+        Entity::Text { at, text, size } => Entity::Text { at: flip(*at), text: text.clone(), size: *size },
     }
 }
 
@@ -1624,6 +2421,130 @@ mod tests {
         let before = doc.drawing.clone();
         assert!(doc.agent(&json!({"balloon_every_part_of": "front"})).unwrap_err().contains("assembly"));
         assert_eq!(doc.drawing, before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_parts_show_both_sides_of_every_cylinder() {
+        let dir = std::env::temp_dir().join(format!("sprocky-drawing-round-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A plate with full round ends and a hole, and a round boss standing on it.
+        part_file(&dir, "link.sprocky.json", &[
+            r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"path","start":[0,0],"segments":[{"type":"line","to":[40,0]},{"type":"arc","via":[55,15],"to":[40,30]},{"type":"line","to":[0,30]},{"type":"arc","via":[-15,15],"to":[0,0]}]},"holes":[{"type":"circle","center":[0,15],"radius":6}]}]}}"#,
+            r#"{"cmd":"add","feature":{"id":"e","type":"extrude","sketch":"s","extent":{"type":"blind","distance":12}}}"#,
+            r#"{"cmd":"add","feature":{"id":"s2","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"circle","center":[40,15],"radius":9}}]}}"#,
+            r#"{"cmd":"add","feature":{"id":"e2","type":"extrude","sketch":"s2","extent":{"type":"blind","distance":30}}}"#,
+        ]);
+        let mesh = part_mesh(&dir.join("link.sprocky.json")).unwrap();
+        // From above, every cylinder is two upright lines: the boss at x = 31 and 49, seen; the hole at ±6, hidden;
+        // the round ends at -15 and 55.
+        let top = drawing::project(&mesh, Look::Top, true, None);
+        let upright_at = |lines: &[[P2; 2]], x: f64| lines.iter().filter(|l| (l[0][0] - x).abs() < 0.05 && (l[1][0] - x).abs() < 0.05).map(|l| (l[0][1] - l[1][1]).abs()).sum::<f64>();
+        for x in [31.0, 49.0] {
+            assert!((upright_at(&top.visible, x) - 18.0).abs() < 0.5, "the boss's side at x = {x}: {}", upright_at(&top.visible, x));
+        }
+        for x in [-15.0, 55.0] {
+            assert!((upright_at(&top.visible, x) - 12.0).abs() < 0.5, "the plate's end at x = {x}: {}", upright_at(&top.visible, x));
+        }
+        for x in [-6.0, 6.0] {
+            assert!((upright_at(&top.hidden, x) - 12.0).abs() < 0.5, "the hole's side at x = {x}: {}", upright_at(&top.hidden, x));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dimensions_follow_the_part_when_it_changes() {
+        let dir = std::env::temp_dir().join(format!("sprocky-drawing-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plate = |width: f64, hole_x: f64, hole_r: f64| {
+            part_file(&dir, "plate.sprocky.json", &[
+                &format!(r#"{{"cmd":"add","feature":{{"id":"s","type":"sketch","plane":"xy","profiles":[{{"outer":{{"type":"rect","min":[0,0],"max":[{width},40]}},"holes":[{{"type":"circle","center":[{hole_x},20],"radius":{hole_r}}}]}}]}}}}"#),
+                r#"{"cmd":"add","feature":{"id":"e","type":"extrude","sketch":"s","extent":{"type":"blind","distance":10}}}"#,
+            ]);
+        };
+        plate(60.0, 20.0, 5.0);
+        let mut doc = DrawingDoc::new(dir.clone());
+        doc.agent(&json!({"views": [{"id": "front", "of": "plate", "look": "front", "at": [150, 150], "scale": 1}], "dimensions": [
+            {"view": "front", "a": [0, 0, 10], "b": [60, 0, 10], "kind": "horizontal", "offset": -10},
+            {"view": "front", "a": [0, 0, 10], "b": [20, 20, 10], "kind": "horizontal", "offset": -20},
+            {"view": "front", "a": [20, 20, 10], "b": [25, 20, 10], "kind": "diameter", "offset": 8},
+            {"view": "front", "a": [0, 0, 10], "b": [60, 0, 10], "c": [0, 40, 10], "kind": "angle", "offset": 15}]})).unwrap();
+        let texts = |doc: &mut DrawingDoc| -> Vec<String> { doc.page().marks.iter().filter_map(|m| if let Mark::Text { text, .. } = m { Some(text.clone()) } else { None }).collect() };
+        let before = texts(&mut doc);
+        for wanted in ["60", "20", "Ø10", "90°"] {
+            assert!(before.iter().any(|t| t == wanted), "{wanted} in {before:?}");
+        }
+        assert!(doc.drawing.dimensions.iter().all(|d| d.hold[0].is_some()), "each dimension took hold of the part: {:?}", doc.drawing.dimensions);
+        // The plate grows, the hole moves and gets bigger: every size follows, and nothing is lost.
+        plate(85.0, 32.0, 7.5);
+        doc.file_changed(&dir.join("plate.sprocky.json"));
+        let after = texts(&mut doc);
+        for wanted in ["85", "32", "Ø15", "90°"] {
+            assert!(after.iter().any(|t| t == wanted), "{wanted} in {after:?}");
+        }
+        assert!(doc.page().problems.is_empty(), "{:?}", doc.page().problems);
+        // The hole is taken out: its two dimensions say that they have lost it, and stay where they were.
+        part_file(&dir, "plate.sprocky.json", &[
+            r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[0,0],"max":[85,40]}}]}}"#,
+            r#"{"cmd":"add","feature":{"id":"e","type":"extrude","sketch":"s","extent":{"type":"blind","distance":10}}}"#,
+        ]);
+        doc.file_changed(&dir.join("plate.sprocky.json"));
+        assert!(doc.page().problems.iter().any(|p| p.contains("no longer")), "{:?}", doc.page().problems);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drawn_lines_trim_offset_and_mirror() {
+        let line = |a: P2, b: P2| Entity::Line { a, b, pen: Pen::Thick };
+        let (level, upright, circle) = (line([0.0, 0.0], [100.0, 0.0]), line([40.0, -20.0], [40.0, 20.0]), Entity::Circle { center: [70.0, 0.0], radius: 10.0, pen: Pen::Thick });
+        // The level line is cut where the upright one and the circle cross it: clicking between them leaves the two ends.
+        assert_eq!(trim_entity(&level, [50.0, 0.5], &[&upright, &circle]), vec![line([0.0, 0.0], [40.0, 0.0]), line([60.0, 0.0], [100.0, 0.0])]);
+        // Clicking past the last crossing takes only that end.
+        assert_eq!(trim_entity(&level, [95.0, 0.0], &[&upright, &circle]), vec![line([0.0, 0.0], [80.0, 0.0])]);
+        // A circle crossed twice loses the side that was clicked and becomes an arc on the other.
+        let left = trim_entity(&circle, [70.0, 10.0], &[&level]);
+        assert!(matches!(left.as_slice(), [Entity::Arc { from, to, .. }] if (from.rem_euclid(360.0) - 180.0).abs() < 1e-6 && to.rem_euclid(360.0).abs() < 1e-6), "{left:?}");
+        // A line that meets nothing goes altogether.
+        assert!(trim_entity(&upright, [40.0, 5.0], &[&circle]).is_empty());
+        // Offset: to the side of the pointer, by the distance.
+        assert_eq!(offset_entity(&level, [50.0, 3.0], 5.0), Some(line([0.0, 5.0], [100.0, 5.0])));
+        assert_eq!(offset_entity(&circle, [70.0, 1.0], 4.0), Some(Entity::Circle { center: [70.0, 0.0], radius: 6.0, pen: Pen::Thick }));
+        assert_eq!(offset_entity(&circle, [70.0, 1.0], 12.0), None);
+        // Mirror about the upright line x = 40.
+        assert_eq!(mirror_entity(&circle, [40.0, -20.0], [40.0, 20.0]), Entity::Circle { center: [10.0, 0.0], radius: 10.0, pen: Pen::Thick });
+        let arc = Entity::Arc { center: [50.0, 0.0], radius: 5.0, from: 0.0, to: 90.0, pen: Pen::Thin };
+        let Entity::Arc { center, from, to, .. } = mirror_entity(&arc, [40.0, -20.0], [40.0, 20.0]) else { panic!() };
+        assert!((center[0] - 30.0).abs() < 1e-9 && (from - 90.0).abs() < 1e-9 && (to - 180.0).abs() < 1e-9, "{center:?} {from} {to}");
+    }
+
+    #[test]
+    fn a_view_is_placed_and_others_projected_from_it() {
+        let dir = std::env::temp_dir().join(format!("sprocky-drawing-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        part_file(&dir, "block.sprocky.json", &[
+            r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"xy","profiles":[{"outer":{"type":"rect","min":[0,0],"max":[60,40]}}]}}"#,
+            r#"{"cmd":"add","feature":{"id":"e","type":"extrude","sketch":"s","extent":{"type":"blind","distance":10}}}"#,
+        ]);
+        let mut doc = DrawingDoc::new(dir.clone());
+        doc.begin_placing("block.sprocky.json");
+        // The first view is the front, at a scale that leaves room round it.
+        let (look, at, size, scale) = doc.placement([200.0, 160.0]).unwrap();
+        assert_eq!((look, at, size, scale), (Look::Front, [200.0, 160.0], [120.0, 80.0], 2.0));
+        doc.drawing.views.push(View { id: "front".into(), source: "block.sprocky.json".into(), look, at, scale, hidden: true, cut: None, exploded: 0.0, detail: None, broken: None });
+        doc.placing = Some(Placing { source: "block.sprocky.json".into(), parent: Some("front".into()) });
+        // In first angle, below the front is the top view, straight under it; to the right is the left side.
+        let (look, at, size, _) = doc.placement([230.0, 60.0]).unwrap();
+        assert_eq!((look, at, size), (Look::Top, [200.0, 60.0], [120.0, 20.0]));
+        assert_eq!(doc.placement([330.0, 170.0]).map(|p| (p.0, p.1)), Some((Look::Left, [330.0, 160.0])));
+        // Out on a diagonal it is the isometric, wherever the pointer is.
+        assert_eq!(doc.placement([320.0, 250.0]).map(|p| (p.0, p.1)), Some((Look::Iso, [320.0, 250.0])));
+        // A view dragged nearly level with another falls into line with it.
+        doc.zoom = 2.0;
+        assert_eq!(doc.aligned(None, [330.0, 161.5]).0, [330.0, 160.0]);
+        assert_eq!(doc.aligned(None, [330.0, 190.0]).0, [330.0, 190.0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
