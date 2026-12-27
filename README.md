@@ -2,7 +2,7 @@
 
 <p align="center">
   <b>Open-source parametric 3D CAD with an assistant built in.</b><br>
-  Sketch, model, assemble and set mechanisms in motion, or describe what you need and review what the assistant builds.
+  Sketch, model, assemble, set mechanisms in motion and draw them up, or describe what you need and review what the assistant builds.
 </p>
 
 <p align="center">
@@ -10,6 +10,7 @@
   <a href="#install">Install</a> ·
   <a href="docs/AI.md">Assistant</a> ·
   <a href="docs/ASSEMBLIES.md">Assemblies</a> ·
+  <a href="docs/DRAWINGS.md">Drawings</a> ·
   <a href="docs/AGENTS.md">For agents</a> ·
   <a href="docs/IDEAS.md">What's next</a>
 </p>
@@ -29,7 +30,7 @@ Everything the window does goes through one JSON command layer, and the
 assistant, outside agents and scripts use that same layer.
 
 **Status: young and moving fast.** Parts, assemblies and mechanisms work today.
-Drawings and simulation are not here yet.
+Simulation is not here yet.
 
 ## What it does
 
@@ -62,6 +63,32 @@ The exploded view pulls the parts apart along their mates to show how it goes
 together. Drag a part while it is apart to place it by hand.
 
 ![The same assembly opening into an exploded view](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/explode.gif)
+
+### Drawings, and a sheet to draw on
+
+A drawing is a sheet made from a part or an assembly. **Standard** lays out the
+front, top, right and isometric views at the largest usual scale that fits,
+with hidden edges dashed and centre marks on every hole. Add a section, which
+hatches what it cuts, or a detail that shows a small area larger. Dimension by
+clicking two corners, or a circle for its diameter. Fill in the title block and
+write the sheet out as PDF, DXF, SVG or PNG. When the part changes, the views
+are drawn again.
+
+![A drawing of the bracket: four views, a section, a detail and a title block](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/drawing.png)
+
+A drawing of an assembly can show it pulled apart, with a numbered balloon on
+every part and a parts list that counts them.
+
+![An exploded assembly with numbered balloons and a parts list](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/partslist.png)
+
+The **Draft** tab turns the same sheet into a drawing board: lines, rectangles,
+circles, arcs and text in four line types, snapping to ends, middles, centres
+and a 5 mm grid, with dimensions on what you drew. A gasket or a laser-cut
+plate never needs a 3D part.
+
+The assistant can do all of it: ask for "a drawing of the bracket with the
+dimensions someone needs to make it" and it lays out the views, reads their
+corners and holes, and dimensions them. More in [docs/DRAWINGS.md](docs/DRAWINGS.md).
 
 ### The modelling you expect
 
@@ -139,6 +166,8 @@ sprocky run bracket.json
 ```
 
 writes `bracket.stl`, `bracket.step`, `bracket.png` and `bracket.sprocky.json`.
+`sprocky drawing bracket.drawing.json bracket.pdf` writes a saved drawing out as
+PDF, DXF, SVG or PNG.
 
 ## For agents
 
@@ -190,11 +219,12 @@ The working rules are in [CLAUDE.md](CLAUDE.md).
 | 0.6.0 | 26 Dec | Projects, tabs, assemblies and mates, the assistant across parts, section view |
 | 0.6.1 – 0.6.3 | 26 – 27 Dec | True wireframe outlines; sessions that are never lost |
 | 0.7.0 | 27 Dec | Mechanisms in motion, gear and screw mates, collision check, exploded views, tools in tabs, errors that do not close the program |
-| 0.8.0 | 27 Dec | Polish: drag parts, mate by corners, place the exploded view by hand, a colour per part, rename and move files, tables in replies, web research with every provider |
+| 0.8.0 – 0.8.1 | 27 Dec | Polish: drag parts, mate by corners, place the exploded view by hand, a colour per part, rename and move files, tables in replies, web research with every provider |
+| 0.9.0 | 27 Dec | Drawings: views, sections, details, dimensions, balloons and parts lists, PDF and DXF; a 2D drafting sheet; the assistant draws and dimensions |
 
 ## What's next
 
-- Drawings generated from parts and assemblies (PDF and DXF), then a 2D drafting mode
+- Dimensions that follow the part when it changes, and tolerances on them
 - Materials and mass properties
 - Loads through a motion, then stress analysis as an optional add-on
 - Signed builds: the build signs itself once a certificate is added ([docs/SIGNING.md](docs/SIGNING.md))

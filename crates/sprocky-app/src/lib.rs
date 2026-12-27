@@ -43,3 +43,11 @@ pub fn run() -> Result<(), String> {
     };
     eframe::run_native("SprockyCAD", options, Box::new(|cc| Ok(Box::new(app::App::new(cc))))).map_err(|e| format!("the window could not be opened: {e}"))
 }
+
+/// Write a saved drawing out as PDF, DXF, SVG or PNG (by the ending of `out`), without opening the window.
+/// Its views are made afresh from the parts beside it. Returns what is wrong with the sheet, if anything.
+pub fn export_drawing(drawing: &std::path::Path, out: &std::path::Path) -> Result<Vec<String>, String> {
+    let mut doc = drawing_ui::DrawingDoc::open(drawing).map_err(|e| format!("{}: {e}", drawing.display()))?;
+    doc.write(out)?;
+    Ok(doc.page().problems.clone())
+}

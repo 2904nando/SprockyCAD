@@ -3996,6 +3996,7 @@ if open == Some(true) {
                     let _ = doc.write(std::path::Path::new(&format!("{out}.pdf")));
                 }
                 self.new_tab();
+                self.project = Some(dir);
                 self.drawing = Some(doc);
                 self.ribbon = Ribbon::Drawing;
                 self.refresh_mesh();

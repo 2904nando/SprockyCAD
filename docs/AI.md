@@ -121,6 +121,18 @@ what you attach by calling tools for them. Anthropic's terms
 for using a subscription outside its own apps have changed more than once;
 check that they allow this for you.
 
+### Drawings
+
+Ask for a drawing and the assistant uses the `drawing` tool: it lays out the
+standard views of a saved part or assembly, reads back each view's corners and
+circles as points of the model, and dimensions between them. It can add
+sections and details, notes, a parts list with a balloon on every part, draw
+lines straight onto the sheet, and write the sheet out as PDF, DXF, SVG or
+PNG. With pictures on, it looks at the sheet after each change to check that
+nothing overlaps. A drawing in a project is saved after each change; there is
+no review step, and undo in the drawing's tab takes a change back.
+See [DRAWINGS.md](DRAWINGS.md).
+
 ## Agents you run yourself (MCP)
 
 `sprocky mcp` is an MCP server over stdin/stdout.

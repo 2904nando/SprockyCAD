@@ -46,7 +46,9 @@ show each other.
    projecting solid edges into the sketch as live geometry.
 7. **Assemblies.** Parts as files, mates, and an exploded view. The big one;
    it wants stable references first.
-8. **Drawings.** Views with dimensions to PDF and DXF.
+8. **Drawings.** Done in 0.9.0 ([DRAWINGS.md](DRAWINGS.md)). Still to come:
+   dimensions that follow the part, tolerances, broken and auxiliary views,
+   and the constraint solver on the drafting sheet.
 
 ## What makes it easy to hand to people
 
