@@ -299,7 +299,11 @@ impl Kernel for OcctKernel {
 
     fn write_png(&self, solid: &Solid, view: Vec3, size: [usize; 2], mut out: &mut dyn Write) -> Result<(), String> {
         let mesh = Solid::mesh([solid], Tessellation::default()).map_err(|e| format!("{e:?}"))?;
-        let scene = mesh.scene(SceneOption { view: v(view), up: DVec3::Z, hidden_edges: false, shading: true });
+        // Any direction is a fair one to look from, straight along an axis included; none is the usual three-quarter view.
+        let view = v(view).try_normalize().unwrap_or(DVec3::new(1.0, 0.8, 1.0).normalize());
+        // Y is up, as in the app. Looking straight down or up, the front of the part is at the bottom of the picture.
+        let up = if view.cross(DVec3::Y).length() < 1e-6 { -DVec3::Z * view.y.signum() } else { DVec3::Y };
+        let scene = mesh.scene(SceneOption { view, up, hidden_edges: false, shading: true });
         scene.write_png(size, &mut out).map_err(|e| format!("{e:?}"))
     }
 }
