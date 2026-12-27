@@ -239,6 +239,8 @@ The working rules are in [CLAUDE.md](CLAUDE.md).
 
 - Materials and mass properties
 - Loads through a motion, then stress analysis as an optional add-on
+- The assistant improving a part against that analysis
+- The known gaps listed in [docs/IDEAS.md](docs/IDEAS.md)
 - Signed builds: the build signs itself once a certificate is added ([docs/SIGNING.md](docs/SIGNING.md))
 
 More in [docs/IDEAS.md](docs/IDEAS.md).
