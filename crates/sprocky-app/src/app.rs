@@ -461,6 +461,8 @@ pub struct App {
     agent_acting: bool,
     /// The tab the tab row last scrolled into view.
     tab_shown: usize,
+    /// The tab being dragged along the bar.
+    tab_drag: Option<usize>,
     assembly_demo: bool,
     /// Steps of the side-by-side picture for the documentation still to do.
     split_demo: u8,
@@ -575,6 +577,7 @@ impl App {
             section: None,
             agent_acting: false,
             tab_shown: usize::MAX,
+            tab_drag: None,
             split_demo: 0,
             assembly_demo: false,
         }
@@ -1023,8 +1026,10 @@ impl App {
     /// The row of open documents under the toolbar.
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let active = self.active_tab();
-        let (mut go, mut close) = (None, None);
+        let (mut go, mut close, mut swap, mut tear) = (None, Vec::new(), None, None);
         let jump = std::mem::replace(&mut self.tab_shown, active) != active;
+        let bar = ui.max_rect();
+        let count = self.tabs.len();
         ui.horizontal_centered(|ui| {
             // "Side by side" keeps its place at the right; the tabs scroll in what is left.
             let side = if self.tabs.len() > 1 || self.split { 118.0 } else { 0.0 };
@@ -1037,7 +1042,9 @@ impl App {
                     ui.scroll_with_delta(egui::vec2(wheel.y, 0.0));
                 }
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let mut pills: Vec<Rect> = Vec::with_capacity(count);
+                    let mut dragged = None;
                     for (i, tab) in self.tabs.iter().enumerate() {
                         let (path, modified, together, sheet) = match tab {
                             Some(doc) => (&doc.path, doc.modified, doc.assembly.is_some(), doc.drawing.is_some()),
@@ -1046,43 +1053,136 @@ impl App {
                         let on = i == active;
                         let title = if sheet && path.is_none() { "New drawing".to_string() } else if together && path.is_none() { "New assembly".to_string() } else { tab_title(path) };
                         let text = RichText::new(format!("{}  {}{}", if sheet { icon::FILE_TEXT } else if together { icon::STACK } else { icon::CUBE }, title, if modified { "  •" } else { "" })).size(12.5).color(if on { theme::text() } else { theme::muted() });
-                        let button = ui.add(egui::Button::new(text).fill(if on { theme::viewport() } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if on { theme::border() } else { Color32::TRANSPARENT })).min_size(egui::vec2(0.0, 24.0)));
+                        // One pill holds the name and its close button, so it is plain which tab the × belongs to.
+                        let held = self.tab_drag == Some(i);
+                        let pill = egui::Frame::new()
+                            .fill(if on { theme::viewport() } else if held { theme::hover() } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::new(1.0, if on || held { theme::border() } else { Color32::TRANSPARENT }))
+                            .corner_radius(5.0)
+                            .inner_margin(egui::Margin { left: 8, right: 4, top: 2, bottom: 2 })
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let name = ui.add(egui::Label::new(text).selectable(false).sense(Sense::click_and_drag()));
+                                let shut = ui.add(egui::Button::new(RichText::new(icon::X).size(10.0).color(if on { theme::muted() } else { theme::faint() })).frame(false).min_size(egui::vec2(16.0, 18.0))).on_hover_text("Close");
+                                (name, shut.clicked())
+                            });
+                        let (name, shut) = pill.inner;
+                        pills.push(pill.response.rect);
                         if on && jump {
-                            button.scroll_to_me(Some(Align::Center));
+                            pill.response.scroll_to_me(Some(Align::Center));
                         }
-                        let button = button.on_hover_text(path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Not saved yet".into()));
-                        if button.clicked() {
+                        if name.clicked() {
                             go = Some(i);
                         }
-                        if button.middle_clicked() || ui.add(egui::Button::new(RichText::new(icon::X).size(10.0).color(theme::faint())).frame(false)).on_hover_text("Close").clicked() {
-                            close = Some(i);
+                        if name.middle_clicked() || shut {
+                            close.push(i);
                         }
-                        ui.add_space(4.0);
+                        if name.drag_started() {
+                            self.tab_drag = Some(i);
+                        }
+                        if name.dragged() {
+                            dragged = Some(i);
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        }
+                        if name.drag_stopped() {
+                            self.tab_drag = None;
+                            // Let go over the view: show the tabs side by side, with this one in hand.
+                            if ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.y > bar.bottom() + 24.0) && count > 1 {
+                                tear = Some(i);
+                            }
+                        }
+                        let name = name.on_hover_text(path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Not saved yet".into()));
+                        name.context_menu(|ui| {
+                            ui.set_min_width(170.0);
+                            if ui.button("Close").clicked() {
+                                close.push(i);
+                                ui.close();
+                            }
+                            if ui.add_enabled(count > 1, egui::Button::new("Close others")).clicked() {
+                                close.extend((0..count).filter(|&k| k != i));
+                                ui.close();
+                            }
+                            if ui.add_enabled(i > 0, egui::Button::new("Close all to the left")).clicked() {
+                                close.extend(0..i);
+                                ui.close();
+                            }
+                            if ui.add_enabled(i + 1 < count, egui::Button::new("Close all to the right")).clicked() {
+                                close.extend(i + 1..count);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.add_enabled(count > 1, egui::Button::new("Show side by side")).clicked() {
+                                tear = Some(i);
+                                ui.close();
+                            }
+                        });
                     }
-                    if ui.add(egui::Button::new(RichText::new(icon::PLUS).size(13.0).color(theme::muted())).frame(false)).on_hover_text("New part in a new tab").clicked() {
-                        self.pending.push(Action::New);
+                    // Dragging along the bar: the tab changes places with a neighbour once the pointer is past its middle.
+                    if let (Some(i), Some(at)) = (dragged, ui.input(|i| i.pointer.interact_pos())) {
+                        if i > 0 && at.x < pills[i - 1].center().x {
+                            swap = Some((i, i - 1));
+                        } else if i + 1 < count && at.x > pills[i + 1].center().x {
+                            swap = Some((i, i + 1));
+                        }
                     }
-                    if ui.add(egui::Button::new(RichText::new(format!("{}  Assembly", icon::STACK)).size(12.0).color(theme::muted())).frame(false)).on_hover_text("New assembly: put parts together with mates").clicked() {
-                        self.pending.push(Action::NewAssembly);
-                    }
-                    if ui.add(egui::Button::new(RichText::new(format!("{}  Drawing", icon::FILE_TEXT)).size(12.0).color(theme::muted())).frame(false)).on_hover_text("New drawing: views of what is on screen on a sheet, or a blank sheet to draw on").clicked() {
-                        self.pending.push(Action::NewDrawing);
-                    }
+                    ui.add_space(2.0);
+                    // One button for everything new.
+                    ui.menu_button(RichText::new(icon::PLUS).size(13.0).color(theme::muted()), |ui| {
+                        ui.set_min_width(170.0);
+                        for (action, glyph, label, hint) in [
+                            (Action::New, icon::CUBE, "New part", "An empty part in a new tab"),
+                            (Action::NewAssembly, icon::STACK, "New assembly", "Put saved parts together with mates"),
+                            (Action::NewDrawing, icon::FILE_TEXT, "New drawing", "Views of what is on screen on a sheet, or a blank sheet to draw on"),
+                        ] {
+                            if ui.add_enabled(self.enabled(action), egui::Button::new(format!("{glyph}  {label}"))).on_hover_text(hint).clicked() {
+                                self.pending.push(action);
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("New part, assembly or drawing");
                 });
             });
             if side > 0.0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let text = RichText::new(format!("{}  Side by side", icon::SQUARES_FOUR)).size(12.0).color(if self.split { theme::accent() } else { theme::muted() });
-                    if ui.add(egui::Button::new(text).frame(false)).on_hover_text("Show the open tabs next to each other. Click one to work in it.").clicked() {
+                    if ui.add(egui::Button::new(text).frame(false)).on_hover_text("Show the open tabs next to each other. Click one to work in it. Dragging a tab down into the view does the same.").clicked() {
                         self.pending.push(Action::ToggleSplit);
                     }
                 });
             }
         });
-        if let Some(i) = close {
-            self.close_tab(i);
+        if let Some((from, to)) = swap {
+            self.move_tab(from, to);
+        } else if !close.is_empty() {
+            self.close_tabs(close);
+        } else if let Some(i) = tear {
+            self.switch_tab(i);
+            self.split = true;
         } else if let Some(i) = go {
             self.switch_tab(i);
+        }
+    }
+
+    /// A tab changes places with another; what is on screen stays on screen.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from < self.tabs.len() && to < self.tabs.len() && from != to {
+            self.tabs.swap(from, to);
+            self.tab_shown = self.active_tab();
+            if self.tab_drag == Some(from) {
+                self.tab_drag = Some(to);
+            }
+        }
+    }
+
+    /// Close several tabs. Each one with unsaved changes still asks, and stays if the answer is no.
+    fn close_tabs(&mut self, mut which: Vec<usize>) {
+        // From the right, so the places of those still to close do not shift.
+        which.sort_unstable_by(|a, b| b.cmp(a));
+        which.dedup();
+        for index in which {
+            self.close_tab(index);
         }
     }
 
@@ -1118,11 +1218,14 @@ impl App {
                         let size = egui::vec2(doc.pictured[0] as f32, doc.pictured[1] as f32);
                         let fitted = Rect::from_center_size(pane.center(), size * (pane.width() / size.x).min(pane.height() / size.y));
                         painter.image(picture, fitted, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                    } else {
+                        // Nothing drawn for it yet (a drawing, or a tab not looked at): say how to get to it.
+                        painter.text(pane.center(), Align2::CENTER_CENTER, "Click to show it here", FontId::proportional(12.5), theme::faint());
                     }
                     painter.rect_stroke(pane, 0.0, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
-                    painter.text(pane.left_top() + egui::vec2(12.0, 10.0), Align2::LEFT_TOP, format!("{}  {}{}", icon::CUBE, tab_title(&doc.path), if doc.modified { "  •" } else { "" }), FontId::proportional(12.5), theme::muted());
+                    painter.text(pane.left_top() + egui::vec2(12.0, 10.0), Align2::LEFT_TOP, format!("{}  {}{}", if doc.drawing.is_some() { icon::FILE_TEXT } else if doc.assembly.is_some() { icon::STACK } else { icon::CUBE }, tab_title(&doc.path), if doc.modified { "  •" } else { "" }), FontId::proportional(12.5), theme::muted());
                     let response = ui.interact(pane, ui.scope_id().with(("pane", tab)), Sense::click());
-                    if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to work in this part").clicked() {
+                    if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to work in this one").clicked() {
                         go = Some(tab);
                     }
                 }

@@ -175,10 +175,17 @@ explanation rather than added.
 
 ## Projects and tabs
 
-Each open part has a tab under the toolbar; the dot marks unsaved changes.
-New part (Ctrl/Cmd+N) and the + open a new tab; opening a file uses the
-current tab only if it is empty. Ctrl/Cmd+W closes a tab (asking first if it
-has unsaved changes) and Ctrl+Tab moves to the next.
+Each open part, assembly or drawing has a tab under the toolbar; the dot
+marks unsaved changes. A tab is one pill holding its name and its own ×, so it
+is plain which tab a × closes. The single + after the last tab opens a short
+menu: new part (Ctrl/Cmd+N), new assembly, new drawing. Opening a file uses
+the current tab only if it is empty. Ctrl/Cmd+W closes a tab (asking first if
+it has unsaved changes) and Ctrl+Tab moves to the next.
+
+Drag a tab along the bar to reorder it. Drag it down into the view, or
+right-click it and choose "Show side by side", to see the open tabs next to
+each other. Right-click also has Close, Close others, Close all to the left
+and Close all to the right; each tab with unsaved changes still asks.
 
 A project is a folder that keeps one design together: its parts, its
 assemblies, and a `.sprocky` folder with the assistant's notes, knowledge and

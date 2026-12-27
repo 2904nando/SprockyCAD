@@ -112,8 +112,12 @@ corners and holes, and dimensions them. More in [docs/DRAWINGS.md](docs/DRAWINGS
 ### Tools in tabs, and errors that don't cost you work
 
 The bar along the top holds the tools in tabs: **Solid**, **Sketch** and
-**View** for a part; **Assembly**, **Motion** and **View** for an assembly. The
-panel on the left is only the tree.
+**View** for a part; **Assembly**, **Motion** and **View** for an assembly;
+**Drawing** and **Draft** for a drawing. The panel on the left is only the tree.
+
+Open files are tabs you can drag into a new order, drag down into the view to
+see side by side, and right-click to close one, the others, or everything to
+one side. One **+** starts a new part, assembly or drawing.
 
 If the program hits an error it did not expect, it stays open with your work
 in it, saves a recovery copy, and shows a report you can open as a GitHub
