@@ -1,19 +1,108 @@
-# SprockyCAD
+<h1 align="center">SprockyCAD</h1>
 
-An open-source parametric 3D CAD, built to be fast on ordinary hardware and to
-be driven by AI agents as easily as by people. GPL-3.0-or-later.
+<p align="center">
+  <b>Open-source parametric 3D CAD with an assistant built in.</b><br>
+  Sketch, model, assemble and set mechanisms in motion, or describe what you need and review what the assistant builds.
+</p>
 
-**Status: early, and moving fast.** A desktop app with constraint sketching,
-extrude, cut, revolve, sweep, loft, shell, fillet, chamfer and patterns, four
-display styles, STL and STEP export, and a built-in AI assistant that builds parts while you watch and review. No
-assemblies, drawings or simulation yet. See [docs/IDEAS.md](docs/IDEAS.md) for
-where it could go next.
+<p align="center">
+  <a href="https://2904nando.github.io/SprockyCAD/">Website</a> ·
+  <a href="#install">Install</a> ·
+  <a href="docs/AI.md">Assistant</a> ·
+  <a href="docs/ASSEMBLIES.md">Assemblies</a> ·
+  <a href="docs/AGENTS.md">For agents</a> ·
+  <a href="docs/IDEAS.md">What's next</a>
+</p>
 
-![SprockyCAD with the assistant panel](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/assistant.png)
+<p align="center">
+  <a href="https://github.com/2904nando/SprockyCAD/actions/workflows/build.yml"><img alt="build" src="https://github.com/2904nando/SprockyCAD/actions/workflows/build.yml/badge.svg?branch=main"></a>
+  <img alt="licence GPL-3.0-or-later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-blue">
+  <img alt="Windows, macOS, Linux" src="https://img.shields.io/badge/runs%20on-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-informational">
+</p>
+
+![SprockyCAD with a bracket in the 3D view and the assistant beside it](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/assistant.png)
+
+SprockyCAD is a small native program written in Rust on the Open CASCADE
+kernel. It is built around two ideas: it should be quick on ordinary hardware,
+and an AI agent should be able to model with it as easily as a person can.
+Everything the window does goes through one JSON command layer, and the
+assistant, outside agents and scripts use that same layer.
+
+**Status: young and moving fast.** Parts, assemblies and mechanisms work today.
+Drawings and simulation are not here yet.
+
+## What it does
+
+### An assistant you can watch, steer and overrule
+
+Describe a part or a change. The assistant plans it in building blocks, builds
+it feature by feature in front of you, and nothing is kept until you say so.
+What it added shows green and what it cut away shows red; **Keep** makes the
+whole run one undo step.
+
+![Changes under review: added material in green, cuts in red](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/review.png)
+
+- Works with Claude, DeepSeek, OpenAI, OpenRouter, a local model through Ollama, or the Claude Code already signed in on your computer.
+- Works across a whole project: it opens parts in tabs, saves them, assembles them, and keeps notes and research in the project folder.
+- Paste or drop pictures and set their scale, so it can measure off a photo or a datasheet.
+- Every session is written to the project as it happens and comes back when you reopen it.
+
+### Assemblies that move
+
+Join parts by clicking a face or edge on each. Then give the mechanism a drive
+and play it: every other part follows by its mates. Gear and screw mates carry
+motion between parts that push each other, and a collision check runs the
+whole motion and says what hits what, and where.
+
+![A crank, rod and slider playing through a full turn](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/motion.gif)
+
+The exploded view pulls the parts apart along their mates to show how it goes
+together.
+
+![The same assembly opening into an exploded view](https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/explode.gif)
+
+### The modelling you expect
+
+| | |
+|---|---|
+| **Sketching** | Lines, arcs, circles, slots, polygons, splines and ellipses with relations and driving dimensions. Snaps to midpoints, quadrants, centres and the solid you are sketching on. Trim, offset, mirror, patterns, fillets and chamfers. |
+| **Features** | Extrude and cut (blind, mid-plane, through all, up to a face), revolve, sweep, loft, shell, hole (plain, counterbore, countersink), fillet, chamfer, linear and circular patterns, mirror. |
+| **Looking** | Shaded, shaded with edges, hidden lines removed, wireframe with true outlines. Section view on parts and assemblies. Side-by-side tabs. Light and dark themes. |
+| **Measuring** | Select faces or edges to read lengths, distances, angles and diameters. Every change reports volume, area and bounding box. |
+| **Files** | Parts and assemblies are plain JSON you can diff and version. Export STL and STEP. |
+
+<p>
+  <img width="49%" alt="A dimensioned sketch" src="https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/sketch.png">
+  <img width="49%" alt="A section view cut through a bracket" src="https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/section.png">
+</p>
+<p>
+  <img width="49%" alt="The hole tool with a counterbore" src="https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/hole.png">
+  <img width="49%" alt="The dark theme" src="https://raw.githubusercontent.com/2904nando/SprockyCAD/gh-pages/img/dark.png">
+</p>
+
+### Tools in tabs, and errors that don't cost you work
+
+The bar along the top holds the tools in tabs: **Solid**, **Sketch** and
+**View** for a part; **Assembly**, **Motion** and **View** for an assembly. The
+panel on the left is only the tree.
+
+If the program hits an error it did not expect, it stays open with your work
+in it, saves a recovery copy, and shows a report you can open as a GitHub
+issue. Nothing is sent unless you submit it yourself.
 
 ## Install
 
-macOS and Linux:
+Download for your computer:
+
+| | |
+|---|---|
+| macOS (Apple Silicon) | [SprockyCAD-macos-apple-silicon.dmg](https://github.com/2904nando/SprockyCAD/releases/download/channel-main/SprockyCAD-macos-apple-silicon.dmg) |
+| macOS (Intel) | [SprockyCAD-macos-intel.dmg](https://github.com/2904nando/SprockyCAD/releases/download/channel-main/SprockyCAD-macos-intel.dmg) |
+| Windows | [SprockyCAD-windows-x64-setup.exe](https://github.com/2904nando/SprockyCAD/releases/download/channel-main/SprockyCAD-windows-x64-setup.exe) |
+| Linux (x86-64) | [SprockyCAD-linux-x86_64.AppImage](https://github.com/2904nando/SprockyCAD/releases/download/channel-main/SprockyCAD-linux-x86_64.AppImage) |
+| Linux (ARM) | [SprockyCAD-linux-aarch64.AppImage](https://github.com/2904nando/SprockyCAD/releases/download/channel-main/SprockyCAD-linux-aarch64.AppImage) |
+
+Or one command in a terminal. macOS and Linux:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/2904nando/SprockyCAD/main/install.sh | sh
@@ -26,10 +115,42 @@ irm https://raw.githubusercontent.com/2904nando/SprockyCAD/main/install.ps1 | ie
 ```
 
 Both install the newest build of the `main` channel and check its checksum.
+The builds are not signed yet, so macOS and Windows will ask you to confirm
+the first time you open it.
 
-## AI
+## Try it
 
-A built-in assistant (Claude, DeepSeek, OpenAI, OpenRouter, Ollama, or your own Claude Code) builds and changes parts while you watch, and nothing is kept until you approve it. Outside agents connect with `sprocky mcp`. See [docs/AI.md](docs/AI.md).
+```
+sprocky
+```
+
+opens the app. Double-click a plane (or a flat face of the part) to sketch on
+it, draw a closed outline, finish it, then press `E` to extrude. Or open the
+assistant and say what you want. The reasoning behind the interface is in
+[docs/DESIGN.md](docs/DESIGN.md).
+
+Without a window:
+
+```
+cd examples
+sprocky run bracket.json
+```
+
+writes `bracket.stl`, `bracket.step`, `bracket.png` and `bracket.sprocky.json`.
+
+## For agents
+
+The same commands the app uses are open to any agent.
+
+| Client | How |
+|---|---|
+| Claude Code | `claude mcp add sprocky -- sprocky mcp` |
+| Claude Desktop and others | add `{"command": "sprocky", "args": ["mcp"]}` to the client's MCP servers |
+| Scripts | `sprocky run part.json`, or `sprocky serve` for one JSON command per line |
+
+With the app open, an outside agent works on what is on screen and you review
+its changes the same way. See [docs/AI.md](docs/AI.md) and
+[docs/AGENTS.md](docs/AGENTS.md).
 
 ## Update and channels
 
@@ -43,34 +164,39 @@ sprocky version
 
 | Channel | Rebuilt when | Use it for |
 |---|---|---|
-| `stable` | a version tag like `v0.2.0` is pushed | everyday use (no stable release yet) |
 | `main` | every push to `main` | the latest merged work |
 | `preview/<name>` | every push to the branch `preview/<name>` | trying one feature before it merges |
+| `stable` | a version tag is pushed | everyday use (no stable release yet) |
 
-Builds are ready about 5 minutes after a push. `sprocky serve` looks for a
-newer build at most once a day and says so on stderr; set
-`SPROCKY_NO_UPDATE_CHECK=1` to turn that off.
+Builds are ready about 10 minutes after a push.
 
-## Try it
+## How it got here
 
-```
-sprocky
-```
+SprockyCAD is written by an AI (Claude) working with its maintainer, who asks
+for features, tries each one on a preview channel and decides what ships.
+Every feature goes out on a `preview/<name>` branch first and is promoted to
+`main` once it has been tried.
 
-opens the app. Double-click a plane (or, later, a flat face of the part) to
-sketch on it, draw a closed outline, finish it, then press `E` to extrude. The reasoning behind the interface is in
-[docs/DESIGN.md](docs/DESIGN.md).
+| Version | Date | What arrived |
+|---|---|---|
+| first commit | 24 Dec 2026 | The core: document model, Open CASCADE kernel, JSON command layer, installers and channels |
+| 0.1 – 0.2 | 24 – 25 Dec | The desktop app, the sketch constraint solver, sketch-on-face, revolve, shell, sweep, loft, patterns, splines, display styles |
+| 0.3.0 | 25 Dec | The assistant: live preview, review with Keep and Discard, several providers |
+| 0.4.0 | 25 Dec | Hole tool, measuring, references that follow the part when it changes |
+| 0.5.0 | 25 Dec | Installers for macOS, Windows and Linux; scale for pictures |
+| 0.6.0 | 26 Dec | Projects, tabs, assemblies and mates, the assistant across parts, section view |
+| 0.6.1 – 0.6.3 | 26 – 27 Dec | True wireframe outlines; sessions that are never lost |
+| 0.7.0 | 27 Dec | Mechanisms in motion, gear and screw mates, collision check, exploded views, tools in tabs, errors that do not close the program |
 
-Without a window:
+## What's next
 
-```
-cd examples
-sprocky run bracket.json
-```
+- Drawings generated from parts and assemblies (PDF and DXF), then a 2D drafting mode
+- Materials and mass properties
+- Dragging parts in an assembly, and adjusting an exploded view by hand
+- Loads through a motion, then stress analysis as an optional add-on
+- Signed builds
 
-This writes `bracket.stl`, `bracket.step`, `bracket.png` and
-`bracket.sprocky.json`. For an interactive session, run `sprocky serve` and
-send one JSON command per line. See [docs/AGENTS.md](docs/AGENTS.md).
+More in [docs/IDEAS.md](docs/IDEAS.md).
 
 ## Build from source
 
@@ -81,34 +207,28 @@ cargo build --release
 Needs Rust and a C++17 compiler. The first build downloads a prebuilt Open
 CASCADE 8.0.2 (about 21 MB).
 
-## Layout
-
 | Crate | What it holds |
 |---|---|
-| `sprocky-core` | Document model, commands, sketch solver, rebuild engine. No kernel or UI dependency. |
+| `sprocky-core` | Document model, commands, sketch solver, rebuild engine, assembly solver. No kernel or UI dependency. |
 | `sprocky-occt` | The Open CASCADE backend, behind the `Kernel` trait. |
-| `sprocky-app` | The window: viewport, sketch tools, feature tree. |
-| `sprocky-cli` | The `sprocky` binary: the app, `run`, `serve`, and self-update. |
+| `sprocky-ai` | The tools every agent gets, the providers, and the MCP server. |
+| `sprocky-app` | The window: viewport, sketch tools, feature tree, assemblies, the assistant. |
+| `sprocky-cli` | The `sprocky` binary: the app, `run`, `serve`, `mcp`, and self-update. |
 
-## Design rules
+### Design rules
 
-1. **One command layer.** Every change is a serializable `Command` applied by
-   `Engine::apply`. The app sends the same commands the agents do.
-2. **Atomic commands.** A command that fails leaves the model untouched and
-   returns a structured error with a hint.
-3. **Measured feedback.** Every response carries volume, area, centre of mass,
-   bounding box and face count.
-4. **Recompute only what changed.** Each feature's result is cached under a
-   key covering it and everything before it.
-5. **The kernel is replaceable.** Only `sprocky-occt` knows about OCCT.
+1. **One command layer.** Every change is a serializable `Command` applied by `Engine::apply`. The app sends the same commands the agents do.
+2. **Atomic commands.** A command that fails leaves the model untouched and returns a structured error with a hint.
+3. **Measured feedback.** Every response carries volume, area, centre of mass, bounding box and face count.
+4. **Recompute only what changed.** Each feature's result is cached under a key covering it and everything before it.
+5. **The kernel is replaceable.** Only `sprocky-occt` knows about Open CASCADE.
 
-## Roadmap
+## Bugs and ideas
 
-1. ~~Core, kernel, agent path, STL~~
-2. ~~Window and viewport~~
-3. ~~Sketch solver: relations, dimensions, drag~~
-4. Stable face and edge references; a hole tool; curved-face sketching
-5. More features: revolve, fillet, chamfer, up-to-surface, draft, thin
-6. Stable face and edge references across edits
-7. Assemblies and mates
-8. MCP server on top of the command layer
+[Open an issue](https://github.com/2904nando/SprockyCAD/issues). If the app
+shows its "Something went wrong" window, the button there fills the issue in
+for you.
+
+## Licence
+
+GPL-3.0-or-later. Built on [Open CASCADE Technology](https://dev.opencascade.org/).

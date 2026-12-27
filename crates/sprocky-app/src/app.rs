@@ -3637,12 +3637,13 @@ if open == Some(true) {
                     self.ribbon = if name == "exploded" { Ribbon::Assembly } else { Ribbon::Motion };
                     match name {
                         "motion" => {
-                            doc.move_to(70.0);
+                            // For a run of pictures: SPROCKY_ANGLE says where in its turn the mechanism is.
+                            let at = std::env::var("SPROCKY_ANGLE").ok().and_then(|a| a.parse().ok()).unwrap_or(70.0);
                             doc.sweep(36);
-                            doc.move_to(70.0);
+                            doc.move_to(at);
                         }
                         "moving" => doc.play(),
-                        _ => doc.explode = 1.0,
+                        _ => doc.explode = std::env::var("SPROCKY_EXPLODE").ok().and_then(|a| a.parse().ok()).unwrap_or(1.0),
                     }
                 }
                 self.modified = false;
