@@ -9,7 +9,7 @@ use crate::app::{bar_button, bar_rule};
 use crate::theme;
 use eframe::egui::{self, Align, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_phosphor::regular as icon;
-use sprocky_core::drawing::{self, Anchor, Balloon, DimKind, Dimension, Drawing, Entity, Look, Mark, Note, Page, Pen, Shown, View, P2, V3};
+use sprocky_core::drawing::{self, Anchor, Balloon, Detail, DimKind, Dimension, Drawing, Entity, Look, Mark, Note, Page, Pen, Shown, View, P2, V3};
 use sprocky_core::{Command, Engine, RenderMesh};
 use sprocky_occt::OcctKernel;
 use std::collections::HashMap;
@@ -30,6 +30,7 @@ pub enum Tool {
     Dimension,
     Note,
     Balloon,
+    Detail,
     Line,
     Rectangle,
     Circle,
@@ -327,10 +328,62 @@ impl DrawingDoc {
                 _ => 0.0,
             }
         });
-        self.drawing.views.push(View { id: id.clone(), source: self.of.clone(), look, at, scale, hidden: !cut && look != Look::Iso, cut: depth, exploded: 0.0 });
+        self.drawing.views.push(View { id: id.clone(), source: self.of.clone(), look, at, scale, hidden: !cut && look != Look::Iso, cut: depth, exploded: 0.0, detail: None });
         self.selected = Some(Pick::View(id.clone()));
         self.stale = true;
         Some(id)
+    }
+
+    /// A numbered balloon for every part of an assembly view, set around the outside of it.
+    pub fn auto_balloons(&mut self, id: &str) -> usize {
+        self.refresh();
+        let (Some(view), Some((_, shown))) = (self.drawing.views.iter().find(|v| v.id == id).cloned(), self.shown.get(id)) else { return 0 };
+        let p = &shown.projection;
+        let middle = [(p.low[0] + p.high[0]) / 2.0, (p.low[1] + p.high[1]) / 2.0];
+        let half = [(p.high[0] - p.low[0]) / 2.0 * view.scale, (p.high[1] - p.low[1]) / 2.0 * view.scale];
+        let mut made = vec![];
+        for (index, (_, at)) in shown.parts.iter().enumerate() {
+            let off = [(at[0] - middle[0]) * view.scale, (at[1] - middle[1]) * view.scale];
+            let length = (off[0] * off[0] + off[1] * off[1]).sqrt();
+            let dir = if length < 1e-6 { [0.0, 1.0] } else { [off[0] / length, off[1] / length] };
+            // Out to the edge of the view's box in that direction, and a little past it.
+            let reach = (half[0] / dir[0].abs().max(1e-9)).min(half[1] / dir[1].abs().max(1e-9)) + 12.0;
+            let mut spot = [view.at[0] + dir[0] * reach, view.at[1] + dir[1] * reach];
+            // Not on top of one already placed.
+            while made.iter().any(|b: &Balloon| (b.at[0] - spot[0]).hypot(b.at[1] - spot[1]) < 11.0) {
+                spot = [spot[0] + dir[0] * 4.0 - dir[1] * 9.0, spot[1] + dir[1] * 4.0 + dir[0] * 9.0];
+            }
+            made.push(Balloon { view: id.to_string(), part: index, at: [(spot[0] * 2.0).round() / 2.0, (spot[1] * 2.0).round() / 2.0] });
+        }
+        let count = made.len();
+        if count > 0 {
+            self.changed();
+            self.drawing.balloons.retain(|b| b.view != id);
+            self.drawing.balloons.extend(made);
+        }
+        count
+    }
+
+    /// What the tool in hand wants next, for the status bar.
+    pub fn hint(&self) -> &'static str {
+        match (self.tool, self.clicks.len()) {
+            (Tool::Select, _) => "Drag a view, dimension or note to move it; Delete removes it. Scroll to zoom, right-drag to pan.",
+            (Tool::Dimension, 0) => "Click a corner, or a circle for its diameter. Esc ends.",
+            (Tool::Dimension, 1) => "Click the second corner.",
+            (Tool::Dimension, _) => "Move to where the dimension should stand and click.",
+            (Tool::Note | Tool::Text, _) => "Click where the text goes, type, and press Enter.",
+            (Tool::Balloon, _) => "Click a part in a view of an assembly, then where its number goes.",
+            (Tool::Detail, 0) => "Click the spot in a view to show larger.",
+            (Tool::Detail, 1) => "Move out to set how much of it the detail takes in, and click.",
+            (Tool::Detail, _) => "Click where the detail view goes.",
+            (Tool::Line, 0) | (Tool::Rectangle, 0) => "Click the first point. It snaps to ends, middles, centres and the 5 mm grid; Esc ends.",
+            (Tool::Line, _) => "Click the next point; the line keeps going until Esc.",
+            (Tool::Rectangle, _) => "Click the opposite corner.",
+            (Tool::Circle, 0) | (Tool::Arc, 0) => "Click the centre.",
+            (Tool::Circle, _) => "Click a point on the circle.",
+            (Tool::Arc, 1) => "Click where the arc starts.",
+            (Tool::Arc, _) => "Click where it ends; it runs anticlockwise.",
+        }
     }
 
     /// Measure a view's overall width and height, and its first circle: a start to dimension from.
@@ -338,8 +391,14 @@ impl DrawingDoc {
         self.refresh();
         let Some((_, shown)) = self.shown.get(id) else { return };
         let p = &shown.projection;
-        let nearest = |to: P2| p.corners.iter().min_by(|a, b| ((a.0[0] - to[0]).powi(2) + (a.0[1] - to[1]).powi(2)).total_cmp(&((b.0[0] - to[0]).powi(2) + (b.0[1] - to[1]).powi(2)))).map(|c| c.1);
-        let (Some(bottom_left), Some(bottom_right), Some(top_right)) = (nearest(p.low), nearest([p.high[0], p.low[1]]), nearest(p.high)) else { return };
+        // The extremes of the outline, as points of the model: a cylinder's side has no corner to pick.
+        let Some(look) = self.drawing.views.iter().find(|v| v.id == id).map(|v| v.look) else { return };
+        let (right, up, _) = look.basis();
+        let model = |q: P2| [right[0] * q[0] + up[0] * q[1], right[1] * q[0] + up[1] * q[1], right[2] * q[0] + up[2] * q[1]];
+        if p.visible.is_empty() {
+            return;
+        }
+        let (bottom_left, bottom_right, top_right) = (model(p.low), model([p.high[0], p.low[1]]), model(p.high));
         let circle = p.circles.first().map(|c| (c.2, c.3));
         self.changed();
         self.drawing.dimensions.push(Dimension { view: Some(id.to_string()), a: bottom_left, b: bottom_right, kind: DimKind::Horizontal, offset: -10.0 });
@@ -369,7 +428,7 @@ impl DrawingDoc {
         let assembly = source.ends_with(".assembly.json");
         for (look, at) in [(Look::Front, [front_x, front_y]), (Look::Top, [front_x, top_y]), (Look::Right, [side_x, front_y]), (Look::Iso, [iso_x, front_y])] {
             let id = self.fresh_id(look, false);
-            self.drawing.views.push(View { id, source: source.clone(), look, at, scale, hidden: look != Look::Iso && !assembly, cut: None, exploded: 0.0 });
+            self.drawing.views.push(View { id, source: source.clone(), look, at, scale, hidden: look != Look::Iso && !assembly, cut: None, exploded: 0.0, detail: None });
         }
         self.stale = true;
     }
@@ -866,6 +925,14 @@ impl DrawingDoc {
                 painter.line_segment([screen(target.at), screen(raw)], ghost);
                 painter.circle_stroke(screen(raw), 4.0 * self.zoom, ghost);
             }
+            (Tool::Detail, [centre]) => {
+                painter.circle_stroke(screen(centre.at), length(centre.at, raw) as f32 * self.zoom, ghost);
+            }
+            (Tool::Detail, [centre, rim]) => {
+                let radius = length(centre.at, rim.at);
+                painter.circle_stroke(screen(centre.at), radius as f32 * self.zoom, ghost);
+                painter.circle_stroke(screen(raw), radius as f32 * 2.0 * self.zoom, ghost);
+            }
             _ => {}
         }
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -952,12 +1019,37 @@ impl DrawingDoc {
                 self.typing = Some((Pick::Entity(self.drawing.draft.len() - 1), String::new()));
                 self.tool = Tool::Select;
             }
+            (Tool::Detail, []) => {
+                // A spot in a view that is not itself a detail.
+                let found = self.page.views.iter().find(|(_, low, high)| raw[0] >= low[0] && raw[0] <= high[0] && raw[1] >= low[1] && raw[1] <= high[1]).map(|v| v.0.clone());
+                if let Some((view, (_, shown))) = found.and_then(|id| Some((self.view(&id)?.clone(), self.shown.get(&id)?))).filter(|(v, _)| v.detail.is_none()) {
+                    let middle = view.middle(&shown.projection);
+                    let q = [middle[0] + (raw[0] - view.at[0]) / view.scale, middle[1] + (raw[1] - view.at[1]) / view.scale];
+                    let (right, up, _) = view.look.basis();
+                    let model = [right[0] * q[0] + up[0] * q[1], right[1] * q[0] + up[1] * q[1], right[2] * q[0] + up[2] * q[1]];
+                    self.clicks.push(Snap { at: raw, view: Some(view.id.clone()), model, circle: None });
+                }
+            }
+            (Tool::Detail, [centre]) => {
+                if length(centre.at, raw) > 1.0 {
+                    self.clicks.push(Snap { at: raw, view: centre.view.clone(), model: centre.model, circle: None });
+                }
+            }
+            (Tool::Detail, [centre, rim]) => {
+                if let Some(parent) = centre.view.as_ref().and_then(|id| self.view(id)).cloned() {
+                    self.changed();
+                    let id = (1..).map(|n| format!("detail {n}")).find(|id| self.view(id).is_none()).unwrap_or_default();
+                    let radius = length(centre.at, rim.at) / parent.scale;
+                    self.drawing.views.push(View { id, at: [raw[0].round(), raw[1].round()], scale: parent.scale * 2.0, detail: Some(Detail { at: centre.model, radius: (radius * 2.0).round() / 2.0 }), ..parent });
+                }
+                self.clicks.clear();
+                self.tool = Tool::Select;
+            }
             (Tool::Balloon, []) => {
                 // The part of an assembly nearest the click.
                 let found = self.page.views.iter().find(|(_, low, high)| raw[0] >= low[0] && raw[0] <= high[0] && raw[1] >= low[1] && raw[1] <= high[1]).map(|v| v.0.clone());
                 if let Some((view, (_, shown))) = found.and_then(|id| Some((self.view(&id)?.clone(), self.shown.get(&id)?))) {
-                    let p = &shown.projection;
-                    let middle = [(p.low[0] + p.high[0]) / 2.0, (p.low[1] + p.high[1]) / 2.0];
+                    let middle = view.middle(&shown.projection);
                     let on_sheet = |q: P2| [view.at[0] + (q[0] - middle[0]) * view.scale, view.at[1] + (q[1] - middle[1]) * view.scale];
                     let nearest = shown.parts.iter().enumerate().map(|(i, (_, at))| (length(on_sheet(*at), raw), i, on_sheet(*at))).min_by(|a, b| a.0.total_cmp(&b.0));
                     if let Some((_, part, at)) = nearest {
@@ -1059,6 +1151,7 @@ impl DrawingDoc {
             (Tool::Dimension, icon::RULER, "Dimension", "Click two corners, or a circle, then where the size goes"),
             (Tool::Note, icon::TEXT_T, "Note", "Click where a note goes, and type it"),
             (Tool::Balloon, icon::CHAT_CIRCLE, "Balloon", "On a view of an assembly: click a part, then where its number goes"),
+            (Tool::Detail, icon::MAGNIFYING_GLASS_PLUS, "Detail", "Show a small area larger: click the spot in a view, how much to take in, then where the detail goes"),
         ]);
         let listed = self.drawing.parts_list.is_some();
         if bar_button(ui, icon::LIST_NUMBERS, Some("Parts list"), listed, true, None).on_hover_text("A table of the assembly's parts, numbered to match the balloons").clicked() {
@@ -1334,6 +1427,15 @@ impl DrawingDoc {
             for entity in args["draw"].as_array().into_iter().flatten() {
                 self.drawing.draft.push(serde_json::from_value(entity.clone()).map_err(|e| format!("Something to draw is not in the right form ({e}). Lines are {{\"type\": \"line\", \"a\": [x,y], \"b\": [x,y]}}, circles {{\"type\": \"circle\", \"center\": [x,y], \"radius\": r}}, arcs add \"from\" and \"to\" in degrees, text is {{\"type\": \"text\", \"at\": [x,y], \"text\": \"…\"}}. \"pen\" is thick, thin, hidden or centre."))?);
             }
+            if let Some(id) = args["balloon_every_part_of"].as_str() {
+                if self.view(id).is_none() {
+                    return Err(format!("There is no view called “{id}”."));
+                }
+                self.stale = true;
+                if self.auto_balloons(id) == 0 {
+                    return Err(format!("The view “{id}” does not show an assembly, so there are no parts to number."));
+                }
+            }
             for balloon in args["balloons"].as_array().into_iter().flatten() {
                 self.drawing.balloons.push(serde_json::from_value(balloon.clone()).map_err(|e| format!("A balloon is {{\"view\": id, \"part\": index, \"at\": [x, y]}} ({e})"))?);
             }
@@ -1492,6 +1594,36 @@ mod tests {
         again.selected = Some(Pick::View("front".into()));
         assert!(again.delete_selected() && again.drawing.dimensions.is_empty() && again.drawing.views.len() == 4);
         assert!(again.undo() && again.drawing.dimensions.len() == 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overall_sizes_a_detail_and_balloons_come_out_right() {
+        let dir = std::env::temp_dir().join(format!("sprocky-drawing-detail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A round bar on its side: its outline has no corners at the top and bottom, only its ends.
+        part_file(&dir, "bar.sprocky.json", &[
+            r#"{"cmd":"add","feature":{"id":"s","type":"sketch","plane":"yz","profiles":[{"outer":{"type":"circle","center":[0,0],"radius":10},"holes":[{"type":"circle","center":[0,0],"radius":3}]}]}}"#,
+            r#"{"cmd":"add","feature":{"id":"e","type":"extrude","sketch":"s","extent":{"type":"blind","distance":50},"op":"add"}}"#,
+        ]);
+        let mut doc = DrawingDoc::of_file(dir.clone(), "bar.sprocky.json", "Bar");
+        doc.overall_dimensions("front");
+        let page = doc.page().clone();
+        let texts: Vec<&str> = page.marks.iter().filter_map(|m| if let Mark::Text { text, .. } = m { Some(text.as_str()) } else { None }).collect();
+        assert!(texts.contains(&"50") && texts.contains(&"20"), "length and diameter in {texts:?}");
+        // A detail of the bore, seen from the end, four times the size of that view.
+        let scale = doc.drawing.views[0].scale;
+        let state = doc.agent(&json!({"views": [{"id": "bore", "of": "bar", "look": "right", "at": [330, 90], "scale": scale * 4.0, "detail": {"at": [0, 0, 0], "radius": 5}}]})).unwrap();
+        assert!(state["problems"].as_array().unwrap().is_empty(), "{state}");
+        let page = doc.page().clone();
+        let bore = page.views.iter().find(|v| v.0 == "bore").unwrap();
+        assert!((bore.2[0] - bore.1[0] - 10.0 * scale * 4.0).abs() < 1e-9, "the detail is its circle wide");
+        assert!(page.marks.iter().any(|m| matches!(m, Mark::Text { text, .. } if text.starts_with("Detail A"))));
+        // Numbering parts needs an assembly, and says so; the drawing is left as it was.
+        let before = doc.drawing.clone();
+        assert!(doc.agent(&json!({"balloon_every_part_of": "front"})).unwrap_err().contains("assembly"));
+        assert_eq!(doc.drawing, before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1175,7 +1175,7 @@ impl App {
         for file in &self.project_files {
             let here = self.path.as_ref() == Some(file);
             let name = crate::project::name_of(&folder, file);
-            let glyph = if file.to_string_lossy().ends_with(".assembly.json") { icon::STACK } else { icon::CUBE };
+            let glyph = if file.to_string_lossy().ends_with(".assembly.json") { icon::STACK } else if file.to_string_lossy().ends_with(".drawing.json") { icon::FILE_TEXT } else { icon::CUBE };
             let label = RichText::new(format!("{glyph}  {name}")).color(if here { theme::text() } else { theme::muted() });
             let row = ui.add(egui::Button::new(label).fill(if here { theme::accent_wash() } else { Color32::TRANSPARENT }).frame(here).min_size(egui::vec2(ui.available_width(), theme::ROW)).right_text(""));
             if row.clicked() {
@@ -3065,6 +3065,8 @@ if open == Some(true) {
                 "Click edges to add or remove them. Type a size; Enter keeps the feature, Esc discards it."
             } else if self.editing.is_some() {
                 "Type a distance; the model updates as you go. Enter keeps the feature, Esc discards it."
+            } else if let Some(doc) = &self.drawing {
+                doc.hint()
             } else if self.plane_pick {
                 "Click a plane or a flat face to sketch on it. Esc cancels."
             } else if !self.selected_edges.is_empty() {
@@ -3789,6 +3791,54 @@ if open == Some(true) {
     }
 
     /// Scripted states used to render screenshots of the interface for review.
+    /// For pictures: a drawing of the part on screen, or a sheet drawn on by hand.
+    fn demo_drawing(&mut self, name: &str) {
+        // A drawing of the part on screen: saved first, since views are made from files.
+        let dir = std::env::temp_dir().join("sprocky-drawing-demo");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        self.engine.apply(Command::Save { path: dir.join("bracket.sprocky.json").to_string_lossy().into_owned() });
+        let mut doc = if name == "draft" { crate::drawing_ui::DrawingDoc::new(dir.clone()) } else { crate::drawing_ui::DrawingDoc::of_file(dir.clone(), "bracket.sprocky.json", "Bracket") };
+        doc.drawing.title = sprocky_core::drawing::Title { title: if name == "draft" { "Gasket" } else { "Bracket" }.into(), number: "SP-0001".into(), drawn_by: "N. Ando".into(), date: "2026-12-27".into(), material: "PLA".into() };
+        if name == "draft" {
+            // Drawn straight onto the sheet: a flange outline with its bolt circle.
+            let mut draw = vec![serde_json::json!({"type": "circle", "center": [210, 165], "radius": 60}), serde_json::json!({"type": "circle", "center": [210, 165], "radius": 28}), serde_json::json!({"type": "circle", "center": [210, 165], "radius": 45, "pen": "centre"})];
+            for k in 0..6 {
+                let a = (k as f64 * 60.0).to_radians();
+                draw.push(serde_json::json!({"type": "circle", "center": [210.0 + 45.0 * a.cos(), 165.0 + 45.0 * a.sin()], "radius": 4.5}));
+            }
+            draw.push(serde_json::json!({"type": "line", "a": [140, 165], "b": [280, 165], "pen": "centre"}));
+            draw.push(serde_json::json!({"type": "line", "a": [210, 95], "b": [210, 235], "pen": "centre"}));
+            draw.push(serde_json::json!({"type": "text", "at": [300, 230], "text": "6 holes Ø9 equally spaced"}));
+            let _ = doc.agent(&serde_json::json!({"sheet": {"size": "A3"}, "draw": draw, "dimensions": [
+                {"a": [210, 165, 0], "b": [252.42641, 207.42641, 0], "kind": "diameter", "offset": 14},
+                {"a": [210, 165, 0], "b": [190.20101, 145.20101, 0], "kind": "diameter", "offset": 50},
+                {"a": [150, 165, 0], "b": [270, 165, 0], "kind": "horizontal", "offset": -75}],
+                "notes": [{"at": [20, 280], "text": "Gasket, 2 mm sheet\nAll dimensions in mm"}]}));
+            doc.tool = crate::drawing_ui::Tool::Line;
+            self.ribbon = Ribbon::Draft;
+        } else {
+            doc.overall_dimensions("front");
+            doc.overall_dimensions("top");
+            let made = doc.agent(&serde_json::json!({"notes": [{"at": [20, 280], "text": "All dimensions in mm\nBreak sharp edges"}],
+                "views": [{"id": "section", "of": "bracket", "look": "right", "at": [100, 100], "scale": 1, "hidden": false, "cut": std::env::var("SPROCKY_CUT").ok().and_then(|c| c.parse::<f64>().ok()).unwrap_or(12.0)},
+        {"id": "detail", "of": "bracket", "look": "top", "at": [325, 105], "scale": 4, "hidden": true, "detail": {"at": [22, 0, -14], "radius": 7}}]}));
+            if let Err(why) = &made {
+                eprintln!("drawing demo: {why}");
+            }
+            self.ribbon = Ribbon::Drawing;
+        }
+        if let Ok(out) = std::env::var("SPROCKY_DRAWING_OUT") {
+            for kind in ["pdf", "dxf", "svg", "png"] {
+                let _ = doc.write(std::path::Path::new(&format!("{out}.{kind}")));
+            }
+        }
+        self.project = Some(dir);
+        self.new_tab();
+        self.drawing = Some(doc);
+        self.refresh_mesh();
+    }
+
     fn load_demo(&mut self, name: &str) {
         // A part of one's own for the pictures: a file of commands, run before anything else.
         if let Some(commands) = std::env::var_os("SPROCKY_DEMO_PART").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Vec<Command>>(&t).ok()) {
@@ -3811,6 +3861,7 @@ if open == Some(true) {
                 "wireframe" => self.display = Display::Wireframe,
                 "hidden" => self.display = Display::HiddenRemoved,
                 "dark" => {}
+                "drawing" | "draft" => self.demo_drawing(name),
                 _ => self.selected = self.engine.features().last().map(|f| f.id.clone()),
             }
             self.camera.finish_animation();
@@ -3921,45 +3972,32 @@ if open == Some(true) {
                 self.refresh_mesh();
                 self.fit(Some(iso_rotation()));
             }
-            "drawing" | "draft" => {
-                // A drawing of the part on screen: saved first, since views are made from files.
-                let dir = std::env::temp_dir().join("sprocky-drawing-demo");
-                let _ = std::fs::remove_dir_all(&dir);
-                let _ = std::fs::create_dir_all(&dir);
-                self.engine.apply(Command::Save { path: dir.join("bracket.sprocky.json").to_string_lossy().into_owned() });
-                let mut doc = if name == "draft" { crate::drawing_ui::DrawingDoc::new(dir.clone()) } else { crate::drawing_ui::DrawingDoc::of_file(dir.clone(), "bracket.sprocky.json", "Bracket") };
-                doc.drawing.title = sprocky_core::drawing::Title { title: if name == "draft" { "Gasket" } else { "Bracket" }.into(), number: "SP-0001".into(), drawn_by: "N. Ando".into(), date: "2026-12-27".into(), material: "PLA".into() };
-                if name == "draft" {
-                    // Drawn straight onto the sheet: a flange outline with its bolt circle.
-                    let mut draw = vec![serde_json::json!({"type": "circle", "center": [210, 165], "radius": 60}), serde_json::json!({"type": "circle", "center": [210, 165], "radius": 28}), serde_json::json!({"type": "circle", "center": [210, 165], "radius": 45, "pen": "centre"})];
-                    for k in 0..6 {
-                        let a = (k as f64 * 60.0).to_radians();
-                        draw.push(serde_json::json!({"type": "circle", "center": [210.0 + 45.0 * a.cos(), 165.0 + 45.0 * a.sin()], "radius": 4.5}));
-                    }
-                    draw.push(serde_json::json!({"type": "line", "a": [140, 165], "b": [280, 165], "pen": "centre"}));
-                    draw.push(serde_json::json!({"type": "line", "a": [210, 95], "b": [210, 235], "pen": "centre"}));
-                    draw.push(serde_json::json!({"type": "text", "at": [300, 230], "text": "6 holes Ø9 equally spaced"}));
-                    let _ = doc.agent(&serde_json::json!({"sheet": {"size": "A3"}, "draw": draw, "dimensions": [
-                        {"a": [210, 165, 0], "b": [252.4, 207.4, 0], "kind": "diameter", "offset": 14},
-                        {"a": [210, 165, 0], "b": [190.2, 145.2, 0], "kind": "diameter", "offset": 50},
-                        {"a": [150, 165, 0], "b": [270, 165, 0], "kind": "horizontal", "offset": -75}],
-                        "notes": [{"at": [20, 280], "text": "Gasket, 2 mm sheet\nAll dimensions in mm"}]}));
-                    doc.tool = crate::drawing_ui::Tool::Line;
-                    self.ribbon = Ribbon::Draft;
-                } else {
-                    doc.overall_dimensions("front");
-                    doc.overall_dimensions("top");
-                    let _ = doc.agent(&serde_json::json!({"notes": [{"at": [20, 280], "text": "All dimensions in mm\nBreak sharp edges"}]}));
-                    self.ribbon = Ribbon::Drawing;
+            "drawing" | "draft" => self.demo_drawing(name),
+            "partslist" => {
+                // The mechanism of the motion pictures, saved and drawn pulled apart with its parts numbered.
+                self.load_demo("exploded");
+                let dir = std::env::temp_dir().join("sprocky-motion-demo");
+                if let Some(doc) = &self.assembly {
+                    let _ = doc.save(&dir.join("mechanism.assembly.json"));
+                }
+                self.path = Some(dir.join("mechanism.assembly.json"));
+                self.modified = false;
+                let mut doc = crate::drawing_ui::DrawingDoc::new(dir.clone());
+                doc.drawing.title = sprocky_core::drawing::Title { title: "Crank and slider".into(), number: "SP-0100".into(), drawn_by: "N. Ando".into(), date: "2026-12-27".into(), material: String::new() };
+                let made = doc.agent(&serde_json::json!({"views": [
+                    {"id": "apart", "of": "mechanism", "look": "iso", "at": [150, 170], "scale": 1, "hidden": false, "exploded": 1.0},
+                    {"id": "together", "of": "mechanism", "look": "top", "at": [330, 110], "scale": 1, "hidden": true},
+                    {"id": "side", "of": "mechanism", "look": "front", "at": [330, 195], "scale": 1, "hidden": true}],
+                    "balloon_every_part_of": "apart", "parts_list": true}));
+                if let Err(why) = &made {
+                    eprintln!("parts list demo: {why}");
                 }
                 if let Ok(out) = std::env::var("SPROCKY_DRAWING_OUT") {
-                    for kind in ["pdf", "dxf", "svg", "png"] {
-                        let _ = doc.write(std::path::Path::new(&format!("{out}.{kind}")));
-                    }
+                    let _ = doc.write(std::path::Path::new(&format!("{out}.pdf")));
                 }
-                self.project = Some(dir);
                 self.new_tab();
                 self.drawing = Some(doc);
+                self.ribbon = Ribbon::Drawing;
                 self.refresh_mesh();
             }
             "split" => {
@@ -4261,9 +4299,10 @@ impl App {
             let dir = theme::config_dir()?.join("recovery");
             std::fs::create_dir_all(&dir).ok()?;
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| if self.assembly.is_some() { "untitled.assembly.json".into() } else { "untitled.sprocky.json".into() });
+            let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| if self.drawing.is_some() { "untitled.drawing.json".into() } else if self.assembly.is_some() { "untitled.assembly.json".into() } else { "untitled.sprocky.json".into() });
             let file = dir.join(format!("{stamp}-{name}"));
             match &self.assembly {
+                _ if self.drawing.is_some() => self.drawing.as_ref()?.save(&file).ok()?,
                 Some(doc) => doc.save(&file).ok()?,
                 None if self.engine.features().is_empty() => return None,
                 None => std::fs::write(&file, serde_json::to_string_pretty(&self.engine.document()).ok()?).ok()?,
@@ -4274,6 +4313,10 @@ impl App {
         .flatten();
         let _ = sprocky_core::crash::reported();
         let mut context = vec![match &self.assembly {
+            _ if self.drawing.is_some() => {
+                let d = &self.drawing.as_ref().expect("checked").drawing;
+                format!("A drawing with {} views, {} dimensions and {} drawn lines", d.views.len(), d.dimensions.len(), d.draft.len())
+            }
             Some(doc) => format!("An assembly with {} parts and {} mates{}", doc.assembly.parts.len(), doc.assembly.mates.len(), if doc.assembly.drive.is_some() { ", with a drive" } else { "" }),
             None => format!("A part with {} features{}", self.engine.features().len(), if self.sketch.is_some() { ", in a sketch" } else { "" }),
         }];
@@ -4448,6 +4491,7 @@ impl App {
             doc.follow_selection(&self.faces, &self.edges, self.selected_face, &self.selected_edges);
         }
         self.chat.in_assembly = self.assembly.is_some();
+        self.chat.in_drawing = self.drawing.is_some();
         {
             let facts = self.tab_facts();
             let on_screen = facts.iter().find(|f| f.4).map(|f| format!("“{}” ({})", f.0, if f.1 { "an assembly" } else { "a part" })).unwrap_or_default();
@@ -4516,7 +4560,7 @@ impl App {
                         .iter()
                         .flat_map(|f| crate::project::files(f).into_iter().map(move |file| (crate::project::name_of(f, &file), file)))
                         .filter(|(name, _)| !facts.iter().any(|f| name.rsplit('/').next().is_some_and(|last| last.eq_ignore_ascii_case(&f.0))))
-                        .map(|(name, file)| format!("{name}{}", if file.to_string_lossy().ends_with(".assembly.json") { " (assembly)" } else { "" }))
+                        .map(|(name, file)| format!("{name}{}", if file.to_string_lossy().ends_with(".assembly.json") { " (assembly)" } else if file.to_string_lossy().ends_with(".drawing.json") { " (drawing)" } else { "" }))
                         .collect();
                     let state = serde_json::json!({"open_tabs": open, "in_the_project_but_not_open": closed});
                     match done {
@@ -4553,6 +4597,71 @@ impl App {
                     match self.assembly.as_mut().and_then(|doc| Some((doc.picture(view)?, doc.colours()))) {
                         Some((png, colours)) => sprocky_ai::ToolResult { ok: true, text: format!("A picture of the assembly. {colours}."), pictures: vec![sprocky_ai::tools::Picture::png(&png)] },
                         None => sprocky_ai::ToolResult::failed("There is nothing in the assembly to draw yet."),
+                    }
+                }
+                (crate::chat::Ask::LookAtDrawing, _) => match self.drawing.as_mut() {
+                    Some(doc) => sprocky_ai::ToolResult { ok: true, text: "The sheet as it stands.".into(), pictures: vec![sprocky_ai::tools::Picture::png(&doc.picture(1600))] },
+                    None => sprocky_ai::ToolResult::failed("No drawing is on screen."),
+                },
+                (crate::chat::Ask::Drawing(args), folder) => {
+                    // Which drawing: the one named, else the one on screen. A new one when the name is new, or nothing is open.
+                    let named = args["drawing"].as_str().map(clean).filter(|n| !n.is_empty());
+                    let on_screen = self.drawing.is_some().then(|| tab_title(&self.path));
+                    let reading = args.as_object().is_none_or(|o| o.keys().all(|k| k == "drawing"));
+                    let elsewhere = named.is_some() && named.as_deref().map(str::to_lowercase) != on_screen.as_deref().map(str::to_lowercase);
+                    let mut trouble = None;
+                    if elsewhere || self.drawing.is_none() {
+                        let file = named.as_ref().zip(folder.as_ref()).map(|(n, f)| f.join(format!("{n}.drawing.json")));
+                        let tab = file.as_ref().and_then(|f| self.tabs.iter().position(|t| t.as_ref().is_some_and(|t| t.path.as_ref() == Some(f))));
+                        if let Some(index) = tab {
+                            self.switch_tab(index);
+                        } else if let Some(file) = file.clone().filter(|f| f.exists()) {
+                            self.open_path(file);
+                        } else if reading {
+                            trouble = Some(match &named {
+                                Some(name) => format!("There is no drawing called “{name}”. Give `standard_views_of` or `views` to start it."),
+                                None => "No drawing is open. Call `drawing` with `standard_views_of` to start one.".to_string(),
+                            });
+                        } else {
+                            // A new one in a tab of its own, named after what it shows when no name was given.
+                            let name = named.clone().or_else(|| args["standard_views_of"].as_str().map(clean)).or_else(|| args["views"][0]["of"].as_str().map(clean)).filter(|n| !n.is_empty()).unwrap_or_else(|| "Drawing".to_string());
+                            let from = self.active_tab();
+                            self.tabs[from] = Some(self.park());
+                            self.tabs.push(None);
+                            let folder = folder.clone().unwrap_or_default();
+                            self.path = (!folder.as_os_str().is_empty()).then(|| folder.join(format!("{name}.drawing.json")));
+                            let mut doc = crate::drawing_ui::DrawingDoc::new(folder);
+                            doc.drawing.title.title = name;
+                            self.drawing = Some(doc);
+                            self.ribbon = Ribbon::Drawing;
+                            self.refresh_mesh();
+                        }
+                    }
+                    self.chat.in_assembly = self.assembly.is_some();
+                    self.chat.in_drawing = self.drawing.is_some();
+                    match (trouble, self.drawing.as_mut()) {
+                        (Some(why), _) => sprocky_ai::ToolResult::failed(why),
+                        (None, None) => sprocky_ai::ToolResult::failed("That drawing could not be opened."),
+                        (None, Some(doc)) => match doc.agent(&args) {
+                            Err(why) => sprocky_ai::ToolResult::failed(why),
+                            Ok(state) => {
+                                let picture = (!reading).then(|| sprocky_ai::tools::Picture::png(&doc.picture(1600)));
+                                let mut saved = String::new();
+                                if !reading {
+                                    self.modified = true;
+                                    if let Some(path) = self.path.clone().filter(|p| p.is_absolute()) {
+                                        match doc.save(&path) {
+                                            Ok(()) => {
+                                                self.modified = false;
+                                                self.project_listed = f64::NEG_INFINITY;
+                                            }
+                                            Err(why) => saved = format!(" It could not be saved: {why}"),
+                                        }
+                                    }
+                                }
+                                sprocky_ai::ToolResult { ok: true, text: format!("{state}{saved}"), pictures: picture.into_iter().collect() }
+                            }
+                        },
                     }
                 }
                 (crate::chat::Ask::Assemble(args), folder) => {
@@ -4599,6 +4708,7 @@ impl App {
                             self.assembly = Some(crate::assembly_ui::AssemblyDoc::new(folder));
                         }
                         self.chat.in_assembly = self.assembly.is_some();
+        self.chat.in_drawing = self.drawing.is_some();
                         if let Some(why) = trouble.or_else(|| self.assembly.is_none().then(|| "That assembly could not be opened.".to_string())) {
                             let _ = reply.send(sprocky_ai::ToolResult::failed(why));
                             continue;

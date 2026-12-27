@@ -194,6 +194,43 @@ pub struct View {
     /// For an assembly: how far apart its parts are shown, 0 to 1.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub exploded: f64,
+    /// A detail: only what lies within a circle of the model is drawn, usually at a larger scale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Detail>,
+}
+
+/// The circle of the model a detail view shows.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Detail {
+    /// Its centre, a point of the model.
+    pub at: V3,
+    /// Its radius in the model's own mm.
+    pub radius: f64,
+}
+
+impl View {
+    /// The point of the projection that sits at the view's place on the sheet.
+    pub fn middle(&self, projection: &Projection) -> P2 {
+        match self.detail {
+            Some(detail) => self.look.flat(detail.at).0,
+            None => [(projection.low[0] + projection.high[0]) / 2.0, (projection.low[1] + projection.high[1]) / 2.0],
+        }
+    }
+}
+
+/// The part of a line inside a circle, if any.
+fn within(l: [P2; 2], centre: P2, radius: f64) -> Option<[P2; 2]> {
+    let (d, f) = ([l[1][0] - l[0][0], l[1][1] - l[0][1]], [l[0][0] - centre[0], l[0][1] - centre[1]]);
+    let (a, b, c) = (d[0] * d[0] + d[1] * d[1], 2.0 * (f[0] * d[0] + f[1] * d[1]), f[0] * f[0] + f[1] * f[1] - radius * radius);
+    if a < 1e-18 {
+        return (c <= 0.0).then_some(l);
+    }
+    let disc = b * b - 4.0 * a * c;
+    if disc <= 0.0 {
+        return None;
+    }
+    let (t0, t1) = (((-b - disc.sqrt()) / (2.0 * a)).max(0.0), ((-b + disc.sqrt()) / (2.0 * a)).min(1.0));
+    (t1 - t0 > 1e-9).then(|| [[l[0][0] + d[0] * t0, l[0][1] + d[1] * t0], [l[0][0] + d[0] * t1, l[0][1] + d[1] * t1]])
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -489,6 +526,12 @@ pub fn project(mesh: &RenderMesh, look: Look, hidden: bool, cut: Option<f64>) ->
     let (near, slack) = (span * 2e-4, span * 1.5e-3 + 0.02);
     let piece = span / 300.0;
 
+    // The cut face hides what is behind it, though the model has no surface there.
+    let cap: Vec<[P2; 2]> = cut_lines.iter().map(|(a, b)| [flat(*a).0, flat(*b).0]).collect();
+    let behind_the_cut = |p: P2, depth: f64| {
+        cut.is_some_and(|at| depth < at - slack) && cap.iter().filter(|l| (l[0][1] > p[1]) != (l[1][1] > p[1]) && p[0] < l[0][0] + (p[1] - l[0][1]) / (l[1][1] - l[0][1]) * (l[1][0] - l[0][0])).count() % 2 == 1
+    };
+
     // Each line in short pieces: seen, or behind something.
     let (mut seen, mut unseen): (Vec<[P2; 2]>, Vec<[P2; 2]>) = (vec![], vec![]);
     for (a, b) in &lines {
@@ -503,7 +546,7 @@ pub fn project(mesh: &RenderMesh, look: Look, hidden: bool, cut: Option<f64>) ->
         for k in 0..=steps {
             let state = if k < steps {
                 let t = (k as f64 + 0.5) / steps as f64;
-                Some(cover.hides(at(t), da + (db - da) * t, slack))
+                Some(cover.hides(at(t), da + (db - da) * t, slack) || behind_the_cut(at(t), da + (db - da) * t))
             } else {
                 None
             };
@@ -722,9 +765,8 @@ pub fn scale_text(scale: f64) -> String {
 
 /// Where a view puts a point of its model on the sheet.
 pub fn on_sheet(view: &View, projection: &Projection, model: V3) -> P2 {
-    let flat = view.look.flat(model).0;
-    let middle = [(projection.low[0] + projection.high[0]) / 2.0, (projection.low[1] + projection.high[1]) / 2.0];
-    [view.at[0] + (flat[0] - middle[0]) * view.scale, view.at[1] + (flat[1] - middle[1]) * view.scale]
+    let (q, middle) = (view.look.flat(model).0, view.middle(projection));
+    [view.at[0] + (q[0] - middle[0]) * view.scale, view.at[1] + (q[1] - middle[1]) * view.scale]
 }
 
 /// A dimension as marks: two points on the sheet, what to say, and how far off to stand.
@@ -853,26 +895,63 @@ pub fn layout(drawing: &Drawing, shown: &HashMap<String, Shown>) -> Page {
             continue;
         };
         let p = &shown.projection;
-        let middle = [(p.low[0] + p.high[0]) / 2.0, (p.low[1] + p.high[1]) / 2.0];
+        let middle = view.middle(p);
         let place = |q: P2| [view.at[0] + (q[0] - middle[0]) * view.scale, view.at[1] + (q[1] - middle[1]) * view.scale];
+        let ring = view.detail.map(|d| d.radius.max(0.1));
         for (lines, stroke) in [(&p.hatch, Stroke::Thin), (&p.hidden, Stroke::Hidden), (&p.visible, Stroke::Visible), (&p.cut, Stroke::Visible)] {
             for l in lines {
+                // A detail shows only what is inside its circle.
+                let Some(l) = (match ring {
+                    Some(radius) => within(*l, middle, radius),
+                    None => Some(*l),
+                }) else {
+                    continue;
+                };
                 marks.push(line(place(l[0]), place(l[1]), stroke));
             }
         }
+        if let Some(radius) = ring {
+            marks.push(Mark::Circle { center: view.at, radius: radius * view.scale, stroke: Stroke::Thin });
+        }
         // Centre marks on circles seen face on.
-        for (centre, radius, ..) in &p.circles {
+        for (centre, radius, ..) in p.circles.iter().filter(|c| ring.is_none_or(|r| gap(c.0, middle) + c.1 < r)) {
             let (c, reach) = (place(*centre), radius * view.scale + 2.0);
             marks.push(line([c[0] - reach, c[1]], [c[0] + reach, c[1]], Stroke::Centre));
             marks.push(line([c[0], c[1] - reach], [c[0], c[1] + reach], Stroke::Centre));
         }
-        let (low, high) = (place(p.low), place(p.high));
+        let (low, high) = match ring {
+            Some(radius) => ([view.at[0] - radius * view.scale, view.at[1] - radius * view.scale], [view.at[0] + radius * view.scale, view.at[1] + radius * view.scale]),
+            None => (place(p.low), place(p.high)),
+        };
         // What the view is, under it.
-        let mut caption = if view.cut.is_some() { format!("Section, {}", view.look.name().to_lowercase()) } else { view.look.name().to_string() };
-        if scales.iter().any(|s| (s - scales[0]).abs() > 1e-9) {
+        let letter = |id: &str| (b'A' + (drawing.views.iter().filter(|v| v.detail.is_some()).position(|v| v.id == id).unwrap_or(0) % 26) as u8) as char;
+        let mut caption = if view.detail.is_some() {
+            format!("Detail {}", letter(&view.id))
+        } else if view.cut.is_some() {
+            format!("Section, {}", view.look.name().to_lowercase())
+        } else {
+            view.look.name().to_string()
+        };
+        // Where each detail is taken from: a circle and its letter on the views that look the same way at the same thing.
+        if view.detail.is_none() {
+            for other in drawing.views.iter().filter(|o| o.source == view.source && o.look == view.look && o.cut == view.cut) {
+                if let Some(detail) = other.detail {
+                    let (c, r) = (place(view.look.flat(detail.at).0), detail.radius * view.scale);
+                    marks.push(Mark::Circle { center: c, radius: r, stroke: Stroke::Thin });
+                    marks.push(Mark::Text { at: [c[0] + r * 0.75 + 2.5, c[1] + r * 0.75 + 1.0], text: letter(&other.id).to_string(), size: 3.5, anchor: Anchor::Middle });
+                }
+            }
+        }
+        if view.detail.is_some() || scales.iter().any(|s| (s - scales[0]).abs() > 1e-9) {
             caption.push_str(&format!("  ({})", scale_text(view.scale)));
         }
-        marks.push(Mark::Text { at: [view.at[0], low[1] - 7.0], text: caption, size: 2.5, anchor: Anchor::Middle });
+        // Under the view, and under any dimension that stands below it.
+        let mut floor = low[1];
+        for d in drawing.dimensions.iter().filter(|d| d.view.as_deref() == Some(view.id.as_str()) && d.offset < 0.0 && !matches!(d.kind, DimKind::Vertical | DimKind::Diameter | DimKind::Radius)) {
+            let (a, b) = (on_sheet(view, p, d.a), on_sheet(view, p, d.b));
+            floor = floor.min(a[1].min(b[1]) + d.offset - 2.5);
+        }
+        marks.push(Mark::Text { at: [view.at[0], floor - 6.0], text: caption, size: 2.5, anchor: Anchor::Middle });
         page.views.push((view.id.clone(), low, high));
     }
 
@@ -1360,6 +1439,21 @@ mod tests {
             }
             assert!(((l[1][0] - l[0][0]).abs() - (l[1][1] - l[0][1]).abs()).abs() < 1e-6);
         }
+        // Edges behind the cut face are not seen through it, though the model has no surface there: a rib inside the
+        // block, further along than the cut, stays out of the seen lines.
+        let mut ribbed = block([60.0, 40.0, 10.0]);
+        let rib = block([10.0, 10.0, 6.0]);
+        let base = ribbed.positions.len() as u32;
+        let moved = |p: &[f32; 3]| [p[0] + 10.0, p[1] + 10.0, p[2] + 2.0];
+        ribbed.positions.extend(rib.positions.iter().map(moved));
+        ribbed.normals.extend(&rib.normals);
+        ribbed.indices.extend(rib.indices.iter().map(|i| i + base));
+        ribbed.triangle_faces.extend(rib.triangle_faces.iter().map(|f| f + 6));
+        ribbed.edges.extend(rib.edges.iter().map(moved));
+        ribbed.edge_ids.extend(rib.edge_ids.iter().map(|e| e + 12));
+        let through = project(&ribbed, Look::Right, false, Some(30.0));
+        let inside = |p: P2| p[0] < -0.5 && p[0] > -9.5 && p[1] > 0.5 && p[1] < 39.5;
+        assert!(!through.visible.iter().any(|l| inside([(l[0][0] + l[1][0]) / 2.0, (l[0][1] + l[1][1]) / 2.0])), "{:?}", through.visible);
         // Nothing in front of the cut is left.
         assert!(cut.corners.iter().all(|(_, at)| at[0] <= 30.0 + 1e-6));
     }
@@ -1368,8 +1462,8 @@ mod tests {
     fn a_drawing_is_laid_out_and_written_out() {
         let mesh = block([60.0, 40.0, 10.0]);
         let mut drawing = Drawing { title: Title { title: "Base plate".into(), drawn_by: "N".into(), date: "2026-12-27".into(), ..Default::default() }, ..Default::default() };
-        drawing.views.push(View { id: "front".into(), source: "plate.sprocky.json".into(), look: Look::Front, at: [120.0, 180.0], scale: 2.0, hidden: true, cut: None, exploded: 0.0 });
-        drawing.views.push(View { id: "gone".into(), source: "missing.sprocky.json".into(), look: Look::Top, at: [300.0, 180.0], scale: 2.0, hidden: true, cut: None, exploded: 0.0 });
+        drawing.views.push(View { id: "front".into(), source: "plate.sprocky.json".into(), look: Look::Front, at: [120.0, 180.0], scale: 2.0, hidden: true, cut: None, exploded: 0.0, detail: None });
+        drawing.views.push(View { id: "gone".into(), source: "missing.sprocky.json".into(), look: Look::Top, at: [300.0, 180.0], scale: 2.0, hidden: true, cut: None, exploded: 0.0, detail: None });
         // The plate's width along the bottom, measured in the model: 60, though it is drawn 120 mm wide.
         drawing.dimensions.push(Dimension { view: Some("front".into()), a: [0.0, 0.0, 10.0], b: [60.0, 0.0, 10.0], kind: DimKind::Horizontal, offset: -12.0 });
         drawing.notes.push(Note { at: [20.0, 280.0], text: "Break all edges".into(), size: 3.5 });
@@ -1410,9 +1504,32 @@ mod tests {
     }
 
     #[test]
+    fn a_detail_shows_one_corner_larger_and_is_marked_where_it_came_from() {
+        let mut drawing = Drawing::default();
+        drawing.views.push(View { id: "front".into(), source: "block".into(), look: Look::Front, at: [120.0, 180.0], scale: 1.0, hidden: true, cut: None, exploded: 0.0, detail: None });
+        drawing.views.push(View { id: "corner".into(), source: "block".into(), look: Look::Front, at: [300.0, 180.0], scale: 4.0, hidden: true, cut: None, exploded: 0.0, detail: Some(Detail { at: [60.0, 40.0, 0.0], radius: 5.0 }) });
+        let projection = project(&block([60.0, 40.0, 10.0]), Look::Front, true, None);
+        let shown: HashMap<String, Shown> = ["front", "corner"].iter().map(|id| (id.to_string(), Shown { projection: projection.clone(), parts: vec![] })).collect();
+        let page = layout(&drawing, &shown);
+        assert!(page.problems.is_empty(), "{:?}", page.problems);
+        // The detail covers its circle, four times as large; the block's corner is at its middle.
+        let detail = page.views.iter().find(|v| v.0 == "corner").unwrap();
+        assert_eq!((detail.1, detail.2), ([280.0, 160.0], [320.0, 200.0]));
+        assert_eq!(on_sheet(&drawing.views[1], &projection, [60.0, 40.0, 0.0]), [300.0, 180.0]);
+        // Only the two edges that meet at the corner are in it, each 5 mm long, drawn 20 mm.
+        let inside: Vec<f64> = page.marks.iter().filter_map(|m| if let Mark::Line { a, b, stroke: Stroke::Visible } = m { (a[0] > 250.0).then(|| gap(*a, *b)) } else { None }).collect();
+        assert_eq!(inside.len(), 2, "{inside:?}");
+        assert!(inside.iter().all(|l| (l - 20.0).abs() < 1e-6), "{inside:?}");
+        // It is named with its scale, and circled and lettered on the view it came from.
+        let texts: Vec<&str> = page.marks.iter().filter_map(|m| if let Mark::Text { text, .. } = m { Some(text.as_str()) } else { None }).collect();
+        assert!(texts.contains(&"Detail A  (4:1)") && texts.contains(&"A"), "{texts:?}");
+        assert!(page.marks.iter().any(|m| matches!(m, Mark::Circle { center, radius, .. } if *center == [150.0, 200.0] && *radius == 5.0)));
+    }
+
+    #[test]
     fn an_assembly_gets_a_parts_list_and_numbered_balloons() {
         let mut drawing = Drawing::default();
-        drawing.views.push(View { id: "iso".into(), source: "gearbox.assembly.json".into(), look: Look::Iso, at: [150.0, 170.0], scale: 1.0, hidden: false, cut: None, exploded: 1.0 });
+        drawing.views.push(View { id: "iso".into(), source: "gearbox.assembly.json".into(), look: Look::Iso, at: [150.0, 170.0], scale: 1.0, hidden: false, cut: None, exploded: 1.0, detail: None });
         drawing.parts_list = Some([410.0, 287.0]);
         drawing.balloons.push(Balloon { view: "iso".into(), part: 2, at: [60.0, 240.0] });
         let mut shown = HashMap::new();
